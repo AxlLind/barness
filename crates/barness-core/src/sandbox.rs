@@ -28,7 +28,7 @@ pub enum SandboxError {
 pub enum Exit {
     Code(i32),
     Signal(i32),
-    TimedOut,
+    TimedOut(Duration),
 }
 
 #[derive(Debug)]
@@ -68,9 +68,10 @@ impl Sandbox {
     pub async fn run(
         &self,
         script: &str,
-        timeout: Duration,
+        requested_timeout: Duration,
         max_output_bytes: usize,
     ) -> io::Result<ShellResult> {
+        let timeout = requested_timeout.min(Duration::from_secs(self.config.max_command_seconds));
         let (reader, writer) = io::pipe()?;
         let mut child = self
             .command(script)
@@ -103,7 +104,7 @@ impl Sandbox {
             }
             Err(_) => {
                 child.kill().await?;
-                Exit::TimedOut
+                Exit::TimedOut(timeout)
             }
         };
         Ok(ShellResult {
@@ -262,11 +263,19 @@ mod tests {
             .run(script, Duration::from_secs(1), MAX_OUTPUT_BYTES)
             .await
             .unwrap();
-        assert_eq!(result.exit, Exit::TimedOut);
+        assert_eq!(result.exit, Exit::TimedOut(Duration::from_secs(1)));
         assert_eq!(result.output, "before\n");
         assert!(started.elapsed() < Duration::from_secs(3));
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!sandbox.project().join("late.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn the_configured_maximum_limits_the_requested_time() {
+        let (_root, mut sandbox) = fixture();
+        sandbox.config.max_command_seconds = 1;
+        let result = sandbox.run("sleep 5", TIMEOUT, MAX_OUTPUT_BYTES).await;
+        assert_eq!(result.unwrap().exit, Exit::TimedOut(Duration::from_secs(1)));
     }
 
     #[tokio::test]

@@ -16,6 +16,8 @@ pub enum ConfigError {
     RelativeFolder(PathBuf),
     #[error("sandbox memory {0:?} must be a number followed by M or G, such as \"8G\"")]
     Memory(String),
+    #[error("sandbox max_command_seconds must be at least 1")]
+    NoCommandTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -40,6 +42,7 @@ pub struct SandboxConfig {
     pub read_only: Vec<PathBuf>,
     pub path: Vec<PathBuf>,
     pub memory: String,
+    pub max_command_seconds: u64,
 }
 
 impl Default for Config {
@@ -68,6 +71,7 @@ impl Default for SandboxConfig {
             read_only: Vec::new(),
             path: Vec::new(),
             memory: "8G".into(),
+            max_command_seconds: 3600,
         }
     }
 }
@@ -91,6 +95,7 @@ impl Config {
             read_only,
             path: folders,
             memory,
+            max_command_seconds,
         } = &mut config.sandbox;
         for folder in read_only.iter_mut().chain(folders) {
             if let Ok(inside_home) = folder.strip_prefix("~") {
@@ -103,6 +108,9 @@ impl Config {
         let amount = memory.strip_suffix(['M', 'G']).unwrap_or_default();
         if !amount.parse::<u32>().is_ok_and(|amount| amount > 0) {
             return Err(ConfigError::Memory(memory.clone()));
+        }
+        if *max_command_seconds == 0 {
+            return Err(ConfigError::NoCommandTime);
         }
         Ok(config)
     }
@@ -142,6 +150,7 @@ mod tests {
             ("[sandbox]\npath = [\"bin\"]", "bin"),
             ("[sandbox]\nmemory = \"lots\"", "lots"),
             ("[sandbox]\nmemory = \"0G\"", "0G"),
+            ("[sandbox]\nmax_command_seconds = 0", "max_command_seconds"),
         ] {
             let error = parse(text).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");

@@ -404,7 +404,10 @@ mod tests {
     async fn runs_tools_until_the_model_is_finished() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([
-            calls("shell", r#"{"command":"echo made > made.txt"}"#),
+            calls(
+                "shell",
+                r#"{"command":"echo made > made.txt","timeout_seconds":20}"#,
+            ),
             says("done"),
         ]);
         let mut events = Vec::new();
@@ -468,8 +471,14 @@ mod tests {
             turn
         };
         let model = ScriptedModel::new([
-            calls("shell", r#"{"command":"echo first-output"}"#),
-            nearly_full(calls("shell", r#"{"command":"echo second-output"}"#)),
+            calls(
+                "shell",
+                r#"{"command":"echo first-output","timeout_seconds":20}"#,
+            ),
+            nearly_full(calls(
+                "shell",
+                r#"{"command":"echo second-output","timeout_seconds":20}"#,
+            )),
             says("the note"),
             says("done"),
         ]);
@@ -679,7 +688,10 @@ mod tests {
     async fn a_cancelled_tool_stops_and_is_answered_on_resume() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([
-            calls("shell", r#"{"command":"sleep 2; touch late.txt"}"#),
+            calls(
+                "shell",
+                r#"{"command":"sleep 2; touch late.txt","timeout_seconds":20}"#,
+            ),
             says("resumed"),
         ]);
         let mut agent = fixture.agent(&model);

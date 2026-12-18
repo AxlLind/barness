@@ -10,7 +10,6 @@ use crate::model::{FunctionCall, ToolSpec};
 use crate::sandbox::{Exit, Sandbox};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
-const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +57,7 @@ struct ReadArguments {
 #[serde(deny_unknown_fields)]
 struct ShellArguments {
     command: String,
+    timeout_seconds: u64,
 }
 
 #[derive(Deserialize)]
@@ -105,9 +105,13 @@ impl Tools {
             ),
             spec(
                 "shell",
-                "Run a bash command in the project directory. It is stopped after 120 seconds. \
+                "Run a bash command in the project directory. It is stopped after timeout_seconds, \
+                 so allow enough time for slow commands such as builds and little for quick ones. \
                  Only project files persist between commands.",
-                json!({ "command": text() }),
+                json!({
+                    "command": text(),
+                    "timeout_seconds": { "type": "integer", "minimum": 1 },
+                }),
             ),
             spec(
                 "edit",
@@ -170,16 +174,20 @@ impl Tools {
         arguments: &str,
         max_output_bytes: usize,
     ) -> Result<ToolOutput, ToolError> {
-        let ShellArguments { command } = serde_json::from_str(arguments)?;
+        let ShellArguments {
+            command,
+            timeout_seconds,
+        } = serde_json::from_str(arguments)?;
+        let timeout = Duration::from_secs(timeout_seconds);
         let result = self
             .sandbox
-            .run(&command, SHELL_TIMEOUT, max_output_bytes)
+            .run(&command, timeout, max_output_bytes)
             .await
             .map_err(ToolError::Sandbox)?;
         let status = match result.exit {
             Exit::Code(code) => format!("[exit code {code}]"),
             Exit::Signal(signal) => format!("[killed by signal {signal}]"),
-            Exit::TimedOut => format!("[stopped after {} seconds]", SHELL_TIMEOUT.as_secs()),
+            Exit::TimedOut(limit) => format!("[stopped after {} seconds]", limit.as_secs()),
         };
         let mut content = result.output;
         if !content.is_empty() && !content.ends_with('\n') {
@@ -430,7 +438,12 @@ mod tests {
     #[tokio::test]
     async fn shell_reports_the_exit_code() {
         let (_root, tools) = fixture();
-        let output = call(&tools, "shell", json!({ "command": "printf hi; exit 2" })).await;
+        let output = call(
+            &tools,
+            "shell",
+            json!({ "command": "printf hi; exit 2", "timeout_seconds": 20 }),
+        )
+        .await;
         assert_eq!(output.content, "hi\n[exit code 2]");
         assert!(output.is_error);
     }
