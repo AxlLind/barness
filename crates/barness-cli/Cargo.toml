@@ -1,0 +1,12 @@
+[package]
+name = "barness-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "barness"
+path = "src/main.rs"
+
+[dependencies]
+barness-core.workspace = true
+tokio.workspace = true

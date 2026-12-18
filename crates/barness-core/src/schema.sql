@@ -1,0 +1,15 @@
+CREATE TABLE sessions (
+  id         INTEGER PRIMARY KEY,
+  project    TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE messages (
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  message    TEXT NOT NULL CHECK (json_valid(message)),
+  PRIMARY KEY (session_id, position)
+) STRICT;
+
+CREATE INDEX sessions_by_project ON sessions(project);

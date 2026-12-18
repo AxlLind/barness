@@ -1,0 +1,49 @@
+# Barness
+
+A custom AI agent harness in Rust, for coding and security research, running against a vLLM server.
+
+## No code comments
+
+This is the most important rule in this repository. Never write code comments in any language or config file. This includes doc comments, section headers, TODOs, explanatory notes, and commented-out code.
+
+- Express meaning through names, types, and tests.
+- If code needs explaining, restructure it until it does not.
+- Remove any comment you find in code you are editing.
+- Functional lines such as `#!/usr/bin/env bash` and Rust attributes are not comments.
+- If a comment seems truly unavoidable, ask the user first.
+
+## Layout
+
+- `crates/barness-core`: agent loop, model client, tools, sandbox, and SQLite session store. It must not depend on any user interface.
+- `crates/barness-cli`: the `barness` command, a thin frontend over the core.
+- `scripts/vllm.sh`: starts and stops the local test model.
+
+## Scope
+
+Keep changes small and get things working before adding features. Do not build ahead of the current step.
+
+## Checks
+
+Run all three in every iteration, after each code change and before reporting work as done:
+
+```bash
+cargo fmt
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+- Fix failures before moving on. Do not silence lints or weaken tests to get a pass.
+- New behavior comes with tests.
+- If a check fails or was skipped, say so.
+
+With the local model running:
+
+```bash
+cargo run -p barness-core --example live_check
+```
+
+## Local model
+
+`scripts/vllm.sh start|stop|status|logs`
+
+The server runs on the user's desktop machine. Do not remove or raise its memory, CPU, or GPU limits without asking.
