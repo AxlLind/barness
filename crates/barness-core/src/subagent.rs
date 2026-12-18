@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
 use serde::Deserialize;
 use serde_json::json;
-use tokio::task::{Id, JoinError, JoinSet};
+use tokio::task::JoinError;
+use tokio_util::task::JoinMap;
 
 use crate::model::ToolSpec;
 use crate::tools::spec;
@@ -73,8 +72,7 @@ pub(crate) struct Finished {
 
 #[derive(Default)]
 pub(crate) struct Subagents {
-    tasks: JoinSet<Result<String, String>>,
-    running: HashMap<Id, (i64, String)>,
+    running: JoinMap<(i64, String), Result<String, String>>,
 }
 
 impl Subagents {
@@ -88,39 +86,29 @@ impl Subagents {
         description: String,
         work: impl Future<Output = Result<String, String>> + Send + 'static,
     ) {
-        let task = self.tasks.spawn(work);
-        self.running.insert(task.id(), (session, description));
+        self.running.spawn((session, description), work);
     }
 
     pub(crate) fn try_next(&mut self) -> Option<Finished> {
-        let joined = self.tasks.try_join_next_with_id()?;
-        self.finished(joined)
+        self.running.try_join_next().map(finished)
     }
 
     pub(crate) async fn next(&mut self) -> Option<Finished> {
-        let joined = self.tasks.join_next_with_id().await?;
-        self.finished(joined)
+        self.running.join_next().await.map(finished)
     }
 
     pub(crate) async fn stop(&mut self) {
-        self.tasks.shutdown().await;
-        self.running.clear();
+        self.running.shutdown().await;
     }
+}
 
-    fn finished(
-        &mut self,
-        joined: Result<(Id, Result<String, String>), JoinError>,
-    ) -> Option<Finished> {
-        let (task, result) = match joined {
-            Ok(finished) => finished,
-            Err(error) => (error.id(), Err("it crashed".into())),
-        };
-        let (session, description) = self.running.remove(&task)?;
-        Some(Finished {
-            session,
-            description,
-            result,
-        })
+fn finished(
+    ((session, description), joined): ((i64, String), Result<Result<String, String>, JoinError>),
+) -> Finished {
+    Finished {
+        session,
+        description,
+        result: joined.unwrap_or_else(|_| Err("it crashed".into())),
     }
 }
 

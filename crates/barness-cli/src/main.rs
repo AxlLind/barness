@@ -11,16 +11,17 @@ use std::path::PathBuf;
 
 use barness_core::config::Config;
 use barness_core::model::ModelClient;
-use barness_core::runner::{AgentHandle, Command, Outcome, SessionUpdate, Update};
+use barness_core::runner::{AgentHandle, Command, Outcome, Update};
 use barness_core::sandbox::{Sandbox, find_project};
 use barness_core::tools::Tools;
 use clap::{Parser, Subcommand};
-use crossterm::style::Stylize;
+use ratatui::backend::IntoCrossterm;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use conversation::{Choice, Conversations};
-use transcript::{Piece, Tone, Transcript, describe_sessions};
+use transcript::{Piece, Transcript, describe_sessions};
+use tui::style;
 
 const AGENT_GONE: &str = "the agent stopped unexpectedly";
 
@@ -60,7 +61,6 @@ fn is_exit_command(line: &str) -> bool {
 fn problem(outcome: Outcome) -> Option<String> {
     match outcome {
         Outcome::Finished => None,
-        Outcome::ResponseTooLong => Some("stopped: the response was cut off".into()),
         Outcome::Cancelled => Some("cancelled".into()),
         Outcome::Failed(error) => Some(format!("error: {error}")),
     }
@@ -69,16 +69,10 @@ fn problem(outcome: Outcome) -> Option<String> {
 fn print_plain(pieces: Vec<Piece>, with_colors: bool) -> io::Result<()> {
     let mut output = stdout().lock();
     for Piece { tone, text } in pieces {
-        if !with_colors {
+        if with_colors {
+            write!(output, "{}", style(tone).into_crossterm().apply(text))?;
+        } else {
             write!(output, "{text}")?;
-            continue;
-        }
-        match tone {
-            Tone::Prompt | Tone::Answer => write!(output, "{text}")?,
-            Tone::Thinking | Tone::Output => write!(output, "{}", text.dim())?,
-            Tone::Call => write!(output, "{}", text.cyan())?,
-            Tone::Error | Tone::Removed => write!(output, "{}", text.red())?,
-            Tone::Added => write!(output, "{}", text.green())?,
         }
     }
     output.flush()
@@ -86,7 +80,7 @@ fn print_plain(pieces: Vec<Piece>, with_colors: bool) -> io::Result<()> {
 
 async fn run_once(
     agent: &AgentHandle,
-    updates: &mut UnboundedReceiver<SessionUpdate>,
+    updates: &mut UnboundedReceiver<Update>,
     prompt: String,
 ) -> Result<bool, Box<dyn Error>> {
     let with_colors = stdout().is_terminal();
@@ -95,7 +89,7 @@ async fn run_once(
     agent.send(Command::Message(prompt));
     loop {
         let update = tokio::select! {
-            update = updates.recv() => update.ok_or(AGENT_GONE)?.update,
+            update = updates.recv() => update.ok_or(AGENT_GONE)?,
             _ = interrupts.recv() => {
                 agent.send(Command::Cancel);
                 continue;

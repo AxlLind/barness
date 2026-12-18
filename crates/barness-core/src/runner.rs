@@ -2,7 +2,7 @@ use std::pin::pin;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{Agent, AgentError, Event, StopReason, drain};
+use crate::agent::{Agent, AgentError, Event, drain};
 use crate::model::Model;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,7 +14,6 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Finished,
-    ResponseTooLong,
     Cancelled,
     Failed(String),
 }
@@ -27,12 +26,6 @@ pub enum Update {
         outcome: Outcome,
         unread: Vec<String>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SessionUpdate {
-    pub session: i64,
-    pub update: Update,
 }
 
 #[derive(Debug)]
@@ -51,13 +44,14 @@ impl AgentHandle {
     }
 }
 
-pub fn start<M: Model>(agent: Agent<M>, updates: UnboundedSender<SessionUpdate>) -> AgentHandle {
+pub fn start<M: Model>(agent: Agent<M>) -> (AgentHandle, UnboundedReceiver<Update>) {
     let session = agent.session_id();
     let (commands, received) = unbounded_channel();
+    let (updates, reported) = unbounded_channel();
     tokio::spawn(serve(agent, received, move |update| {
-        let _ = updates.send(SessionUpdate { session, update });
+        let _ = updates.send(update);
     }));
-    AgentHandle { session, commands }
+    (AgentHandle { session, commands }, reported)
 }
 
 async fn serve<M: Model>(
@@ -95,11 +89,10 @@ async fn serve<M: Model>(
     }
 }
 
-impl From<Result<StopReason, AgentError>> for Outcome {
-    fn from(result: Result<StopReason, AgentError>) -> Self {
+impl From<Result<(), AgentError>> for Outcome {
+    fn from(result: Result<(), AgentError>) -> Self {
         match result {
-            Ok(StopReason::Finished) => Self::Finished,
-            Ok(StopReason::ResponseTooLong) => Self::ResponseTooLong,
+            Ok(()) => Self::Finished,
             Err(error) => Self::Failed(error.to_string()),
         }
     }
@@ -116,29 +109,26 @@ mod tests {
     fn start_scripted(
         fixture: &Fixture,
         turns: impl IntoIterator<Item = Turn>,
-        updates: &UnboundedSender<SessionUpdate>,
-    ) -> AgentHandle {
-        start(fixture.agent(ScriptedModel::new(turns)), updates.clone())
+    ) -> (AgentHandle, UnboundedReceiver<Update>) {
+        start(fixture.agent(ScriptedModel::new(turns)))
     }
 
     fn message(text: &str) -> Command {
         Command::Message(text.into())
     }
 
-    async fn wait_for_tool(updates: &mut UnboundedReceiver<SessionUpdate>) -> i64 {
-        loop {
-            let SessionUpdate { session, update } = updates.recv().await.unwrap();
-            if matches!(update, Update::Progress(Event::ToolStarted { .. })) {
-                return session;
-            }
-        }
+    async fn wait_for_tool(updates: &mut UnboundedReceiver<Update>) {
+        while !matches!(
+            updates.recv().await.unwrap(),
+            Update::Progress(Event::ToolStarted { .. })
+        ) {}
     }
 
-    async fn wait_for_stop(updates: &mut UnboundedReceiver<SessionUpdate>) -> (i64, Update) {
+    async fn wait_for_stop(updates: &mut UnboundedReceiver<Update>) -> Update {
         loop {
-            let SessionUpdate { session, update } = updates.recv().await.unwrap();
+            let update = updates.recv().await.unwrap();
             if matches!(update, Update::Stopped { .. }) {
-                return (session, update);
+                return update;
             }
         }
     }
@@ -153,35 +143,30 @@ mod tests {
     #[tokio::test]
     async fn a_run_is_reported_from_start_to_stop() {
         let fixture = Fixture::new();
-        let (sender, mut updates) = unbounded_channel();
-        let agent = start_scripted(&fixture, [says("hi")], &sender);
+        let (agent, mut updates) = start_scripted(&fixture, [says("hi")]);
         agent.send(message("hello"));
         assert_eq!(
             updates.recv().await.unwrap(),
-            SessionUpdate {
-                session: agent.session(),
-                update: Update::Started("hello".into()),
-            }
+            Update::Started("hello".into())
         );
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
     }
 
     #[tokio::test]
     async fn cancelling_returns_unread_messages_and_the_agent_stays_usable() {
         let fixture = Fixture::new();
-        let (sender, mut updates) = unbounded_channel();
-        let agent = start_scripted(&fixture, [calls("shell", WAIT), says("hi")], &sender);
+        let (agent, mut updates) = start_scripted(&fixture, [calls("shell", WAIT), says("hi")]);
         agent.send(message("wait"));
         wait_for_tool(&mut updates).await;
         agent.send(message("first"));
         agent.send(message("second"));
         agent.send(Command::Cancel);
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Cancelled, &["first", "second"]));
 
         agent.send(message("again"));
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
     }
 
@@ -197,8 +182,7 @@ mod tests {
             ],
             [shell("echo started > started; sleep 5; touch too-late")],
         );
-        let (sender, mut updates) = unbounded_channel();
-        let agent = start(fixture.agent(model), sender);
+        let (agent, mut updates) = start(fixture.agent(model));
         agent.send(message("go"));
         wait_for_tool(&mut updates).await;
         let started = fixture.project().join("started");
@@ -207,13 +191,13 @@ mod tests {
         }
         agent.send(message("how is it going?"));
         let expected = Update::Progress(Event::UserMessage("how is it going?".into()));
-        while updates.recv().await.unwrap().update != expected {}
+        while updates.recv().await.unwrap() != expected {}
         agent.send(Command::Cancel);
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Cancelled, &[]));
 
         agent.send(message("again"));
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
         let history = model.last_history();
         assert!(matches!(
@@ -226,35 +210,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agents_run_at_the_same_time_and_are_cancelled_separately() {
-        let (one, other) = (Fixture::new(), Fixture::new());
-        other.skip_session_id();
-        let (sender, mut updates) = unbounded_channel();
-        let first = start_scripted(&one, [calls("shell", WAIT)], &sender);
-        let second = start_scripted(&other, [calls("shell", WAIT)], &sender);
-        assert_ne!(first.session(), second.session());
-        first.send(message("wait"));
-        second.send(message("wait"));
-        let working = [
-            wait_for_tool(&mut updates).await,
-            wait_for_tool(&mut updates).await,
-        ];
-        assert!(working.contains(&first.session()) && working.contains(&second.session()));
-
-        for agent in [second, first] {
-            agent.send(Command::Cancel);
-            let expected = (agent.session(), stopped(Outcome::Cancelled, &[]));
-            assert_eq!(wait_for_stop(&mut updates).await, expected);
-        }
-    }
-
-    #[tokio::test]
     async fn failures_are_reported() {
         let fixture = Fixture::new();
-        let (sender, mut updates) = unbounded_channel();
-        let agent = start_scripted(&fixture, [], &sender);
+        let (agent, mut updates) = start_scripted(&fixture, []);
         agent.send(message("hello"));
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert!(matches!(
             update,
             Update::Stopped {
@@ -267,13 +227,11 @@ mod tests {
     #[tokio::test]
     async fn dropping_the_handle_stops_the_agent() {
         let fixture = Fixture::new();
-        let (sender, mut updates) = unbounded_channel();
-        let agent = start_scripted(&fixture, [calls("shell", WAIT)], &sender);
-        drop(sender);
+        let (agent, mut updates) = start_scripted(&fixture, [calls("shell", WAIT)]);
         agent.send(message("wait"));
         wait_for_tool(&mut updates).await;
         drop(agent);
-        let (_, update) = wait_for_stop(&mut updates).await;
+        let update = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Cancelled, &[]));
         assert_eq!(updates.recv().await, None);
     }

@@ -3,12 +3,12 @@ use std::time::{Duration, Instant};
 use std::{panic, thread};
 
 use barness_core::agent::Event as AgentEvent;
-use barness_core::runner::{Command, SessionUpdate, Update};
-use crossterm::cursor::{MoveTo, MoveToColumn, Show};
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
-use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
+use barness_core::runner::{Command, Update};
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::{MoveTo, MoveToColumn, Show};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -94,7 +94,7 @@ pub async fn converse(
         }
         loop {
             match conversation.updates.try_recv() {
-                Ok(SessionUpdate { update, .. }) => {
+                Ok(update) => {
                     is_changed = true;
                     screen.show(update)?;
                 }
@@ -414,7 +414,7 @@ fn append(line: &mut Line<'static>, text: &str, style: Style) {
     }
 }
 
-fn style(tone: Tone) -> Style {
+pub fn style(tone: Tone) -> Style {
     let plain = Style::default();
     match tone {
         Tone::Prompt => plain.bold(),

@@ -46,7 +46,7 @@ cargo test --workspace
 With the local model running:
 
 ```bash
-cargo run -p barness-core --example live_check
+cargo test -p barness-core --test live -- --ignored --test-threads=1
 ```
 
 ## Local model

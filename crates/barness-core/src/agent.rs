@@ -61,12 +61,6 @@ pub enum Event {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason {
-    Finished,
-    ResponseTooLong,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error(transparent)]
@@ -75,6 +69,8 @@ pub enum AgentError {
     Session(#[from] SessionError),
     #[error("the context is full and the model did not write a usable summary")]
     NoSummary,
+    #[error("the response was cut off")]
+    CutOff,
     #[error("the model gave an empty answer {MAX_EMPTY_ANSWERS} times in a row")]
     NoAnswer,
 }
@@ -134,7 +130,7 @@ impl<M: Model> Agent<M> {
         prompt: &str,
         mut on_event: impl FnMut(Event) + Send,
         inbox: &mut UnboundedReceiver<String>,
-    ) -> Result<StopReason, AgentError> {
+    ) -> Result<(), AgentError> {
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
 
@@ -161,7 +157,7 @@ impl<M: Model> Agent<M> {
                 is_finished = false;
             }
             if is_finished && self.subagents.count() == 0 {
-                return Ok(StopReason::Finished);
+                return Ok(());
             }
             if is_finished {
                 tokio::select! {
@@ -183,8 +179,6 @@ impl<M: Model> Agent<M> {
             let request = Request {
                 messages,
                 tools: self.tool_specs(),
-                max_tokens: None,
-                thinking: true,
             };
             let turn = respond(&self.model, &request, &mut on_event, |on_event, delta| {
                 on_event(Event::Delta(delta));
@@ -221,7 +215,7 @@ impl<M: Model> Agent<M> {
                 measurement.messages = self.session.messages().len();
             }
             if is_cut_off {
-                return Ok(StopReason::ResponseTooLong);
+                return Err(AgentError::CutOff);
             }
             is_finished = turn.tool_calls.is_empty();
             let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
@@ -268,8 +262,8 @@ impl<M: Model> Agent<M> {
             _ => "",
         };
         match stop {
-            Ok(StopReason::Finished) => Ok(answer.into()),
-            Ok(StopReason::ResponseTooLong) => Err(format!("its answer was cut off: {answer}")),
+            Ok(()) => Ok(answer.into()),
+            Err(AgentError::CutOff) => Err(format!("its answer was cut off: {answer}")),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -377,8 +371,6 @@ impl<M: Model> Agent<M> {
             let request = Request {
                 messages: compaction::summary_request(&replaced, bytes(percent)),
                 tools: Vec::new(),
-                max_tokens: None,
-                thinking: true,
             };
             let turn = match respond(&self.model, &request, on_event, |_, _| {}).await {
                 Ok(turn) => turn,
@@ -668,11 +660,6 @@ pub(crate) mod tests {
             self.tools.project()
         }
 
-        pub(crate) fn skip_session_id(&self) {
-            let database = self.root.path().join("data/barness.db");
-            Session::create(&database, self.root.path(), None).unwrap();
-        }
-
         pub(crate) fn agent(&self, model: &'static ScriptedModel) -> Agent<&'static ScriptedModel> {
             let database = self.root.path().join("data/barness.db");
             let project = self.tools.project();
@@ -702,7 +689,7 @@ pub(crate) mod tests {
             says("done"),
         ]);
         let mut events = Vec::new();
-        let stop = fixture
+        fixture
             .agent(model)
             .send(
                 "make a file",
@@ -712,7 +699,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        assert_eq!(stop, StopReason::Finished);
         assert!(fixture.tools.project().join("made.txt").exists());
         assert!(matches!(
             events.as_slice(),
@@ -779,13 +765,12 @@ pub(crate) mod tests {
         ]);
         let long_prompt = format!("goal {}", "x".repeat(WINDOW as usize));
         let mut events = Vec::new();
-        let stop = fixture
+        fixture
             .agent(model)
             .send(&long_prompt, |event| events.push(event), &mut no_messages())
             .await
             .unwrap();
 
-        assert_eq!(stop, StopReason::Finished);
         assert!(events.contains(&Event::Summarized("the note".into())));
         let summary_request = format!("{:?}", model.history(2));
         assert!(summary_request.contains("goal x"));
@@ -843,8 +828,7 @@ pub(crate) mod tests {
             says("whole answer"),
         ]);
         let mut agent = fixture.agent(model);
-        let stop = agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
-        assert_eq!(stop, StopReason::Finished);
+        agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         let log = format!("{:?}", agent.session.messages());
         assert!(log.contains("whole answer") && !log.contains("half an ans"));
     }
@@ -853,12 +837,11 @@ pub(crate) mod tests {
     async fn an_answer_cut_off_for_another_reason_stops() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([cut_off(says("half"))]);
-        let stop = fixture
+        let result = fixture
             .agent(model)
             .send("go", |_| {}, &mut no_messages())
-            .await
-            .unwrap();
-        assert_eq!(stop, StopReason::ResponseTooLong);
+            .await;
+        assert!(matches!(result, Err(AgentError::CutOff)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -867,7 +850,7 @@ pub(crate) mod tests {
         let failures = (0..8).map(|_| Err(ModelError::Truncated));
         let model = ScriptedModel::with_failures(failures.chain([Ok(says("back"))]));
         let mut delays = Vec::new();
-        let stop = fixture
+        fixture
             .agent(model)
             .send(
                 "go",
@@ -880,7 +863,6 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(stop, StopReason::Finished);
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
 
@@ -940,13 +922,12 @@ pub(crate) mod tests {
             Ok(says("done")),
         ]);
         let long_prompt = "x".repeat(WINDOW as usize * 3);
-        let stop = fixture
+        fixture
             .agent(model)
             .send(&long_prompt, |_| {}, &mut no_messages())
             .await
             .unwrap();
 
-        assert_eq!(stop, StopReason::Finished);
         let size = |request| format!("{:?}", model.history(request)).len();
         assert!(size(2) < size(1));
     }
@@ -963,13 +944,12 @@ pub(crate) mod tests {
             ],
         );
         let mut events = Vec::new();
-        let stop = fixture
+        fixture
             .agent(model)
             .send("go", |event| events.push(event), &mut no_messages())
             .await
             .unwrap();
 
-        assert_eq!(stop, StopReason::Finished);
         let history = model.last_history();
         let [
             ..,
@@ -1015,8 +995,7 @@ pub(crate) mod tests {
         };
         let model = ScriptedModel::new([only_thinks(), only_thinks(), says("done")]);
         let mut agent = fixture.agent(model);
-        let stop = agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
-        assert_eq!(stop, StopReason::Finished);
+        agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         assert!(
             matches!(model.last_history().last(), Some(Message::User { content })
             if content == EMPTY_ANSWER)
@@ -1099,7 +1078,7 @@ pub(crate) mod tests {
         let (sender, mut messages) = unbounded_channel();
         let mut later = vec!["one more thing"];
         let mut events = Vec::new();
-        let stop = fixture
+        fixture
             .agent(model)
             .send(
                 "go",
@@ -1119,7 +1098,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        assert_eq!(stop, StopReason::Finished);
         assert!(events.contains(&Event::UserMessage("wrong file".into())));
         assert!(matches!(
             model.history(1).as_slice(),
@@ -1193,12 +1171,11 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let steps = (0..200).map(|_| calls("unknown", "{}"));
         let model = ScriptedModel::new(steps.chain([says("done")]));
-        let stop = fixture
+        fixture
             .agent(model)
             .send("go", |_| {}, &mut no_messages())
             .await
             .unwrap();
-        assert_eq!(stop, StopReason::Finished);
         assert_eq!(model.requests.lock().unwrap().len(), 201);
     }
 }

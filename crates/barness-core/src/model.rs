@@ -83,8 +83,6 @@ pub struct ToolSpec {
 pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
-    pub max_tokens: Option<u32>,
-    pub thinking: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,11 +176,8 @@ impl ModelClient {
             "messages": request.messages.iter().map(wire_message).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": { "include_usage": true },
-            "chat_template_kwargs": { "enable_thinking": request.thinking },
+            "chat_template_kwargs": { "enable_thinking": true },
         });
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_tokens"] = max_tokens.into();
-        }
         if let Some(temperature) = self.config.temperature {
             body["temperature"] = temperature.into();
         }
@@ -444,22 +439,17 @@ mod tests {
     }
 
     #[test]
-    fn limits_and_temperature_are_left_to_the_server_unless_set() {
+    fn the_temperature_is_left_to_the_server_unless_set() {
         let mut client = ModelClient::new(ModelConfig::default()).unwrap();
-        let mut request = Request {
+        let request = Request {
             messages: Vec::new(),
             tools: Vec::new(),
-            max_tokens: None,
-            thinking: true,
         };
         let body = client.body(&request);
-        assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
 
-        request.max_tokens = Some(10);
         client.config.temperature = Some(0.5);
         let body = client.body(&request);
-        assert_eq!(body["max_tokens"], 10);
         assert_eq!(body["temperature"], 0.5);
     }
 

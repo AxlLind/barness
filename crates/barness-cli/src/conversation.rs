@@ -3,10 +3,10 @@ use std::path::PathBuf;
 
 use barness_core::agent::Agent;
 use barness_core::model::{Message, ModelClient};
-use barness_core::runner::{self, AgentHandle, SessionUpdate};
+use barness_core::runner::{self, AgentHandle, Update};
 use barness_core::session::{Session, SessionSummary};
 use barness_core::tools::Tools;
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Choice {
@@ -25,7 +25,7 @@ pub struct Conversations {
 
 pub struct Conversation {
     pub agent: AgentHandle,
-    pub updates: UnboundedReceiver<SessionUpdate>,
+    pub updates: UnboundedReceiver<Update>,
     pub earlier: Vec<Message>,
     pub prompts: Vec<String>,
 }
@@ -51,9 +51,9 @@ impl Conversations {
             self.system_prompt.clone(),
             self.tools.project_instructions(&self.start)?,
         );
-        let (sender, updates) = unbounded_channel();
+        let (agent, updates) = runner::start(agent);
         Ok(Conversation {
-            agent: runner::start(agent, sender),
+            agent,
             updates,
             earlier,
             prompts,
