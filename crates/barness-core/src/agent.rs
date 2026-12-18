@@ -65,17 +65,25 @@ pub struct Agent<M> {
     tools: Tools,
     session: Session,
     system_prompt: String,
+    project_instructions: Option<String>,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
 }
 
 impl<M: Model> Agent<M> {
-    pub fn new(model: M, tools: Tools, session: Session, system_prompt: String) -> Self {
+    pub fn new(
+        model: M,
+        tools: Tools,
+        session: Session,
+        system_prompt: String,
+        project_instructions: Option<String>,
+    ) -> Self {
         Self {
             model,
             tools,
             session,
             system_prompt,
+            project_instructions,
             context_window: None,
             measurement: None,
         }
@@ -220,7 +228,13 @@ impl<M: Model> Agent<M> {
     fn prepare_history(&mut self) -> Result<(), SessionError> {
         if self.session.messages().is_empty() {
             let project = self.tools.project().display().to_string();
-            let prompt = self.system_prompt.replace("{project}", &project);
+            let mut prompt = self.system_prompt.replace("{project}", &project);
+            if let Some(instructions) = &self.project_instructions {
+                prompt.push_str(&format!(
+                    "\n\n<project_instructions>\nThese are the project's own rules, from its AGENTS.md. \
+                     Follow them.\n\n{instructions}\n</project_instructions>\n"
+                ));
+            }
             self.session.append(Message::system(prompt))?;
         }
         for call in self.session.unanswered_tool_calls() {
@@ -375,7 +389,14 @@ mod tests {
             let session = Session::resume_latest(&database, project)
                 .unwrap()
                 .unwrap_or_else(|| Session::create(&database, project).unwrap());
-            Agent::new(model, self.tools.clone(), session, "in {project}".into())
+            let instructions = Some("use tabs".into());
+            Agent::new(
+                model,
+                self.tools.clone(),
+                session,
+                "in {project}".into(),
+                instructions,
+            )
         }
     }
 
@@ -582,6 +603,20 @@ mod tests {
             agent.context_window = Some(window);
             assert_eq!(agent.max_output_bytes(calls), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn the_system_prompt_names_the_project_and_includes_its_instructions() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([says("hi")]);
+        fixture
+            .agent(&model)
+            .send("go", |_| {}, || None)
+            .await
+            .unwrap();
+        let project = fixture.tools.project().display().to_string();
+        assert!(matches!(&model.history(0)[0], Message::System { content }
+            if content.starts_with(&format!("in {project}")) && content.contains("use tabs")));
     }
 
     #[tokio::test]

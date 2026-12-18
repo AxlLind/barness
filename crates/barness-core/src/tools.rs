@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::model::{FunctionCall, ToolSpec};
 use crate::sandbox::{Exit, Sandbox};
 
+const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -19,7 +20,7 @@ pub struct ToolOutput {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum ToolError {
+pub enum ToolError {
     #[error("unknown tool {0}")]
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
@@ -79,6 +80,19 @@ impl Tools {
 
     pub fn project(&self) -> &Path {
         self.sandbox.project()
+    }
+
+    pub fn project_instructions(&self) -> Result<Option<String>, ToolError> {
+        if self
+            .project()
+            .join(INSTRUCTIONS_FILE)
+            .symlink_metadata()
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let file = self.resolve(INSTRUCTIONS_FILE)?;
+        read_text(&file, INSTRUCTIONS_FILE).map(Some)
     }
 
     pub fn specs() -> Vec<ToolSpec> {
@@ -354,6 +368,24 @@ mod tests {
         }
         assert!(!home.join("planted").exists());
         assert!(!home.join("new").exists());
+    }
+
+    #[test]
+    fn project_instructions_are_optional_and_stay_inside_the_project() {
+        let (_root, tools) = fixture();
+        let file = tools.project().join("AGENTS.md");
+        assert_eq!(tools.project_instructions().unwrap(), None);
+        fs::write(&file, "use tabs").unwrap();
+        assert_eq!(
+            tools.project_instructions().unwrap().as_deref(),
+            Some("use tabs")
+        );
+        fs::remove_file(&file).unwrap();
+        symlink(tools.project().parent().unwrap().join("secret"), &file).unwrap();
+        assert!(matches!(
+            tools.project_instructions(),
+            Err(ToolError::OutsideProject(_))
+        ));
     }
 
     #[tokio::test]

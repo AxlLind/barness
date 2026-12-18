@@ -17,25 +17,29 @@ use tokio::signal::ctrl_c;
 
 use transcript::{Piece, Tone, Transcript};
 
-const USAGE: &str = "usage: barness [--continue] [prompt]";
+const USAGE: &str = "usage: barness [--continue] [--no-project-instructions] [prompt]";
 
 struct Options {
     resume: bool,
+    skip_instructions: bool,
     prompt: String,
 }
 
 fn parse(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut resume = false;
+    let mut skip_instructions = false;
     let mut words = Vec::new();
     for argument in arguments {
         match argument.as_str() {
             "--continue" if words.is_empty() => resume = true,
+            "--no-project-instructions" if words.is_empty() => skip_instructions = true,
             flag if flag.starts_with('-') && words.is_empty() => return Err(USAGE.into()),
             _ => words.push(argument),
         }
     }
     Ok(Options {
         resume,
+        skip_instructions,
         prompt: words.join(" "),
     })
 }
@@ -106,6 +110,11 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         &home,
         config.sandbox,
     )?);
+    let instructions = if options.skip_instructions {
+        None
+    } else {
+        tools.project_instructions()?
+    };
     let session = if options.resume {
         Session::resume_latest(&database, tools.project())?
             .ok_or("there is no session to continue in this directory")?
@@ -114,7 +123,7 @@ async fn run() -> Result<bool, Box<dyn Error>> {
     };
     eprintln!("session {}", session.id());
     let history = session.recent_prompts()?;
-    let mut agent = Agent::new(model, tools, session, config.system_prompt);
+    let mut agent = Agent::new(model, tools, session, config.system_prompt, instructions);
 
     if interactive {
         tui::converse(&mut agent, history).await?;
@@ -144,8 +153,13 @@ mod tests {
     #[test]
     fn flags_are_only_read_before_the_prompt() {
         let options = parsed(&["--continue", "explain", "--continue"]).unwrap();
-        assert!(options.resume);
+        assert!(options.resume && !options.skip_instructions);
         assert_eq!(options.prompt, "explain --continue");
+        assert!(
+            parsed(&["--no-project-instructions"])
+                .unwrap()
+                .skip_instructions
+        );
         assert!(parsed(&["--unknown"]).is_err());
     }
 
