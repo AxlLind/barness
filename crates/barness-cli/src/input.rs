@@ -33,21 +33,27 @@ impl Input {
         self.area = text_area("");
     }
 
-    pub fn handle(&mut self, event: Event, may_submit: bool) -> Option<Action> {
+    pub fn put_back(&mut self, text: &str) {
+        let typed = self.area.lines().join("\n");
+        self.area = match typed.as_str() {
+            "" => text_area(text),
+            typed => text_area(&format!("{text}\n{typed}")),
+        };
+    }
+
+    pub fn handle(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Paste(text) => {
                 self.area
                     .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
                 None
             }
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                self.handle_key(key, may_submit)
-            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => self.handle_key(key),
             _ => None,
         }
     }
 
-    fn handle_key(&mut self, key: KeyEvent, may_submit: bool) -> Option<Action> {
+    fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let single_line = self.area.lines().len() == 1;
         match key.code {
@@ -58,7 +64,7 @@ impl Input {
             }
             KeyCode::Enter => {
                 let text = self.area.lines().join("\n");
-                if may_submit && !text.trim().is_empty() {
+                if !text.trim().is_empty() {
                     self.history.push(text.clone());
                     self.clear();
                     return Some(Action::Submit(text));
@@ -92,7 +98,7 @@ mod tests {
     use super::*;
 
     fn press(input: &mut Input, code: KeyCode, modifiers: KeyModifiers) -> Option<Action> {
-        input.handle(Event::Key(KeyEvent::new(code, modifiers)), true)
+        input.handle(Event::Key(KeyEvent::new(code, modifiers)))
     }
 
     fn type_text(input: &mut Input, text: &str) {
@@ -102,13 +108,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_submits_and_clears_but_only_when_allowed() {
+    fn enter_submits_and_clears_unless_the_input_is_empty() {
         let mut input = Input::new(Vec::new());
         assert_eq!(press(&mut input, KeyCode::Enter, KeyModifiers::NONE), None);
         type_text(&mut input, "hi");
-        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(input.handle(enter, false), None);
-        assert_eq!(input.area.lines(), ["hi"]);
         assert_eq!(
             press(&mut input, KeyCode::Enter, KeyModifiers::NONE),
             Some(Action::Submit("hi".into()))
@@ -119,13 +122,24 @@ mod tests {
     #[test]
     fn pasted_and_alt_enter_newlines_do_not_submit() {
         let mut input = Input::new(Vec::new());
-        assert_eq!(input.handle(Event::Paste("a\r\nb".into()), true), None);
+        assert_eq!(input.handle(Event::Paste("a\r\nb".into())), None);
         press(&mut input, KeyCode::Enter, KeyModifiers::ALT);
         type_text(&mut input, "c");
         assert_eq!(
             press(&mut input, KeyCode::Enter, KeyModifiers::NONE),
             Some(Action::Submit("a\nb\nc".into()))
         );
+    }
+
+    #[test]
+    fn text_put_back_goes_before_what_was_typed_since() {
+        let mut input = Input::new(Vec::new());
+        input.put_back("queued");
+        assert_eq!(input.area.lines(), ["queued"]);
+        input.clear();
+        type_text(&mut input, "typed");
+        input.put_back("queued");
+        assert_eq!(input.area.lines(), ["queued", "typed"]);
     }
 
     #[test]

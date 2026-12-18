@@ -142,27 +142,24 @@ impl Session {
             return self.messages.clone();
         };
         let (summarized, kept) = self.messages.split_at(*first_kept);
-        let mut handover = format!(
-            "The earlier part of this conversation was replaced by this handover note:\n\n{text}"
-        );
-        let kept = match kept {
-            [Message::User { content }, rest @ ..] => {
-                handover.push_str(&format!("\n\nThe user's latest message:\n\n{content}"));
-                rest
-            }
+        let (last_prompt, kept) = match kept {
+            [Message::User { content }, rest @ ..] => (Some(content), rest),
             _ => {
-                let latest = summarized.iter().rev().find_map(|message| match message {
+                let last = summarized.iter().rev().find_map(|message| match message {
                     Message::User { content } => Some(content),
                     _ => None,
                 });
-                if let Some(content) = latest {
-                    handover.push_str(&format!(
-                        "\n\nThe request you are working on, exactly as the user wrote it:\n\n{content}"
-                    ));
-                }
-                kept
+                (last, kept)
             }
         };
+        let mut handover = format!(
+            "The earlier part of this conversation was replaced by this handover note:\n\n{text}"
+        );
+        if let Some(prompt) = last_prompt {
+            handover.push_str(&format!(
+                "\n\nThe user's last message up to this point, word for word:\n\n{prompt}"
+            ));
+        }
         let mut context = vec![self.messages[0].clone(), Message::user(handover)];
         context.extend_from_slice(kept);
         context

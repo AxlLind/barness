@@ -73,9 +73,11 @@ async fn run_once(agent: &mut Agent<ModelClient>, prompt: &str) -> bool {
     let with_colors = stdout().is_terminal();
     let mut transcript = Transcript::new();
     let result = tokio::select! {
-        result = agent.send(prompt, |event| {
-            print_plain(transcript.render(&event), with_colors);
-        }) => Some(result),
+        result = agent.send(
+            prompt,
+            |event| print_plain(transcript.render(&event), with_colors),
+            || None,
+        ) => Some(result),
         _ = ctrl_c() => None,
     };
     print_plain(transcript.finish(), with_colors);

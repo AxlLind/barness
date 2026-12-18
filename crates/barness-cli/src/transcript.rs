@@ -66,6 +66,10 @@ impl Transcript {
             }
             Event::ToolFinished(output) => vec![describe_output(output)],
             Event::ContextUsed(_) => Vec::new(),
+            Event::UserMessage(text) => vec![
+                self.enter(Section::Tool),
+                Piece::new(Tone::Prompt, format!("> {}\n", printable(text))),
+            ],
             Event::Retrying { problem, delay } => {
                 let seconds = delay.as_secs();
                 let text = format!("{}, retrying in {seconds}s\n", printable(problem));

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{self, stdout};
 use std::pin::pin;
 use std::time::{Duration, Instant};
@@ -30,9 +31,13 @@ pub async fn converse<M: Model>(agent: &mut Agent<M>, history: Vec<String>) -> i
     let mut screen = Screen::open(Input::new(history))?;
     loop {
         screen.draw("enter to send, alt-enter for a new line, ctrl-d to quit")?;
-        match screen.input.handle(event::read()?, true) {
+        match screen.input.handle(event::read()?) {
             Some(Action::Submit(prompt)) if is_exit_command(&prompt) => return Ok(()),
-            Some(Action::Submit(prompt)) => screen.run(agent, &prompt).await?,
+            Some(Action::Submit(prompt)) => {
+                if screen.run(agent, &prompt).await? == AfterRun::Quit {
+                    return Ok(());
+                }
+            }
             Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
             Some(Action::Interrupt | Action::Quit) => return Ok(()),
             None => {}
@@ -46,6 +51,12 @@ fn waiting_event() -> io::Result<Option<Event>> {
     } else {
         Ok(None)
     }
+}
+
+#[derive(PartialEq)]
+enum AfterRun {
+    Continue,
+    Quit,
 }
 
 struct Screen {
@@ -77,7 +88,7 @@ impl Screen {
         Ok(screen)
     }
 
-    async fn run<M: Model>(&mut self, agent: &mut Agent<M>, prompt: &str) -> io::Result<()> {
+    async fn run<M: Model>(&mut self, agent: &mut Agent<M>, prompt: &str) -> io::Result<AfterRun> {
         let shown_prompt = format!("\n> {}\n\n", printable(prompt));
         self.print(vec![Piece::new(Tone::Prompt, shown_prompt)])?;
 
@@ -86,35 +97,58 @@ impl Screen {
         let mut clock = tokio::time::interval(KEY_INTERVAL);
         clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (sender, mut progress) = unbounded_channel();
+        let queued = RefCell::new(Vec::<String>::new());
+        let mut after_run = AfterRun::Continue;
         let result = {
-            let mut work = pin!(agent.send(prompt, |event| {
-                let _ = sender.send(event);
-            }));
+            let mut work = pin!(agent.send(
+                prompt,
+                |event| {
+                    let _ = sender.send(event);
+                },
+                || {
+                    let messages = queued.take();
+                    (!messages.is_empty()).then(|| messages.join("\n\n"))
+                },
+            ));
             'working: loop {
                 tokio::select! {
                     result = &mut work => break Some(result),
                     _ = clock.tick() => {}
                 }
                 while let Some(event) = waiting_event()? {
-                    if self.input.handle(event, false) == Some(Action::Interrupt) {
-                        break 'working None;
+                    match self.input.handle(event) {
+                        Some(Action::Submit(message)) if is_exit_command(&message) => {
+                            after_run = AfterRun::Quit;
+                            break 'working None;
+                        }
+                        Some(Action::Submit(message)) => queued.borrow_mut().push(message),
+                        Some(Action::Interrupt) => break 'working None,
+                        Some(Action::Quit) | None => {}
                     }
                 }
                 while let Ok(event) = progress.try_recv() {
                     self.show(&mut transcript, &event)?;
                 }
                 let seconds = started.elapsed().as_secs();
-                self.draw(&format!("working {seconds}s, ctrl-c to cancel"))?;
+                let status = match queued.borrow().last() {
+                    Some(message) => format!("working {seconds}s, queued: {}", printable(message)),
+                    None => format!("working {seconds}s, enter to steer, ctrl-c to cancel"),
+                };
+                self.draw(&status.replace('\n', " "))?;
             }
         };
         while let Ok(event) = progress.try_recv() {
             self.show(&mut transcript, &event)?;
         }
         self.print(transcript.finish())?;
-        match problem(result) {
-            Some(problem) => self.print(vec![Piece::new(Tone::Error, problem + "\n")]),
-            None => Ok(()),
+        if let Some(problem) = problem(result) {
+            self.print(vec![Piece::new(Tone::Error, problem + "\n")])?;
         }
+        let unread = queued.take();
+        if !unread.is_empty() {
+            self.input.put_back(&unread.join("\n"));
+        }
+        Ok(after_run)
     }
 
     fn show(&mut self, transcript: &mut Transcript, event: &AgentEvent) -> io::Result<()> {

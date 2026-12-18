@@ -32,6 +32,7 @@ pub struct ContextUsage {
 pub enum Event {
     Delta(Delta),
     ContextUsed(ContextUsage),
+    UserMessage(String),
     Summarizing,
     Summarized(String),
     Retrying { problem: String, delay: Duration },
@@ -83,6 +84,7 @@ impl<M: Model> Agent<M> {
         &mut self,
         prompt: &str,
         mut on_event: impl FnMut(Event),
+        mut take_message: impl FnMut() -> Option<String>,
     ) -> Result<StopReason, AgentError> {
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
@@ -92,7 +94,14 @@ impl<M: Model> Agent<M> {
                 with_retries(&mut on_event, async |_| self.model.context_window().await).await?;
         }
 
+        let mut is_finished = false;
         loop {
+            if let Some(message) = take_message() {
+                self.session.append(Message::user(&message))?;
+                on_event(Event::UserMessage(message));
+            } else if is_finished {
+                return Ok(StopReason::Finished);
+            }
             self.summarize_if_full(&mut on_event).await?;
             let request = Request {
                 messages: self.session.context(),
@@ -129,9 +138,7 @@ impl<M: Model> Agent<M> {
             if is_cut_off {
                 return Ok(StopReason::ResponseTooLong);
             }
-            if turn.tool_calls.is_empty() {
-                return Ok(StopReason::Finished);
-            }
+            is_finished = turn.tool_calls.is_empty();
             let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
             for call in turn.tool_calls {
                 on_event(Event::ToolStarted {
@@ -379,7 +386,7 @@ mod tests {
         let mut events = Vec::new();
         let stop = fixture
             .agent(&model)
-            .send("make a file", |event| events.push(event))
+            .send("make a file", |event| events.push(event), || None)
             .await
             .unwrap();
 
@@ -418,7 +425,10 @@ mod tests {
         }]);
         let mut events = Vec::new();
         let mut agent = fixture.agent(&model);
-        agent.send("hi", |event| events.push(event)).await.unwrap();
+        agent
+            .send("hi", |event| events.push(event), || None)
+            .await
+            .unwrap();
         let usage = ContextUsage {
             tokens: 1050,
             window: Some(WINDOW),
@@ -443,7 +453,7 @@ mod tests {
         let mut events = Vec::new();
         let stop = fixture
             .agent(&model)
-            .send(&long_prompt, |event| events.push(event))
+            .send(&long_prompt, |event| events.push(event), || None)
             .await
             .unwrap();
 
@@ -481,13 +491,13 @@ mod tests {
             says("done"),
         ]);
         let mut agent = fixture.agent(&usable);
-        agent.send("go", |_| {}).await.unwrap();
+        agent.send("go", |_| {}, || None).await.unwrap();
         assert!(format!("{:?}", agent.session.context()).contains("note"));
 
         let fixture = Fixture::new();
         let unusable = ScriptedModel::new([full(), says(""), says(""), says("")]);
         let mut agent = fixture.agent(&unusable);
-        let result = agent.send("go", |_| {}).await;
+        let result = agent.send("go", |_| {}, || None).await;
         assert!(matches!(result, Err(AgentError::NoSummary)));
         assert_eq!(agent.session.context(), agent.session.messages());
     }
@@ -505,7 +515,7 @@ mod tests {
             says("whole answer"),
         ]);
         let mut agent = fixture.agent(&model);
-        let stop = agent.send("go", |_| {}).await.unwrap();
+        let stop = agent.send("go", |_| {}, || None).await.unwrap();
         assert_eq!(stop, StopReason::Finished);
         let log = format!("{:?}", agent.session.messages());
         assert!(log.contains("whole answer") && !log.contains("half an ans"));
@@ -515,7 +525,11 @@ mod tests {
     async fn an_answer_cut_off_for_another_reason_stops() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([cut_off(says("half"))]);
-        let stop = fixture.agent(&model).send("go", |_| {}).await.unwrap();
+        let stop = fixture
+            .agent(&model)
+            .send("go", |_| {}, || None)
+            .await
+            .unwrap();
         assert_eq!(stop, StopReason::ResponseTooLong);
     }
 
@@ -527,11 +541,15 @@ mod tests {
         let mut delays = Vec::new();
         let stop = fixture
             .agent(&model)
-            .send("go", |event| {
-                if let Event::Retrying { delay, .. } = event {
-                    delays.push(delay.as_secs());
-                }
-            })
+            .send(
+                "go",
+                |event| {
+                    if let Event::Retrying { delay, .. } = event {
+                        delays.push(delay.as_secs());
+                    }
+                },
+                || None,
+            )
             .await
             .unwrap();
         assert_eq!(stop, StopReason::Finished);
@@ -542,7 +560,7 @@ mod tests {
     async fn rejected_requests_are_not_retried() {
         let fixture = Fixture::new();
         let model = ScriptedModel::with_failures([Err(rejected())]);
-        let result = fixture.agent(&model).send("go", |_| {}).await;
+        let result = fixture.agent(&model).send("go", |_| {}, || None).await;
         assert!(matches!(result, Err(AgentError::Model(_))));
         assert_eq!(model.requests.borrow().len(), 1);
     }
@@ -564,10 +582,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn messages_sent_during_work_are_read_before_the_next_step() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([calls("unknown", "{}"), says("done"), says("really done")]);
+        let mut waiting = VecDeque::from([
+            None,
+            Some("wrong file".to_owned()),
+            Some("one more thing".to_owned()),
+        ]);
+        let mut events = Vec::new();
+        let stop = fixture
+            .agent(&model)
+            .send(
+                "go",
+                |event| events.push(event),
+                || waiting.pop_front().flatten(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(stop, StopReason::Finished);
+        assert!(events.contains(&Event::UserMessage("wrong file".into())));
+        assert!(matches!(
+            model.history(1).as_slice(),
+            [.., Message::Tool { .. }, Message::User { content }] if content == "wrong file"
+        ));
+        assert!(matches!(
+            model.history(2).as_slice(),
+            [.., Message::Assistant { content, .. }, Message::User { content: later }]
+                if content == "done" && later == "one more thing"
+        ));
+    }
+
+    #[tokio::test]
     async fn unparseable_arguments_are_reported_and_kept_out_of_history() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([calls("shell", r#"{"command":"#), says("sorry")]);
-        fixture.agent(&model).send("go", |_| {}).await.unwrap();
+        fixture
+            .agent(&model)
+            .send("go", |_| {}, || None)
+            .await
+            .unwrap();
 
         let history = model.history(1);
         let [
@@ -590,13 +645,16 @@ mod tests {
             says("resumed"),
         ]);
         let mut agent = fixture.agent(&model);
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(500), agent.send("go", |_| {})).await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(500),
+            agent.send("go", |_| {}, || None),
+        )
+        .await;
         assert!(cancelled.is_err());
         drop(agent);
 
         let mut resumed = fixture.agent(&model);
-        resumed.send("continue", |_| {}).await.unwrap();
+        resumed.send("continue", |_| {}, || None).await.unwrap();
         let history = model.history(1);
         let [.., Message::Tool { content, .. }, Message::User { .. }] = history.as_slice() else {
             panic!("unexpected history {history:?}");
@@ -611,7 +669,11 @@ mod tests {
         let fixture = Fixture::new();
         let steps = (0..200).map(|_| calls("unknown", "{}"));
         let model = ScriptedModel::new(steps.chain([says("done")]));
-        let stop = fixture.agent(&model).send("go", |_| {}).await.unwrap();
+        let stop = fixture
+            .agent(&model)
+            .send("go", |_| {}, || None)
+            .await
+            .unwrap();
         assert_eq!(stop, StopReason::Finished);
         assert_eq!(model.requests.borrow().len(), 201);
     }
