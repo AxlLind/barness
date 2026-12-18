@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::config::ModelConfig;
 use crate::sse::SseDecoder;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -150,36 +151,26 @@ pub trait Model {
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     http: reqwest::Client,
-    base_url: String,
-    model: String,
-    temperature: Option<f32>,
+    config: ModelConfig,
 }
 
 impl ModelClient {
-    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Result<Self, ModelError> {
+    pub fn new(config: ModelConfig) -> Result<Self, ModelError> {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(SILENCE_TIMEOUT)
             .tcp_keepalive(KEEPALIVE_INTERVAL)
             .build()?;
-        Ok(Self {
-            http,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            model: model.into(),
-            temperature: None,
-        })
+        Ok(Self { http, config })
     }
 
-    pub fn with_temperature(self, temperature: Option<f32>) -> Self {
-        Self {
-            temperature,
-            ..self
-        }
+    fn url(&self, endpoint: &str) -> String {
+        format!("{}/{endpoint}", self.config.base_url.trim_end_matches('/'))
     }
 
     fn body(&self, request: &Request) -> Value {
         let mut body = json!({
-            "model": self.model,
+            "model": self.config.name,
             "messages": request.messages,
             "stream": true,
             "stream_options": { "include_usage": true },
@@ -188,7 +179,7 @@ impl ModelClient {
         if let Some(max_tokens) = request.max_tokens {
             body["max_tokens"] = max_tokens.into();
         }
-        if let Some(temperature) = self.temperature {
+        if let Some(temperature) = self.config.temperature {
             body["temperature"] = temperature.into();
         }
         if !request.tools.is_empty() {
@@ -216,14 +207,14 @@ impl Model for ModelClient {
     async fn context_window(&self) -> Result<Option<u32>, ModelError> {
         let models: ModelList = self
             .http
-            .get(format!("{}/models", self.base_url))
+            .get(self.url("models"))
             .timeout(Duration::from_secs(5))
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-        Ok(models.window_of(&self.model))
+        Ok(models.window_of(&self.config.name))
     }
 
     async fn respond(
@@ -233,7 +224,7 @@ impl Model for ModelClient {
     ) -> Result<Turn, ModelError> {
         let mut response = self
             .http
-            .post(format!("{}/chat/completions", self.base_url))
+            .post(self.url("chat/completions"))
             .json(&self.body(request))
             .send()
             .await?;
@@ -426,7 +417,7 @@ mod tests {
 
     #[test]
     fn limits_and_temperature_are_left_to_the_server_unless_set() {
-        let client = ModelClient::new("http://localhost/v1", "m").unwrap();
+        let mut client = ModelClient::new(ModelConfig::default()).unwrap();
         let mut request = Request {
             messages: Vec::new(),
             tools: Vec::new(),
@@ -438,7 +429,8 @@ mod tests {
         assert!(body.get("temperature").is_none());
 
         request.max_tokens = Some(10);
-        let body = client.with_temperature(Some(0.5)).body(&request);
+        client.config.temperature = Some(0.5);
+        let body = client.body(&request);
         assert_eq!(body["max_tokens"], 10);
         assert_eq!(body["temperature"], 0.5);
     }

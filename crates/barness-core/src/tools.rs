@@ -280,6 +280,7 @@ fn read_text(file: &Path, shown_path: &str) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SandboxConfig;
     use std::os::unix::fs::symlink;
 
     fn fixture() -> (tempfile::TempDir, Tools) {
@@ -287,7 +288,7 @@ mod tests {
         let home = root.path().join("home");
         fs::create_dir_all(home.join("project")).unwrap();
         fs::write(home.join("secret"), "secret").unwrap();
-        let sandbox = Sandbox::new(&home.join("project"), &home).unwrap();
+        let sandbox = Sandbox::new(&home.join("project"), &home, SandboxConfig::default()).unwrap();
         (root, Tools::new(sandbox))
     }
 

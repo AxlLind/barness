@@ -7,7 +7,6 @@ use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, Turn};
 use crate::session::{Session, SessionError};
 use crate::tools::{ToolOutput, Tools};
 
-const SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
 const ASSUMED_WINDOW: u32 = 128_000;
 const MIN_BYTES_PER_TOKEN: usize = 3;
 const MAX_OUTPUT_WINDOW_PERCENT: usize = 10;
@@ -65,16 +64,18 @@ pub struct Agent<M> {
     model: M,
     tools: Tools,
     session: Session,
+    system_prompt: String,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
 }
 
 impl<M: Model> Agent<M> {
-    pub fn new(model: M, tools: Tools, session: Session) -> Self {
+    pub fn new(model: M, tools: Tools, session: Session, system_prompt: String) -> Self {
         Self {
             model,
             tools,
             session,
+            system_prompt,
             context_window: None,
             measurement: None,
         }
@@ -219,7 +220,7 @@ impl<M: Model> Agent<M> {
     fn prepare_history(&mut self) -> Result<(), SessionError> {
         if self.session.messages().is_empty() {
             let project = self.tools.project().display().to_string();
-            let prompt = SYSTEM_PROMPT.replace("{project}", &project);
+            let prompt = self.system_prompt.replace("{project}", &project);
             self.session.append(Message::system(prompt))?;
         }
         for call in self.session.unanswered_tool_calls() {
@@ -264,6 +265,7 @@ fn message_with_parseable_arguments(turn: &Turn) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::SandboxConfig;
     use crate::model::FunctionCall;
     use crate::sandbox::Sandbox;
     use std::cell::RefCell;
@@ -359,7 +361,8 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().join("home");
             fs::create_dir_all(home.join("project")).unwrap();
-            let sandbox = Sandbox::new(&home.join("project"), &home).unwrap();
+            let sandbox =
+                Sandbox::new(&home.join("project"), &home, SandboxConfig::default()).unwrap();
             Self {
                 root,
                 tools: Tools::new(sandbox),
@@ -372,7 +375,7 @@ mod tests {
             let session = Session::resume_latest(&database, project)
                 .unwrap()
                 .unwrap_or_else(|| Session::create(&database, project).unwrap());
-            Agent::new(model, self.tools.clone(), session)
+            Agent::new(model, self.tools.clone(), session, "in {project}".into())
         }
     }
 

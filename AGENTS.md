@@ -16,6 +16,7 @@ This is the most important rule in this repository. Never write code comments in
 
 - `crates/barness-core`: agent loop, model client, tools, sandbox, and SQLite session store. It must not depend on any user interface.
 - `crates/barness-cli`: the `barness` command, a thin frontend over the core.
+- `~/.config/barness/config.toml`: the only configuration, defined in `config.rs`. Nothing specific to one language or toolchain belongs in the code.
 - `scripts/vllm.sh`: starts and stops the local test model.
 
 ## Model independence

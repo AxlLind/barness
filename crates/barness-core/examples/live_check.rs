@@ -1,6 +1,9 @@
+use std::error::Error;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use barness_core::config::{Config, ModelConfig};
 use barness_core::model::{
     Delta, Message, Model, ModelClient, ModelError, Request, ToolSpec, Turn,
 };
@@ -223,11 +226,12 @@ async fn oversized_prompt_is_rejected(client: &ModelClient) -> Outcome {
 }
 
 #[tokio::main]
-async fn main() -> Result<ExitCode, ModelError> {
-    let base_url =
-        std::env::var("BARNESS_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into());
-    let model = std::env::var("BARNESS_MODEL").unwrap_or_else(|_| "qwen3.5-4b".into());
-    let client = ModelClient::new(base_url, model)?.with_temperature(Some(0.0));
+async fn main() -> Result<ExitCode, Box<dyn Error>> {
+    let home = std::env::var("HOME")?;
+    let client = ModelClient::new(ModelConfig {
+        temperature: Some(0.0),
+        ..Config::load(Path::new(&home))?.model
+    })?;
     let mut results: Vec<(String, Outcome)> = Vec::new();
 
     for case in SINGLE_TOOL_CASES {

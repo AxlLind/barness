@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -9,12 +10,16 @@ use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
 
-const RESOURCE_LIMITS: [&str; 3] = ["MemoryMax=8G", "MemorySwapMax=0", "TasksMax=512"];
+use crate::config::SandboxConfig;
+
+const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
     #[error("cannot open the project directory: {0}")]
     Project(#[from] io::Error),
+    #[error("sandbox folder {0} in config.toml does not exist")]
+    MissingFolder(PathBuf),
     #[error("refusing to use {0} as a project because it contains your home directory")]
     ContainsHome(PathBuf),
 }
@@ -36,16 +41,24 @@ pub struct ShellResult {
 pub struct Sandbox {
     project: PathBuf,
     home: PathBuf,
+    config: SandboxConfig,
 }
 
 impl Sandbox {
-    pub fn new(project: &Path, home: &Path) -> Result<Self, SandboxError> {
+    pub fn new(project: &Path, home: &Path, config: SandboxConfig) -> Result<Self, SandboxError> {
         let project = project.canonicalize()?;
         let home = home.canonicalize()?;
         if home.starts_with(&project) {
             return Err(SandboxError::ContainsHome(project));
         }
-        Ok(Self { project, home })
+        if let Some(missing) = config.read_only.iter().find(|folder| !folder.exists()) {
+            return Err(SandboxError::MissingFolder(missing.clone()));
+        }
+        Ok(Self {
+            project,
+            home,
+            config,
+        })
     }
 
     pub fn project(&self) -> &Path {
@@ -102,9 +115,8 @@ impl Sandbox {
     fn command(&self, script: &str) -> Command {
         let mut command = Command::new("systemd-run");
         command.args(["--user", "--scope", "--quiet", "--collect"]);
-        for limit in RESOURCE_LIMITS {
-            command.args(["-p", limit]);
-        }
+        command.arg(format!("--property=MemoryMax={}", self.config.memory));
+        command.args(["--property=MemorySwapMax=0", "--property=TasksMax=512"]);
         command.args(["--", "bwrap", "--ro-bind", "/usr", "/usr"]);
         for (target, link) in [
             ("usr/bin", "/bin"),
@@ -118,10 +130,9 @@ impl Sandbox {
         command.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
         command.arg("--dir").arg(&self.home);
 
-        let mut read_only = vec![self.home.join(".cargo/bin"), self.home.join(".rustup")];
-        read_only.extend(Path::new("/etc/resolv.conf").canonicalize());
-        for path in read_only {
-            command.arg("--ro-bind-try").arg(&path).arg(&path);
+        let name_servers = Path::new("/etc/resolv.conf").canonicalize();
+        for path in self.config.read_only.iter().chain(name_servers.iter()) {
+            command.arg("--ro-bind").arg(path).arg(path);
         }
         command.arg("--bind").arg(&self.project).arg(&self.project);
         command.arg("--chdir").arg(&self.project);
@@ -137,10 +148,13 @@ impl Sandbox {
         ]);
         command.arg("--setenv").arg("HOME").arg(&self.home);
         command.args(["--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]);
-        command.arg("--setenv").arg("PATH").arg(format!(
-            "{}/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            self.home.display()
-        ));
+        let mut path = OsString::new();
+        for folder in &self.config.path {
+            path.push(folder);
+            path.push(":");
+        }
+        path.push(SYSTEM_PATH);
+        command.arg("--setenv").arg("PATH").arg(path);
         command.args(["--", "bash", "-c", script]);
         command
     }
@@ -190,6 +204,7 @@ impl BoundedOutput {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::time::Instant;
 
     const MAX_OUTPUT_BYTES: usize = 12_000;
@@ -200,7 +215,7 @@ mod tests {
         let home = root.path().join("home");
         fs::create_dir_all(home.join("project")).unwrap();
         fs::write(home.join("secret"), "secret").unwrap();
-        let sandbox = Sandbox::new(&home.join("project"), &home).unwrap();
+        let sandbox = Sandbox::new(&home.join("project"), &home, SandboxConfig::default()).unwrap();
         (root, sandbox)
     }
 
@@ -278,12 +293,41 @@ mod tests {
         assert!(result.output.len() < MAX_OUTPUT_BYTES + 100);
     }
 
+    #[tokio::test]
+    async fn configured_folders_are_readable_and_on_the_path() {
+        let (_root, mut sandbox) = fixture();
+        let folder = sandbox.home.join("tools");
+        fs::create_dir(&folder).unwrap();
+        symlink("/usr/bin/echo", folder.join("my-tool")).unwrap();
+        let script = "my-tool works; touch ~/tools/x 2>/dev/null || echo read-only";
+        let hidden = sandbox.run(script, TIMEOUT, MAX_OUTPUT_BYTES).await;
+        assert!(hidden.unwrap().output.contains("command not found"));
+
+        sandbox.config.read_only = vec![folder.clone()];
+        sandbox.config.path = vec![folder];
+        let shown = sandbox.run(script, TIMEOUT, MAX_OUTPUT_BYTES).await;
+        assert_eq!(shown.unwrap().output, "works\nread-only\n");
+    }
+
+    #[test]
+    fn a_missing_configured_folder_is_refused() {
+        let (_root, sandbox) = fixture();
+        let config = SandboxConfig {
+            read_only: vec![sandbox.home.join("missing")],
+            ..SandboxConfig::default()
+        };
+        assert!(matches!(
+            Sandbox::new(&sandbox.project, &sandbox.home, config),
+            Err(SandboxError::MissingFolder(_))
+        ));
+    }
+
     #[test]
     fn a_project_containing_home_is_refused() {
         let (root, sandbox) = fixture();
         for project in [root.path(), sandbox.home.as_path(), Path::new("/")] {
             assert!(matches!(
-                Sandbox::new(project, &sandbox.home),
+                Sandbox::new(project, &sandbox.home, SandboxConfig::default()),
                 Err(SandboxError::ContainsHome(_))
             ));
         }

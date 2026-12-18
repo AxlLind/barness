@@ -1,0 +1,150 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read { path: PathBuf, source: io::Error },
+    #[error("{path}: {source}")]
+    Syntax {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("sandbox folder {0} must be absolute or start with ~/")]
+    RelativeFolder(PathBuf),
+    #[error("sandbox memory {0:?} must be a number followed by M or G, such as \"8G\"")]
+    Memory(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub system_prompt: String,
+    pub model: ModelConfig,
+    pub sandbox: SandboxConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    pub base_url: String,
+    pub name: String,
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub read_only: Vec<PathBuf>,
+    pub path: Vec<PathBuf>,
+    pub memory: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            system_prompt: include_str!("system_prompt.md").into(),
+            model: ModelConfig::default(),
+            sandbox: SandboxConfig::default(),
+        }
+    }
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            name: "qwen3.5-4b".into(),
+            temperature: None,
+        }
+    }
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            read_only: Vec::new(),
+            path: Vec::new(),
+            memory: "8G".into(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(home: &Path) -> Result<Self, ConfigError> {
+        let path = home.join(".config/barness/config.toml");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text, &path, home),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(source) => Err(ConfigError::Read { path, source }),
+        }
+    }
+
+    fn parse(text: &str, path: &Path, home: &Path) -> Result<Self, ConfigError> {
+        let mut config: Self = toml::from_str(text).map_err(|source| ConfigError::Syntax {
+            path: path.into(),
+            source,
+        })?;
+        let SandboxConfig {
+            read_only,
+            path: folders,
+            memory,
+        } = &mut config.sandbox;
+        for folder in read_only.iter_mut().chain(folders) {
+            if let Ok(inside_home) = folder.strip_prefix("~") {
+                *folder = home.join(inside_home);
+            }
+            if !folder.is_absolute() {
+                return Err(ConfigError::RelativeFolder(folder.clone()));
+            }
+        }
+        let amount = memory.strip_suffix(['M', 'G']).unwrap_or_default();
+        if !amount.parse::<u32>().is_ok_and(|amount| amount > 0) {
+            return Err(ConfigError::Memory(memory.clone()));
+        }
+        Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Config, ConfigError> {
+        Config::parse(text, Path::new("config.toml"), Path::new("/home/me"))
+    }
+
+    #[test]
+    fn everything_is_optional() {
+        assert_eq!(parse("").unwrap(), Config::default());
+        let config = parse("[model]\nname = \"other\"").unwrap();
+        assert_eq!(config.model.name, "other");
+        assert_eq!(config.model.base_url, ModelConfig::default().base_url);
+        let missing = tempfile::tempdir().unwrap();
+        assert_eq!(Config::load(missing.path()).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn home_is_expanded_in_folders() {
+        let config = parse("[sandbox]\nread_only = [\"~/.tool\", \"/opt\"]").unwrap();
+        assert_eq!(
+            config.sandbox.read_only,
+            [Path::new("/home/me/.tool"), Path::new("/opt")]
+        );
+    }
+
+    #[test]
+    fn mistakes_are_reported() {
+        for (text, expected) in [
+            ("[model]\nnaem = \"x\"", "naem"),
+            ("[sandbox]\npath = [\"bin\"]", "bin"),
+            ("[sandbox]\nmemory = \"lots\"", "lots"),
+            ("[sandbox]\nmemory = \"0G\"", "0G"),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}

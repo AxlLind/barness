@@ -7,6 +7,7 @@ use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
 use barness_core::agent::{Agent, AgentError, StopReason};
+use barness_core::config::Config;
 use barness_core::model::ModelClient;
 use barness_core::sandbox::Sandbox;
 use barness_core::session::Session;
@@ -96,23 +97,15 @@ async fn run() -> Result<bool, Box<dyn Error>> {
     if interactive && !(stdin().is_terminal() && stdout().is_terminal()) {
         return Err(USAGE.into());
     }
-    let setting = |name, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-    let temperature = match std::env::var("BARNESS_TEMPERATURE") {
-        Ok(value) => Some(
-            value
-                .parse()
-                .map_err(|_| "BARNESS_TEMPERATURE is not a number")?,
-        ),
-        Err(_) => None,
-    };
-    let model = ModelClient::new(
-        setting("BARNESS_BASE_URL", "http://127.0.0.1:8000/v1"),
-        setting("BARNESS_MODEL", "qwen3.5-4b"),
-    )?
-    .with_temperature(temperature);
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+    let config = Config::load(&home)?;
+    let model = ModelClient::new(config.model)?;
     let database = home.join(".local/share/barness/barness.db");
-    let tools = Tools::new(Sandbox::new(&std::env::current_dir()?, &home)?);
+    let tools = Tools::new(Sandbox::new(
+        &std::env::current_dir()?,
+        &home,
+        config.sandbox,
+    )?);
     let session = if options.resume {
         Session::resume_latest(&database, tools.project())?
             .ok_or("there is no session to continue in this directory")?
@@ -121,7 +114,7 @@ async fn run() -> Result<bool, Box<dyn Error>> {
     };
     eprintln!("session {}", session.id());
     let history = session.recent_prompts()?;
-    let mut agent = Agent::new(model, tools, session);
+    let mut agent = Agent::new(model, tools, session, config.system_prompt);
 
     if interactive {
         tui::converse(&mut agent, history).await?;
