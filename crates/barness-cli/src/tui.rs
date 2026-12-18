@@ -2,7 +2,7 @@ use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 
 use barness_core::agent::Event as AgentEvent;
-use barness_core::runner::{AgentHandle, Command, SessionUpdate, Update};
+use barness_core::runner::{Command, SessionUpdate, Update};
 use crossterm::cursor::{MoveTo, Show};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
@@ -13,26 +13,30 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::MissedTickBehavior;
 
+use crate::conversation::{Choice, Conversation, Conversations};
 use crate::input::{Action, Input};
-use crate::transcript::{Piece, Tone, Transcript, describe_usage, printable};
+use crate::transcript::{
+    Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
+};
 use crate::{AGENT_GONE, is_exit_command, problem};
 
 const VIEWPORT_HEIGHT: u16 = 5;
 const MAX_INPUT_HEIGHT: u16 = 3;
 const TICK: Duration = Duration::from_millis(20);
-const IDLE_STATUS: &str = "enter to send, alt-enter for a new line, ctrl-d to quit";
+const IDLE_STATUS: &str =
+    "enter to send, alt-enter for a new line, /sessions, /new, ctrl-d to quit";
 const TAB: &str = "    ";
 
 pub async fn converse(
-    agent: &AgentHandle,
-    mut updates: UnboundedReceiver<SessionUpdate>,
-    history: Vec<String>,
+    conversations: &Conversations,
+    mut conversation: Conversation,
 ) -> io::Result<()> {
-    let mut screen = Screen::open(Input::new(history))?;
+    let prompts = std::mem::take(&mut conversation.prompts);
+    let mut screen = Screen::open(Input::new(prompts))?;
+    screen.introduce(&conversation)?;
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_quitting = false;
@@ -49,25 +53,39 @@ pub async fn converse(
             let is_working = screen.run.is_some();
             match screen.input.handle(event) {
                 Some(Action::Submit(text)) if is_exit_command(&text) => is_quitting = true,
-                Some(Action::Submit(text)) => {
-                    if let Some(run) = &mut screen.run {
-                        run.queued = Some(text.clone());
+                Some(Action::Submit(text)) => match SessionCommand::parse(&text) {
+                    None => {
+                        if let Some(run) = &mut screen.run {
+                            run.queued = Some(text.clone());
+                        }
+                        conversation.agent.send(Command::Message(text));
                     }
-                    agent.send(Command::Message(text));
-                }
-                Some(Action::Interrupt) if is_working => agent.send(Command::Cancel),
+                    Some(_) if is_working => {
+                        screen.input.put_back(&text);
+                        screen.print_error("press ctrl-c to cancel the run first")?;
+                    }
+                    Some(command) => {
+                        if let Some(opened) =
+                            screen.execute(command, conversations, &conversation)?
+                        {
+                            conversation = opened;
+                            screen.introduce(&conversation)?;
+                        }
+                    }
+                },
+                Some(Action::Interrupt) if is_working => conversation.agent.send(Command::Cancel),
                 Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
                 Some(Action::Interrupt) => is_quitting = true,
                 Some(Action::Quit) => is_quitting |= !is_working,
                 None => {}
             }
             if is_quitting {
-                agent.send(Command::Cancel);
+                conversation.agent.send(Command::Cancel);
                 break;
             }
         }
         loop {
-            match updates.try_recv() {
+            match conversation.updates.try_recv() {
                 Ok(SessionUpdate { update, .. }) => {
                     is_changed = true;
                     screen.show(update)?;
@@ -87,6 +105,23 @@ fn waiting_event() -> io::Result<Option<Event>> {
         event::read().map(Some)
     } else {
         Ok(None)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SessionCommand {
+    List,
+    Open(Choice),
+}
+
+impl SessionCommand {
+    fn parse(text: &str) -> Option<Self> {
+        match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+            ["/sessions" | "/resume"] => Some(Self::List),
+            ["/new"] => Some(Self::Open(Choice::New)),
+            ["/resume", number] => Some(Self::Open(Choice::Number(number.parse().ok()?))),
+            _ => None,
+        }
     }
 }
 
@@ -142,6 +177,44 @@ impl Screen {
         };
         execute!(stdout(), EnableBracketedPaste)?;
         Ok(screen)
+    }
+
+    fn introduce(&mut self, conversation: &Conversation) -> io::Result<()> {
+        self.usage.clear();
+        let title = format!("session {}\n", conversation.agent.session());
+        self.print(vec![Piece::new(Tone::Output, title)])?;
+        self.print(replay(&conversation.earlier))
+    }
+
+    fn execute(
+        &mut self,
+        command: SessionCommand,
+        conversations: &Conversations,
+        current: &Conversation,
+    ) -> io::Result<Option<Conversation>> {
+        let problem = match command {
+            SessionCommand::List => match conversations.list() {
+                Ok(sessions) => {
+                    let list = describe_sessions(&sessions) + "\n/resume <number> opens one\n";
+                    self.print(vec![Piece::new(Tone::Output, list)])?;
+                    return Ok(None);
+                }
+                Err(error) => error.to_string(),
+            },
+            SessionCommand::Open(Choice::Number(id)) if id == current.agent.session() => {
+                "you are already in this session".into()
+            }
+            SessionCommand::Open(choice) => match conversations.open(choice) {
+                Ok(opened) => return Ok(Some(opened)),
+                Err(error) => error.to_string(),
+            },
+        };
+        self.print_error(&problem)?;
+        Ok(None)
+    }
+
+    fn print_error(&mut self, problem: &str) -> io::Result<()> {
+        self.print(vec![Piece::new(Tone::Error, format!("{problem}\n"))])
     }
 
     fn show(&mut self, update: Update) -> io::Result<()> {
@@ -300,6 +373,21 @@ fn style(tone: Tone) -> Style {
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn only_exact_commands_are_not_sent_to_the_model() {
+        assert_eq!(
+            SessionCommand::parse(" /sessions "),
+            Some(SessionCommand::List)
+        );
+        assert_eq!(
+            SessionCommand::parse("/resume 12"),
+            Some(SessionCommand::Open(Choice::Number(12)))
+        );
+        for prompt in ["/etc/passwd", "/new idea: use threads", "/resume it", "new"] {
+            assert_eq!(SessionCommand::parse(prompt), None);
+        }
+    }
 
     #[test]
     fn the_end_of_a_long_streaming_line_stays_visible_above_the_input() {

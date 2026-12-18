@@ -676,9 +676,10 @@ pub(crate) mod tests {
         pub(crate) fn agent(&self, model: &'static ScriptedModel) -> Agent<&'static ScriptedModel> {
             let database = self.root.path().join("data/barness.db");
             let project = self.tools.project();
-            let session = Session::resume_latest(&database, project)
-                .unwrap()
-                .unwrap_or_else(|| Session::create(&database, project, None).unwrap());
+            let session = match Session::list(&database, project).unwrap().first() {
+                Some(latest) => Session::resume(&database, project, latest.id).unwrap(),
+                None => Session::create(&database, project, None).unwrap(),
+            };
             let instructions = Some("use tabs".into());
             Agent::new(
                 model,

@@ -1,3 +1,4 @@
+mod conversation;
 mod input;
 mod transcript;
 mod tui;
@@ -6,40 +7,49 @@ use std::error::Error;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use barness_core::agent::Agent;
 use barness_core::config::Config;
 use barness_core::model::ModelClient;
-use barness_core::runner::{self, AgentHandle, Command, Outcome, SessionUpdate, Update};
+use barness_core::runner::{AgentHandle, Command, Outcome, SessionUpdate, Update};
 use barness_core::sandbox::{Sandbox, find_project};
-use barness_core::session::Session;
 use barness_core::tools::Tools;
 use crossterm::style::Stylize;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 
-use transcript::{Piece, Tone, Transcript};
+use conversation::{Choice, Conversations};
+use transcript::{Piece, Tone, Transcript, describe_sessions};
 
-const USAGE: &str = "usage: barness [--continue] [prompt]";
+const USAGE: &str = "\
+usage:
+  barness                            start a new session
+  barness run <prompt>               answer one prompt and exit
+  barness resume [number]            open the latest session, or a specific one
+  barness resume <number> <prompt>   answer one prompt in that session and exit
+  barness sessions                   list the sessions of this project";
 const AGENT_GONE: &str = "the agent stopped unexpectedly";
 
-struct Options {
-    resume: bool,
-    prompt: String,
+#[derive(Debug, PartialEq)]
+enum Request {
+    ListSessions,
+    Converse { session: Choice, prompt: String },
 }
 
-fn parse(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
-    let mut resume = false;
-    let mut words = Vec::new();
-    for argument in arguments {
-        match argument.as_str() {
-            "--continue" if words.is_empty() => resume = true,
-            flag if flag.starts_with('-') && words.is_empty() => return Err(USAGE.into()),
-            _ => words.push(argument),
+fn parse(arguments: &[String]) -> Result<Request, &'static str> {
+    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let (session, prompt) = match words.as_slice() {
+        ["sessions"] => return Ok(Request::ListSessions),
+        [] => (Choice::New, Vec::new()),
+        ["run", prompt @ ..] if !prompt.is_empty() => (Choice::New, prompt.to_vec()),
+        ["resume"] => (Choice::Latest, Vec::new()),
+        ["resume", number, prompt @ ..] => {
+            let number = number.parse().map_err(|_| USAGE)?;
+            (Choice::Number(number), prompt.to_vec())
         }
-    }
-    Ok(Options {
-        resume,
-        prompt: words.join(" "),
+        _ => return Err(USAGE),
+    };
+    Ok(Request::Converse {
+        session,
+        prompt: prompt.join(" "),
     })
 }
 
@@ -106,43 +116,43 @@ async fn run_once(
 }
 
 async fn run() -> Result<bool, Box<dyn Error>> {
-    let options = parse(std::env::args().skip(1))?;
-    let interactive = options.prompt.is_empty();
-    if interactive && !(stdin().is_terminal() && stdout().is_terminal()) {
-        return Err(USAGE.into());
-    }
+    let request = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     let mut config = Config::load(&home)?;
-    let model = ModelClient::new(config.model)?;
-    let database = home.join(".local/share/barness/barness.db");
     let start = std::env::current_dir()?.canonicalize()?;
     let project = find_project(&start, &home.canonicalize()?);
-    let tools = Tools::new(Sandbox::new(&project, &home, config.sandbox)?);
-    let instructions = tools.project_instructions(&start)?;
     if start != project {
         config.system_prompt.push_str(&format!(
             "\n\nThe user started you in {}, which is inside the project.\n",
             start.display()
         ));
     }
-    let session = if options.resume {
-        Session::resume_latest(&database, tools.project())?
-            .ok_or("there is no session to continue in this directory")?
-    } else {
-        Session::create(&database, tools.project(), None)?
+    let conversations = Conversations {
+        database: home.join(".local/share/barness/barness.db"),
+        start,
+        model: ModelClient::new(config.model)?,
+        tools: Tools::new(Sandbox::new(&project, &home, config.sandbox)?),
+        system_prompt: config.system_prompt,
     };
-    eprintln!("session {}", session.id());
-    let history = session.recent_prompts()?;
-    let agent = Agent::new(model, tools, session, config.system_prompt, instructions);
 
-    let (sender, mut updates) = unbounded_channel();
-    let agent = runner::start(agent, sender);
-
+    let (session, prompt) = match request {
+        Request::ListSessions => {
+            println!("{}", describe_sessions(&conversations.list()?));
+            return Ok(true);
+        }
+        Request::Converse { session, prompt } => (session, prompt),
+    };
+    let interactive = prompt.is_empty();
+    if interactive && !(stdin().is_terminal() && stdout().is_terminal()) {
+        return Err(USAGE.into());
+    }
+    let mut conversation = conversations.open(session)?;
     if interactive {
-        tui::converse(&agent, updates, history).await?;
+        tui::converse(&conversations, conversation).await?;
         Ok(true)
     } else {
-        run_once(&agent, &mut updates, options.prompt).await
+        eprintln!("session {}", conversation.agent.session());
+        run_once(&conversation.agent, &mut conversation.updates, prompt).await
     }
 }
 
@@ -159,16 +169,31 @@ async fn main() {
 mod tests {
     use super::*;
 
-    fn parsed(arguments: &[&str]) -> Result<Options, String> {
-        parse(arguments.iter().map(ToString::to_string))
+    fn parsed(line: &str) -> Result<Request, &'static str> {
+        parse(
+            &line
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
-    fn flags_are_only_read_before_the_prompt() {
-        let options = parsed(&["--continue", "explain", "--continue"]).unwrap();
-        assert!(options.resume);
-        assert_eq!(options.prompt, "explain --continue");
-        assert!(parsed(&["--unknown"]).is_err());
+    fn subcommands_choose_the_session_and_prompt() {
+        for (line, session, prompt) in [
+            ("", Choice::New, ""),
+            ("run resume the work", Choice::New, "resume the work"),
+            ("resume", Choice::Latest, ""),
+            ("resume 12", Choice::Number(12), ""),
+            ("resume 12 fix it", Choice::Number(12), "fix it"),
+        ] {
+            let prompt = prompt.into();
+            assert_eq!(parsed(line), Ok(Request::Converse { session, prompt }));
+        }
+        assert_eq!(parsed("sessions"), Ok(Request::ListSessions));
+        for line in ["fix it", "run", "resume the work", "sessions 3", "--help"] {
+            assert_eq!(parsed(line), Err(USAGE));
+        }
     }
 
     #[test]

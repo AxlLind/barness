@@ -1,11 +1,16 @@
 use std::collections::VecDeque;
+use std::time::{Duration, SystemTime};
 
 use barness_core::agent::{ContextUsage, Event};
-use barness_core::model::Delta;
+use barness_core::model::{Delta, Message};
+use barness_core::session::SessionSummary;
 use barness_core::tools::ToolOutput;
 use serde_json::Value;
 
 const MAX_SHOWN_LINES: usize = 12;
+const MAX_LISTED_SESSIONS: usize = 20;
+const MAX_PROMPT_PREVIEW: usize = 60;
+const MAX_REPLAYED_MESSAGES: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tone {
@@ -172,6 +177,84 @@ pub fn describe_usage(usage: ContextUsage) -> String {
             format!("{tokens} / {} ({percent:.0}%)", compact(window))
         }
         _ => format!("{tokens} tokens"),
+    }
+}
+
+pub fn describe_sessions(sessions: &[SessionSummary]) -> String {
+    if sessions.is_empty() {
+        return "no sessions in this project yet".into();
+    }
+    let now = SystemTime::now();
+    sessions
+        .iter()
+        .take(MAX_LISTED_SESSIONS)
+        .map(|session| {
+            let age = now.duration_since(session.last_used).unwrap_or_default();
+            let prompt = printable(&session.first_prompt).replace(['\n', '\t'], " ");
+            let prompt: String = prompt.chars().take(MAX_PROMPT_PREVIEW).collect();
+            format!("{:>5}  {:>8}  {prompt}", session.id, describe_age(age))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn describe_age(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes}m ago"),
+        60..1440 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1440),
+    }
+}
+
+pub fn replay(messages: &[Message]) -> Vec<Piece> {
+    let skipped = messages.len().saturating_sub(MAX_REPLAYED_MESSAGES);
+    let is_result = |message: &&Message| matches!(message, Message::Tool { .. });
+    let shown = messages[skipped..].iter().skip_while(is_result);
+    let mut transcript = Transcript::new();
+    let mut pieces = Vec::new();
+    if skipped > 0 {
+        let note = "earlier messages are not shown\n";
+        pieces.push(Piece::new(Tone::Output, note));
+    }
+    for message in shown {
+        for event in events_of(message) {
+            pieces.extend(transcript.render(&event));
+        }
+    }
+    pieces.extend(transcript.finish());
+    pieces
+}
+
+fn events_of(message: &Message) -> Vec<Event> {
+    match message {
+        Message::System { .. } => Vec::new(),
+        Message::User { content } => vec![Event::UserMessage(content.clone())],
+        Message::Assistant {
+            content,
+            tool_calls,
+            ..
+        } => {
+            let calls = tool_calls.iter().map(|call| Event::ToolStarted {
+                name: call.function.name.clone(),
+                arguments: call.function.unvalidated_arguments.clone(),
+            });
+            let text = Event::Delta(Delta::Text(content.clone()));
+            std::iter::once(text).chain(calls).collect()
+        }
+        Message::Tool { content, .. } => vec![Event::ToolFinished(ToolOutput {
+            content: content.clone(),
+            is_error: false,
+        })],
+        Message::Report { session, content } => {
+            let task = content.lines().next().unwrap_or_default();
+            vec![Event::SubagentFinished {
+                session: *session,
+                description: task.trim_start_matches("Task: ").into(),
+                problem: None,
+            }]
+        }
     }
 }
 
@@ -368,5 +451,35 @@ mod tests {
             "$ a\n\n$ b\n\n$ a\n1\n\n$ b\n2\n"
         );
         assert_eq!(show(&[start("c"), finish("3")]), "\n$ c\n3\n");
+    }
+
+    #[test]
+    fn a_resumed_conversation_is_shown_again_without_its_oldest_messages() {
+        let mut messages = vec![Message::system("hidden")];
+        for number in 0..MAX_REPLAYED_MESSAGES {
+            messages.push(Message::user(format!("prompt {number}")));
+        }
+        messages.push(Message::Report {
+            session: 7,
+            content: "Task: look\n\nfound".into(),
+        });
+        let text: String = replay(&messages)
+            .into_iter()
+            .map(|piece| piece.text)
+            .collect();
+        assert!(text.starts_with("earlier messages are not shown"));
+        assert!(!text.contains("hidden") && !text.contains("> prompt 0\n"));
+        assert!(text.contains("> prompt 49\n"));
+        assert!(text.ends_with("subagent 7 (look) finished\n"));
+    }
+
+    #[test]
+    fn sessions_are_listed_on_one_line_each() {
+        let session = SessionSummary {
+            id: 12,
+            last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
+            first_prompt: "fix\nthis".into(),
+        };
+        assert_eq!(describe_sessions(&[session]), "   12    2h ago  fix this");
     }
 }

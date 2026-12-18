@@ -27,6 +27,15 @@ pub enum SessionError {
     DifferentSchema(PathBuf),
     #[error("session {0} is in use by another barness")]
     InUse(i64),
+    #[error("there is no session {0} in this project")]
+    NotFound(i64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSummary {
+    pub id: i64,
+    pub last_used: SystemTime,
+    pub first_prompt: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,23 +76,42 @@ impl Session {
         Self::create(&self.path, project, Some(self.id))
     }
 
-    pub fn resume_latest(path: &Path, project: &Path) -> Result<Option<Self>, SessionError> {
-        let database = open(path)?;
-        let latest = database
-            .query_row(
-                "SELECT sessions.id
+    pub fn list(path: &Path, project: &Path) -> Result<Vec<SessionSummary>, SessionError> {
+        let summaries = open(path)?
+            .prepare(
+                "SELECT sessions.id, max(messages.created_at),
+                        (SELECT json_extract(message, '$.content') FROM messages
+                         WHERE session_id = sessions.id
+                         AND json_extract(message, '$.role') = 'user'
+                         ORDER BY position LIMIT 1)
                  FROM sessions JOIN messages ON messages.session_id = sessions.id
                  WHERE sessions.project = ?1 AND sessions.parent_id IS NULL
                  GROUP BY sessions.id
-                 ORDER BY max(messages.created_at) DESC, sessions.id DESC
-                 LIMIT 1",
-                [text(project)?],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(id) = latest else {
-            return Ok(None);
-        };
+                 ORDER BY max(messages.created_at) DESC, sessions.id DESC",
+            )?
+            .query_map([text(project)?], |row| {
+                let last_used = Duration::from_millis(row.get::<_, i64>(1)?.unsigned_abs());
+                Ok(SessionSummary {
+                    id: row.get(0)?,
+                    last_used: UNIX_EPOCH + last_used,
+                    first_prompt: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(summaries)
+    }
+
+    pub fn resume(path: &Path, project: &Path, id: i64) -> Result<Self, SessionError> {
+        let database = open(path)?;
+        let exists: bool = database.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions
+             WHERE id = ?1 AND project = ?2 AND parent_id IS NULL)",
+            params![id, text(project)?],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(SessionError::NotFound(id));
+        }
         let lock = lock(path, id)?;
         let messages = database
             .prepare("SELECT message FROM messages WHERE session_id = ?1 ORDER BY position")?
@@ -103,14 +131,14 @@ impl Session {
                 },
             )
             .optional()?;
-        Ok(Some(Self {
+        Ok(Self {
             path: path.into(),
             database,
             id,
             messages,
             summary,
             _lock: lock,
-        }))
+        })
     }
 
     pub fn append(&mut self, message: Message) -> Result<(), SessionError> {
@@ -311,7 +339,10 @@ mod tests {
         }
 
         fn resume(&self) -> Option<Session> {
-            Session::resume_latest(&self.database, Path::new(PROJECT)).unwrap()
+            let project = Path::new(PROJECT);
+            let latest = Session::list(&self.database, project).unwrap();
+            let id = latest.first()?.id;
+            Some(Session::resume(&self.database, project, id).unwrap())
         }
     }
 
@@ -333,6 +364,17 @@ mod tests {
         let resumed = fixture.resume().unwrap();
         assert_eq!(resumed.id(), expected);
         assert_eq!(resumed.messages(), [Message::user("older")]);
+
+        let listed = Session::list(&fixture.database, Path::new(PROJECT)).unwrap();
+        let prompts: Vec<&str> = listed
+            .iter()
+            .map(|session| session.first_prompt.as_str())
+            .collect();
+        assert_eq!(prompts, ["older", "newer"]);
+        assert!(matches!(
+            Session::resume(&fixture.database, Path::new("/b"), expected),
+            Err(SessionError::NotFound(_))
+        ));
     }
 
     #[test]
@@ -355,7 +397,7 @@ mod tests {
         let mut session = fixture.create();
         session.append(Message::user("one")).unwrap();
         assert!(matches!(
-            Session::resume_latest(&fixture.database, Path::new(PROJECT)),
+            Session::resume(&fixture.database, Path::new(PROJECT), session.id()),
             Err(SessionError::InUse(id)) if id == session.id()
         ));
         drop(session);
