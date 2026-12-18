@@ -22,6 +22,9 @@ const SUMMARY_INPUT_WINDOW_PERCENTS: [usize; 3] = [60, 30, 15];
 const SUMMARY_WINDOW_PERCENT: usize = 10;
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const MAX_EMPTY_ANSWERS: usize = 3;
+const EMPTY_ANSWER: &str = "Your last answer was empty. Continue with the work, \
+                            or if it is done, answer with the result.";
 const CUT_OFF: &str = "length";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
 const NO_REPORT: &str = "The work was stopped before this report was delivered. \
@@ -38,6 +41,7 @@ pub enum Event {
     Delta(Delta),
     ContextUsed(ContextUsage),
     UserMessage(String),
+    EmptyAnswer,
     Summarizing,
     Summarized(String),
     Retrying {
@@ -71,6 +75,8 @@ pub enum AgentError {
     Session(#[from] SessionError),
     #[error("the context is full and the model did not write a usable summary")]
     NoSummary,
+    #[error("the model gave an empty answer {MAX_EMPTY_ANSWERS} times in a row")]
+    NoAnswer,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,7 +133,7 @@ impl<M: Model> Agent<M> {
         &mut self,
         prompt: &str,
         mut on_event: impl FnMut(Event) + Send,
-        messages: &mut UnboundedReceiver<String>,
+        inbox: &mut UnboundedReceiver<String>,
     ) -> Result<StopReason, AgentError> {
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
@@ -143,12 +149,13 @@ impl<M: Model> Agent<M> {
         }
 
         let mut is_finished = false;
+        let mut empty_answers = 0;
         loop {
             while let Some(finished) = self.subagents.try_next() {
                 self.receive_report(finished, &mut on_event)?;
                 is_finished = false;
             }
-            let waiting = drain(messages);
+            let waiting = drain(inbox);
             if !waiting.is_empty() {
                 self.receive_message(waiting.join("\n\n"), &mut on_event)?;
                 is_finished = false;
@@ -161,7 +168,7 @@ impl<M: Model> Agent<M> {
                     Some(finished) = self.subagents.next() => {
                         self.receive_report(finished, &mut on_event)?;
                     }
-                    Some(message) = messages.recv() => {
+                    Some(message) = inbox.recv() => {
                         self.receive_message(message, &mut on_event)?;
                     }
                 }
@@ -169,8 +176,12 @@ impl<M: Model> Agent<M> {
                 continue;
             }
             self.summarize_if_full(&mut on_event).await?;
+            let mut messages = self.session.context();
+            if empty_answers > 0 {
+                messages.push(Message::user(EMPTY_ANSWER));
+            }
             let request = Request {
-                messages: self.session.context(),
+                messages,
                 tools: self.tool_specs(),
                 max_tokens: None,
                 thinking: true,
@@ -194,6 +205,16 @@ impl<M: Model> Agent<M> {
             if is_cut_off && self.summarize_if_full(&mut on_event).await? {
                 continue;
             }
+            let is_empty = turn.text.trim().is_empty() && turn.tool_calls.is_empty();
+            if is_empty && !is_cut_off && self.subagents.count() == 0 {
+                empty_answers += 1;
+                if empty_answers == MAX_EMPTY_ANSWERS {
+                    return Err(AgentError::NoAnswer);
+                }
+                on_event(Event::EmptyAnswer);
+                continue;
+            }
+            empty_answers = 0;
             self.session
                 .append(message_with_parseable_arguments(&turn))?;
             if let Some(measurement) = &mut self.measurement {
@@ -247,7 +268,6 @@ impl<M: Model> Agent<M> {
             _ => "",
         };
         match stop {
-            Ok(StopReason::Finished) if answer.is_empty() => Err("it gave no answer".into()),
             Ok(StopReason::Finished) => Ok(answer.into()),
             Ok(StopReason::ResponseTooLong) => Err(format!("its answer was cut off: {answer}")),
             Err(error) => Err(error.to_string()),
@@ -983,6 +1003,43 @@ pub(crate) mod tests {
                 assert_eq!(tools, ["read", "shell", "edit", "subagent"]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_asked_again_and_not_kept() {
+        let fixture = Fixture::new();
+        let only_thinks = || Turn {
+            reasoning: "hmm".into(),
+            ..says(" ")
+        };
+        let model = ScriptedModel::new([only_thinks(), only_thinks(), says("done")]);
+        let mut agent = fixture.agent(model);
+        let stop = agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
+        assert_eq!(stop, StopReason::Finished);
+        assert!(
+            matches!(model.last_history().last(), Some(Message::User { content })
+            if content == EMPTY_ANSWER)
+        );
+        assert!(matches!(
+            agent.session.messages(),
+            [
+                Message::System { .. },
+                Message::User { .. },
+                Message::Assistant { .. }
+            ]
+        ));
+        assert_eq!(agent.session.recent_prompts().unwrap(), ["go"]);
+    }
+
+    #[tokio::test]
+    async fn repeated_empty_answers_end_the_run_with_an_error() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new(vec![says(""); MAX_EMPTY_ANSWERS]);
+        let result = fixture
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
+            .await;
+        assert!(matches!(result, Err(AgentError::NoAnswer)));
     }
 
     #[tokio::test]

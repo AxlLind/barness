@@ -92,17 +92,24 @@ impl Tools {
         self.sandbox.project()
     }
 
-    pub fn project_instructions(&self) -> Result<Option<String>, ToolError> {
-        if self
-            .project()
-            .join(INSTRUCTIONS_FILE)
-            .symlink_metadata()
-            .is_err()
-        {
-            return Ok(None);
+    pub fn project_instructions(&self, start: &Path) -> Result<Option<String>, ToolError> {
+        let mut folders: Vec<&Path> = start
+            .ancestors()
+            .take_while(|folder| folder.starts_with(self.project()))
+            .collect();
+        folders.reverse();
+        let mut instructions = Vec::new();
+        for folder in folders {
+            let path = folder.join(INSTRUCTIONS_FILE);
+            if path.symlink_metadata().is_err() {
+                continue;
+            }
+            let shown = path.strip_prefix(self.project()).unwrap_or(&path);
+            let shown = shown.display().to_string();
+            let text = read_text(&self.resolve(&shown)?, &shown)?;
+            instructions.push(format!("From {shown}:\n\n{text}"));
         }
-        let file = self.resolve(INSTRUCTIONS_FILE)?;
-        read_text(&file, INSTRUCTIONS_FILE).map(Some)
+        Ok((!instructions.is_empty()).then(|| instructions.join("\n\n")))
     }
 
     pub fn specs(access: Access) -> Vec<ToolSpec> {
@@ -434,19 +441,21 @@ mod tests {
     }
 
     #[test]
-    fn project_instructions_are_optional_and_stay_inside_the_project() {
+    fn project_instructions_are_read_from_the_root_down_and_stay_inside_the_project() {
         let (_root, tools) = fixture();
-        let file = tools.project().join("AGENTS.md");
-        assert_eq!(tools.project_instructions().unwrap(), None);
-        fs::write(&file, "use tabs").unwrap();
+        let start = tools.project().join("src/deep");
+        fs::create_dir_all(&start).unwrap();
+        assert_eq!(tools.project_instructions(&start).unwrap(), None);
+        fs::write(tools.project().join("AGENTS.md"), "use tabs").unwrap();
+        fs::write(start.join("AGENTS.md"), "use spaces").unwrap();
         assert_eq!(
-            tools.project_instructions().unwrap().as_deref(),
-            Some("use tabs")
+            tools.project_instructions(&start).unwrap().unwrap(),
+            "From AGENTS.md:\n\nuse tabs\n\nFrom src/deep/AGENTS.md:\n\nuse spaces"
         );
-        fs::remove_file(&file).unwrap();
-        symlink(tools.project().parent().unwrap().join("secret"), &file).unwrap();
+        let outside = tools.project().parent().unwrap().join("secret");
+        symlink(outside, tools.project().join("src/AGENTS.md")).unwrap();
         assert!(matches!(
-            tools.project_instructions(),
+            tools.project_instructions(&start),
             Err(ToolError::OutsideProject(_))
         ));
     }

@@ -108,6 +108,13 @@ impl Transcript {
                 let text = format!("{}, retrying in {seconds}s\n", printable(problem));
                 vec![self.enter(Section::Tool), Piece::new(Tone::Error, text)]
             }
+            Event::EmptyAnswer => vec![
+                self.enter(Section::Tool),
+                Piece::new(
+                    Tone::Error,
+                    "the model gave an empty answer, asking again\n",
+                ),
+            ],
             Event::Summarizing => vec![
                 self.enter(Section::Tool),
                 Piece::new(Tone::Call, "context is full, summarizing earlier work\n"),

@@ -51,6 +51,15 @@ pub struct Sandbox {
     access: Access,
 }
 
+pub fn find_project(start: &Path, home: &Path) -> PathBuf {
+    start
+        .ancestors()
+        .take_while(|folder| !home.starts_with(folder))
+        .find(|folder| folder.join(".git").exists())
+        .unwrap_or(start)
+        .into()
+}
+
 impl Sandbox {
     pub fn new(project: &Path, home: &Path, config: SandboxConfig) -> Result<Self, SandboxError> {
         let project = project.canonicalize()?;
@@ -339,6 +348,19 @@ mod tests {
         sandbox.config.path = vec![folder];
         let shown = sandbox.run(script, TIMEOUT, MAX_OUTPUT_BYTES).await;
         assert_eq!(shown.unwrap().output, "works\nread-only\n");
+    }
+
+    #[test]
+    fn the_project_is_the_repository_unless_that_contains_home() {
+        let (_root, sandbox) = fixture();
+        let home = &sandbox.home;
+        let start = sandbox.project.join("src/deep");
+        fs::create_dir_all(&start).unwrap();
+        fs::create_dir(home.join(".git")).unwrap();
+        assert_eq!(find_project(&start, home), start);
+        fs::write(sandbox.project.join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(find_project(&start, home), sandbox.project);
+        assert_eq!(find_project(&sandbox.project, home), sandbox.project);
     }
 
     #[test]

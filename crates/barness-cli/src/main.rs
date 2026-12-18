@@ -10,7 +10,7 @@ use barness_core::agent::Agent;
 use barness_core::config::Config;
 use barness_core::model::ModelClient;
 use barness_core::runner::{self, AgentHandle, Command, Outcome, SessionUpdate, Update};
-use barness_core::sandbox::Sandbox;
+use barness_core::sandbox::{Sandbox, find_project};
 use barness_core::session::Session;
 use barness_core::tools::Tools;
 use crossterm::style::Stylize;
@@ -112,15 +112,19 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         return Err(USAGE.into());
     }
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-    let config = Config::load(&home)?;
+    let mut config = Config::load(&home)?;
     let model = ModelClient::new(config.model)?;
     let database = home.join(".local/share/barness/barness.db");
-    let tools = Tools::new(Sandbox::new(
-        &std::env::current_dir()?,
-        &home,
-        config.sandbox,
-    )?);
-    let instructions = tools.project_instructions()?;
+    let start = std::env::current_dir()?.canonicalize()?;
+    let project = find_project(&start, &home.canonicalize()?);
+    let tools = Tools::new(Sandbox::new(&project, &home, config.sandbox)?);
+    let instructions = tools.project_instructions(&start)?;
+    if start != project {
+        config.system_prompt.push_str(&format!(
+            "\n\nThe user started you in {}, which is inside the project.\n",
+            start.display()
+        ));
+    }
     let session = if options.resume {
         Session::resume_latest(&database, tools.project())?
             .ok_or("there is no session to continue in this directory")?
