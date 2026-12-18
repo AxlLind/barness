@@ -1,10 +1,10 @@
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::model::{Message, ToolCall};
 
@@ -25,8 +25,8 @@ pub enum SessionError {
     ProjectPath,
     #[error("{0} was made by a different version of barness; delete it to start fresh")]
     DifferentSchema(PathBuf),
-    #[error("session {0} was continued by another barness; start a new session or continue again")]
-    ContinuedElsewhere(i64),
+    #[error("session {0} is in use by another barness")]
+    InUse(i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,25 +41,28 @@ pub struct Session {
     id: i64,
     messages: Vec<Message>,
     summary: Option<Summary>,
+    _lock: File,
 }
 
 impl Session {
-    pub fn create(database: &Path, project: &Path) -> Result<Self, SessionError> {
-        let database = open(database)?;
+    pub fn create(path: &Path, project: &Path) -> Result<Self, SessionError> {
+        let database = open(path)?;
         database.execute(
             "INSERT INTO sessions (project, created_at) VALUES (?1, ?2)",
             params![text(project)?, now_ms()],
         )?;
+        let id = database.last_insert_rowid();
         Ok(Self {
-            id: database.last_insert_rowid(),
+            _lock: lock(path, id)?,
+            id,
             database,
             messages: Vec::new(),
             summary: None,
         })
     }
 
-    pub fn resume_latest(database: &Path, project: &Path) -> Result<Option<Self>, SessionError> {
-        let database = open(database)?;
+    pub fn resume_latest(path: &Path, project: &Path) -> Result<Option<Self>, SessionError> {
+        let database = open(path)?;
         let latest = database
             .query_row(
                 "SELECT sessions.id
@@ -75,6 +78,7 @@ impl Session {
         let Some(id) = latest else {
             return Ok(None);
         };
+        let lock = lock(path, id)?;
         let messages = database
             .prepare("SELECT message FROM messages WHERE session_id = ?1 ORDER BY position")?
             .query_map([id], |row| row.get::<_, String>(0))?
@@ -98,11 +102,12 @@ impl Session {
             id,
             messages,
             summary,
+            _lock: lock,
         }))
     }
 
     pub fn append(&mut self, message: Message) -> Result<(), SessionError> {
-        let inserted = self.database.execute(
+        self.database.execute(
             "INSERT INTO messages (session_id, position, created_at, message)
              VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -111,17 +116,9 @@ impl Session {
                 now_ms(),
                 serde_json::to_string(&message)?
             ],
-        );
-        match inserted {
-            Ok(_) => {
-                self.messages.push(message);
-                Ok(())
-            }
-            Err(error) if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
-                Err(SessionError::ContinuedElsewhere(self.id))
-            }
-            Err(error) => Err(error.into()),
-        }
+        )?;
+        self.messages.push(message);
+        Ok(())
     }
 
     pub fn summarize(&mut self, text: String, first_kept: usize) -> Result<(), SessionError> {
@@ -245,6 +242,20 @@ fn open(path: &Path) -> Result<Connection, SessionError> {
     Ok(database)
 }
 
+fn lock(database: &Path, session: i64) -> Result<File, SessionError> {
+    let directory = database.with_file_name("locks");
+    fs::create_dir_all(&directory)?;
+    let file = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(directory.join(session.to_string()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(SessionError::InUse(session)),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 fn text(path: &Path) -> Result<&str, SessionError> {
     path.to_str().ok_or(SessionError::ProjectPath)
 }
@@ -297,9 +308,11 @@ mod tests {
         let mut elsewhere = Session::create(&fixture.database, Path::new("/b")).unwrap();
         elsewhere.append(Message::user("elsewhere")).unwrap();
         fixture.create();
+        let expected = older.id();
+        drop(older);
 
         let resumed = fixture.resume().unwrap();
-        assert_eq!(resumed.id(), older.id());
+        assert_eq!(resumed.id(), expected);
         assert_eq!(resumed.messages(), [Message::user("older")]);
     }
 
@@ -318,20 +331,16 @@ mod tests {
     }
 
     #[test]
-    fn a_second_writer_is_rejected() {
+    fn a_session_in_use_cannot_be_resumed() {
         let fixture = Fixture::new();
-        let mut first = fixture.create();
-        first.append(Message::user("one")).unwrap();
-        let mut second = fixture.resume().unwrap();
-        first.append(Message::user("first")).unwrap();
+        let mut session = fixture.create();
+        session.append(Message::user("one")).unwrap();
         assert!(matches!(
-            second.append(Message::user("second")),
-            Err(SessionError::ContinuedElsewhere(_))
+            Session::resume_latest(&fixture.database, Path::new(PROJECT)),
+            Err(SessionError::InUse(id)) if id == session.id()
         ));
-        assert_eq!(
-            fixture.resume().unwrap().messages(),
-            ["one", "first"].map(Message::user)
-        );
+        drop(session);
+        assert!(fixture.resume().is_some());
     }
 
     #[test]
@@ -355,8 +364,9 @@ mod tests {
         let directory = fixture.database.parent().unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(directory), 0o700);
-        for entry in fs::read_dir(directory).unwrap() {
-            assert_eq!(mode(&entry.unwrap().path()), 0o600);
+        for suffix in ["", "-wal", "-shm"] {
+            let file = format!("{}{suffix}", fixture.database.display());
+            assert_eq!(mode(Path::new(&file)), 0o600);
         }
     }
 
@@ -403,6 +413,7 @@ mod tests {
             session
                 .summarize(format!("note {first_kept}"), first_kept)
                 .unwrap();
+            drop(session);
             let resumed = fixture.resume().unwrap();
             assert_eq!(resumed.messages(), log);
             assert_eq!(resumed.first_unsummarized(), first_kept);
@@ -411,6 +422,7 @@ mod tests {
             assert!(matches!(&context[1], Message::User { content }
                 if content.contains(&format!("note {first_kept}")) && content.ends_with(request)));
             assert_eq!(&context[2..], rest);
+            session = resumed;
         }
     }
 
@@ -436,6 +448,7 @@ mod tests {
         session
             .append(Message::tool_result(&calls[0], "done"))
             .unwrap();
+        drop(session);
 
         let mut resumed = fixture.resume().unwrap();
         assert_eq!(resumed.unanswered_tool_calls(), [calls[1].clone()]);

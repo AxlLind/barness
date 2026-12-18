@@ -66,6 +66,11 @@ impl Transcript {
             }
             Event::ToolFinished(output) => vec![describe_output(output)],
             Event::ContextUsed(_) => Vec::new(),
+            Event::Retrying { problem, delay } => {
+                let seconds = delay.as_secs();
+                let text = format!("{}, retrying in {seconds}s\n", printable(problem));
+                vec![self.enter(Section::Tool), Piece::new(Tone::Error, text)]
+            }
             Event::Summarizing => vec![
                 self.enter(Section::Tool),
                 Piece::new(Tone::Call, "context is full, summarizing earlier work\n"),

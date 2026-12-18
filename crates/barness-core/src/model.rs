@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 
 use crate::sse::SseDecoder;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
@@ -118,6 +122,21 @@ pub enum ModelError {
     Truncated,
 }
 
+impl ModelError {
+    pub fn is_transient(&self) -> bool {
+        let is_temporary = |status: u16| matches!(status, 408 | 429 | 500..);
+        match self {
+            Self::Http(error) => match error.status() {
+                Some(status) => is_temporary(status.as_u16()),
+                None => !error.is_builder(),
+            },
+            Self::Status { status, .. } => is_temporary(*status),
+            Self::Stream(_) | Self::Truncated => true,
+            Self::Parse(_) => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     http: reqwest::Client,
@@ -129,8 +148,9 @@ pub struct ModelClient {
 impl ModelClient {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Result<Self, ModelError> {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(120))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(SILENCE_TIMEOUT)
+            .tcp_keepalive(KEEPALIVE_INTERVAL)
             .build()?;
         Ok(Self {
             http,
@@ -409,6 +429,19 @@ mod tests {
         let body = client.with_temperature(Some(0.5)).body(&request);
         assert_eq!(body["max_tokens"], 10);
         assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn only_server_side_failures_are_transient() {
+        let rejected = |status| ModelError::Status {
+            status,
+            body: String::new(),
+        };
+        assert!(rejected(503).is_transient());
+        assert!(rejected(429).is_transient());
+        assert!(ModelError::Truncated.is_transient());
+        assert!(!rejected(400).is_transient());
+        assert!(!rejected(404).is_transient());
     }
 
     #[test]

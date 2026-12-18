@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde_json::{Map, Value};
 
 use crate::compaction;
@@ -13,8 +15,11 @@ const MAX_OUTPUTS_WINDOW_PERCENT: usize = 20;
 const MIN_OUTPUT_BYTES: usize = 1_000;
 const SUMMARIZE_AT_WINDOW_PERCENT: usize = 80;
 const KEPT_WINDOW_PERCENT: usize = 20;
-const SUMMARY_INPUT_WINDOW_PERCENT: usize = 60;
+const SUMMARY_INPUT_WINDOW_PERCENTS: [usize; 3] = [60, 30, 15];
 const SUMMARY_WINDOW_PERCENT: usize = 10;
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+const CUT_OFF: &str = "length";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
 
 pub trait Model {
@@ -53,6 +58,7 @@ pub enum Event {
     ContextUsed(ContextUsage),
     Summarizing,
     Summarized(String),
+    Retrying { problem: String, delay: Duration },
     ToolStarted { name: String, arguments: String },
     ToolFinished(ToolOutput),
 }
@@ -69,8 +75,8 @@ pub enum AgentError {
     Model(#[from] ModelError),
     #[error(transparent)]
     Session(#[from] SessionError),
-    #[error("the context is full and the model returned an empty summary")]
-    EmptySummary,
+    #[error("the context is full and the model did not write a usable summary")]
+    NoSummary,
 }
 
 struct Measurement {
@@ -106,7 +112,8 @@ impl<M: Model> Agent<M> {
         self.session.append(Message::user(prompt))?;
 
         if self.context_window.is_none() {
-            self.context_window = self.model.context_window().await.ok().flatten();
+            self.context_window =
+                with_retries(&mut on_event, async |_| self.model.context_window().await).await?;
         }
 
         loop {
@@ -117,12 +124,12 @@ impl<M: Model> Agent<M> {
                 max_tokens: None,
                 thinking: true,
             };
-            let turn = self
-                .model
-                .respond(&request, |delta| on_event(Event::Delta(delta)))
-                .await?;
-            self.session
-                .append(with_parseable_arguments(&turn).to_message())?;
+            let turn = with_retries(&mut on_event, async |on_event| {
+                self.model
+                    .respond(&request, |delta| on_event(Event::Delta(delta)))
+                    .await
+            })
+            .await?;
 
             let tokens = turn.prompt_tokens + turn.completion_tokens;
             self.measurement = Some(Measurement {
@@ -134,11 +141,20 @@ impl<M: Model> Agent<M> {
                 window: self.context_window,
             }));
 
+            let is_cut_off = turn.finish_reason == CUT_OFF && turn.tool_calls.is_empty();
+            if is_cut_off && self.summarize_if_full(&mut on_event).await? {
+                continue;
+            }
+            self.session
+                .append(with_parseable_arguments(&turn).to_message())?;
+            if let Some(measurement) = &mut self.measurement {
+                measurement.messages = self.session.messages().len();
+            }
+            if is_cut_off {
+                return Ok(StopReason::ResponseTooLong);
+            }
             if turn.tool_calls.is_empty() {
-                return Ok(match turn.finish_reason.as_str() {
-                    "length" => StopReason::ResponseTooLong,
-                    _ => StopReason::Finished,
-                });
+                return Ok(StopReason::Finished);
             }
             let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
             for call in turn.tool_calls {
@@ -157,12 +173,12 @@ impl<M: Model> Agent<M> {
     async fn summarize_if_full(
         &mut self,
         on_event: &mut impl FnMut(Event),
-    ) -> Result<(), AgentError> {
+    ) -> Result<bool, AgentError> {
         let Some(window) = self.context_window.map(|tokens| tokens as usize) else {
-            return Ok(());
+            return Ok(false);
         };
         if self.estimated_tokens() * 100 < window * SUMMARIZE_AT_WINDOW_PERCENT {
-            return Ok(());
+            return Ok(false);
         }
         let bytes = |percent| window * MIN_BYTES_PER_TOKEN * percent / 100;
         let messages = self.session.messages();
@@ -172,27 +188,33 @@ impl<M: Model> Agent<M> {
             .map(|budget| compaction::first_kept(messages, start, budget))
             .find(|&first_kept| first_kept > start)
         else {
-            return Ok(());
+            return Ok(false);
         };
 
         on_event(Event::Summarizing);
         let mut replaced = self.session.context();
         replaced.truncate(replaced.len() - (messages.len() - first_kept));
-        let request = Request {
-            messages: compaction::summary_request(&replaced, bytes(SUMMARY_INPUT_WINDOW_PERCENT)),
-            tools: Vec::new(),
-            max_tokens: None,
-            thinking: true,
-        };
-        let turn = self.model.respond(&request, |_| {}).await?;
-        let summary = compaction::shorten(turn.text.trim(), bytes(SUMMARY_WINDOW_PERCENT));
-        if summary.is_empty() {
-            return Err(AgentError::EmptySummary);
+        for percent in SUMMARY_INPUT_WINDOW_PERCENTS {
+            let request = Request {
+                messages: compaction::summary_request(&replaced, bytes(percent)),
+                tools: Vec::new(),
+                max_tokens: None,
+                thinking: true,
+            };
+            let turn = with_retries(on_event, async |_| {
+                self.model.respond(&request, |_| {}).await
+            })
+            .await?;
+            let summary = compaction::shorten(turn.text.trim(), bytes(SUMMARY_WINDOW_PERCENT));
+            if summary.is_empty() || turn.finish_reason == CUT_OFF {
+                continue;
+            }
+            self.session.summarize(summary.clone(), first_kept)?;
+            self.measurement = None;
+            on_event(Event::Summarized(summary));
+            return Ok(true);
         }
-        self.session.summarize(summary.clone(), first_kept)?;
-        self.measurement = None;
-        on_event(Event::Summarized(summary));
-        Ok(())
+        Err(AgentError::NoSummary)
     }
 
     fn estimated_tokens(&self) -> usize {
@@ -225,6 +247,24 @@ impl<M: Model> Agent<M> {
     }
 }
 
+async fn with_retries<F: FnMut(Event), T>(
+    on_event: &mut F,
+    mut attempt: impl AsyncFnMut(&mut F) -> Result<T, ModelError>,
+) -> Result<T, ModelError> {
+    let mut delay = FIRST_RETRY_DELAY;
+    loop {
+        match attempt(on_event).await {
+            Err(error) if error.is_transient() => {
+                let problem = error.to_string();
+                on_event(Event::Retrying { problem, delay });
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn with_parseable_arguments(turn: &Turn) -> Turn {
     let mut turn = turn.clone();
     for ToolCall { function, .. } in &mut turn.tool_calls {
@@ -243,17 +283,20 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::fs;
-    use std::time::Duration;
 
     const WINDOW: u32 = 200_000;
 
     struct ScriptedModel {
-        turns: RefCell<VecDeque<Turn>>,
+        turns: RefCell<VecDeque<Result<Turn, ModelError>>>,
         requests: RefCell<Vec<Request>>,
     }
 
     impl ScriptedModel {
         fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
+            Self::with_failures(turns.into_iter().map(Ok))
+        }
+
+        fn with_failures(turns: impl IntoIterator<Item = Result<Turn, ModelError>>) -> Self {
             Self {
                 turns: RefCell::new(turns.into_iter().collect()),
                 requests: RefCell::default(),
@@ -275,11 +318,25 @@ mod tests {
             self.turns
                 .borrow_mut()
                 .pop_front()
-                .ok_or(ModelError::Truncated)
+                .unwrap_or_else(|| Err(rejected()))
         }
 
         async fn context_window(&self) -> Result<Option<u32>, ModelError> {
             Ok(Some(WINDOW))
+        }
+    }
+
+    fn rejected() -> ModelError {
+        ModelError::Status {
+            status: 400,
+            body: String::new(),
+        }
+    }
+
+    fn cut_off(turn: Turn) -> Turn {
+        Turn {
+            finish_reason: CUT_OFF.into(),
+            ..turn
         }
     }
 
@@ -431,15 +488,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_empty_summary_is_an_error_and_loses_nothing() {
+    async fn unusable_summaries_are_retried_and_never_saved() {
+        let full = || Turn {
+            prompt_tokens: WINDOW,
+            ..calls("unknown", "{}")
+        };
         let fixture = Fixture::new();
-        let mut full = calls("shell", r#"{"command":"echo output"}"#);
-        full.prompt_tokens = WINDOW;
-        let model = ScriptedModel::new([full, says(" ")]);
-        let mut agent = fixture.agent(&model);
+        let usable = ScriptedModel::new([
+            full(),
+            says(" "),
+            cut_off(says("half a no")),
+            says("note"),
+            says("done"),
+        ]);
+        let mut agent = fixture.agent(&usable);
+        agent.send("go", |_| {}).await.unwrap();
+        assert!(format!("{:?}", agent.session.context()).contains("note"));
+
+        let fixture = Fixture::new();
+        let unusable = ScriptedModel::new([full(), says(""), says(""), says("")]);
+        let mut agent = fixture.agent(&unusable);
         let result = agent.send("go", |_| {}).await;
-        assert!(matches!(result, Err(AgentError::EmptySummary)));
+        assert!(matches!(result, Err(AgentError::NoSummary)));
         assert_eq!(agent.session.context(), agent.session.messages());
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_off_by_a_full_window_is_asked_for_again() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([
+            calls("unknown", "{}"),
+            Turn {
+                prompt_tokens: WINDOW,
+                ..cut_off(says("half an ans"))
+            },
+            says("note"),
+            says("whole answer"),
+        ]);
+        let mut agent = fixture.agent(&model);
+        let stop = agent.send("go", |_| {}).await.unwrap();
+        assert_eq!(stop, StopReason::Finished);
+        let log = format!("{:?}", agent.session.messages());
+        assert!(log.contains("whole answer") && !log.contains("half an ans"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_off_for_another_reason_stops() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([cut_off(says("half"))]);
+        let stop = fixture.agent(&model).send("go", |_| {}).await.unwrap();
+        assert_eq!(stop, StopReason::ResponseTooLong);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_failures_are_retried_with_growing_delays() {
+        let fixture = Fixture::new();
+        let failures = (0..8).map(|_| Err(ModelError::Truncated));
+        let model = ScriptedModel::with_failures(failures.chain([Ok(says("back"))]));
+        let mut delays = Vec::new();
+        let stop = fixture
+            .agent(&model)
+            .send("go", |event| {
+                if let Event::Retrying { delay, .. } = event {
+                    delays.push(delay.as_secs());
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::Finished);
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[tokio::test]
+    async fn rejected_requests_are_not_retried() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_failures([Err(rejected())]);
+        let result = fixture.agent(&model).send("go", |_| {}).await;
+        assert!(matches!(result, Err(AgentError::Model(_))));
+        assert_eq!(model.requests.borrow().len(), 1);
     }
 
     #[tokio::test]

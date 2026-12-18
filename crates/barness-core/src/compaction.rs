@@ -57,7 +57,7 @@ pub(crate) fn summary_request(messages: &[Message], max_bytes: usize) -> Vec<Mes
 
 fn transcript(messages: &[Message], limit: usize) -> String {
     let mut transcript = String::new();
-    let mut add = |speaker: &str, text: &str| {
+    let mut add = |speaker: &str, text: &str, limit: usize| {
         if !text.is_empty() {
             transcript.push_str(&format!("[{speaker}]\n{}\n\n", shorten(text, limit)));
         }
@@ -65,18 +65,19 @@ fn transcript(messages: &[Message], limit: usize) -> String {
     for message in messages {
         match message {
             Message::System { .. } => {}
-            Message::User { content } => add("user", content),
-            Message::Tool { content, .. } => add("tool result", content),
+            Message::User { content } => add("user", content, usize::MAX),
+            Message::Tool { content, .. } => add("tool result", content, limit),
             Message::Assistant {
                 content,
                 tool_calls,
                 ..
             } => {
-                add("agent", content);
+                add("agent", content, limit);
                 for call in tool_calls {
                     add(
                         &format!("agent calls {}", call.function.name),
                         &call.function.unvalidated_arguments,
+                        limit,
                     );
                 }
             }
@@ -157,6 +158,16 @@ mod tests {
             };
             assert!(content.contains(&id.repeat(50)));
         }
+    }
+
+    #[test]
+    fn user_messages_and_earlier_notes_are_not_shortened_to_fit() {
+        let note = format!("{}KEY-FACT{}", "x".repeat(400), "x".repeat(400));
+        let mut messages = history();
+        messages[1] = Message::user(&note);
+        let request = summary_request(&messages, 2500);
+        assert!(matches!(&request[1], Message::User { content }
+            if content.contains(&note) && content.len() < 2700));
     }
 
     #[test]
