@@ -2,7 +2,8 @@ use std::io::{self, stdout};
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use barness_core::agent::{Agent, Event as AgentEvent, Model};
+use barness_core::agent::{Agent, Event as AgentEvent};
+use barness_core::model::Model;
 use crossterm::cursor::{MoveTo, Show};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;

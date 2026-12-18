@@ -81,7 +81,7 @@ impl Tools {
         self.sandbox.project()
     }
 
-    pub fn specs(&self) -> Vec<ToolSpec> {
+    pub fn specs() -> Vec<ToolSpec> {
         let text = || json!({ "type": "string" });
         vec![
             spec(

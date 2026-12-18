@@ -137,6 +137,16 @@ impl ModelError {
     }
 }
 
+pub trait Model {
+    fn respond(
+        &self,
+        request: &Request,
+        on_delta: impl FnMut(Delta),
+    ) -> impl Future<Output = Result<Turn, ModelError>>;
+
+    fn context_window(&self) -> impl Future<Output = Result<Option<u32>, ModelError>>;
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     http: reqwest::Client,
@@ -165,54 +175,6 @@ impl ModelClient {
             temperature,
             ..self
         }
-    }
-
-    pub async fn context_window(&self) -> Result<Option<u32>, ModelError> {
-        let models: ModelList = self
-            .http
-            .get(format!("{}/models", self.base_url))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(models.window_of(&self.model))
-    }
-
-    pub async fn stream(
-        &self,
-        request: &Request,
-        mut on_delta: impl FnMut(Delta),
-    ) -> Result<Turn, ModelError> {
-        let mut response = self
-            .http
-            .post(format!("{}/chat/completions", self.base_url))
-            .json(&self.body(request))
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(ModelError::Status {
-                status: response.status().as_u16(),
-                body: response.text().await?,
-            });
-        }
-
-        let mut decoder = SseDecoder::default();
-        let mut turn = Turn::default();
-        while let Some(bytes) = response.chunk().await? {
-            for data in decoder.push(&bytes) {
-                if data == "[DONE]" {
-                    return if turn.finish_reason.is_empty() {
-                        Err(ModelError::Truncated)
-                    } else {
-                        Ok(turn)
-                    };
-                }
-                turn.apply(&data, &mut on_delta)?;
-            }
-        }
-        Err(ModelError::Truncated)
     }
 
     fn body(&self, request: &Request) -> Value {
@@ -247,6 +209,56 @@ impl ModelClient {
                 .collect();
         }
         body
+    }
+}
+
+impl Model for ModelClient {
+    async fn context_window(&self) -> Result<Option<u32>, ModelError> {
+        let models: ModelList = self
+            .http
+            .get(format!("{}/models", self.base_url))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(models.window_of(&self.model))
+    }
+
+    async fn respond(
+        &self,
+        request: &Request,
+        mut on_delta: impl FnMut(Delta),
+    ) -> Result<Turn, ModelError> {
+        let mut response = self
+            .http
+            .post(format!("{}/chat/completions", self.base_url))
+            .json(&self.body(request))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(ModelError::Status {
+                status: response.status().as_u16(),
+                body: response.text().await?,
+            });
+        }
+
+        let mut decoder = SseDecoder::default();
+        let mut turn = Turn::default();
+        while let Some(bytes) = response.chunk().await? {
+            for data in decoder.push(&bytes) {
+                if data == "[DONE]" {
+                    return if turn.finish_reason.is_empty() {
+                        Err(ModelError::Truncated)
+                    } else {
+                        Ok(turn)
+                    };
+                }
+                turn.apply(&data, &mut on_delta)?;
+            }
+        }
+        Err(ModelError::Truncated)
     }
 }
 

@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 
 use crate::compaction;
-use crate::model::{Delta, Message, ModelClient, ModelError, Request, ToolCall, Turn};
+use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, Turn};
 use crate::session::{Session, SessionError};
 use crate::tools::{ToolOutput, Tools};
 
@@ -21,30 +21,6 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const CUT_OFF: &str = "length";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
-
-pub trait Model {
-    fn respond(
-        &self,
-        request: &Request,
-        on_delta: impl FnMut(Delta),
-    ) -> impl Future<Output = Result<Turn, ModelError>>;
-
-    fn context_window(&self) -> impl Future<Output = Result<Option<u32>, ModelError>>;
-}
-
-impl Model for ModelClient {
-    async fn respond(
-        &self,
-        request: &Request,
-        on_delta: impl FnMut(Delta),
-    ) -> Result<Turn, ModelError> {
-        self.stream(request, on_delta).await
-    }
-
-    async fn context_window(&self) -> Result<Option<u32>, ModelError> {
-        self.context_window().await
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextUsage {
@@ -120,7 +96,7 @@ impl<M: Model> Agent<M> {
             self.summarize_if_full(&mut on_event).await?;
             let request = Request {
                 messages: self.session.context(),
-                tools: self.tools.specs(),
+                tools: Tools::specs(),
                 max_tokens: None,
                 thinking: true,
             };
@@ -146,7 +122,7 @@ impl<M: Model> Agent<M> {
                 continue;
             }
             self.session
-                .append(with_parseable_arguments(&turn).to_message())?;
+                .append(message_with_parseable_arguments(&turn))?;
             if let Some(measurement) = &mut self.measurement {
                 measurement.messages = self.session.messages().len();
             }
@@ -265,14 +241,17 @@ async fn with_retries<F: FnMut(Event), T>(
     }
 }
 
-fn with_parseable_arguments(turn: &Turn) -> Turn {
-    let mut turn = turn.clone();
-    for ToolCall { function, .. } in &mut turn.tool_calls {
-        if serde_json::from_str::<Map<String, Value>>(&function.unvalidated_arguments).is_err() {
-            function.unvalidated_arguments = "{}".into();
+fn message_with_parseable_arguments(turn: &Turn) -> Message {
+    let mut message = turn.to_message();
+    if let Message::Assistant { tool_calls, .. } = &mut message {
+        for ToolCall { function, .. } in tool_calls {
+            if serde_json::from_str::<Map<String, Value>>(&function.unvalidated_arguments).is_err()
+            {
+                function.unvalidated_arguments = "{}".into();
+            }
         }
     }
-    turn
+    message
 }
 
 #[cfg(test)]

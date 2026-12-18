@@ -1,8 +1,11 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use barness_core::model::{Delta, Message, ModelClient, ModelError, Request, ToolSpec, Turn};
-use serde_json::{Value, json};
+use barness_core::model::{
+    Delta, Message, Model, ModelClient, ModelError, Request, ToolSpec, Turn,
+};
+use barness_core::tools::Tools;
+use serde_json::Value;
 
 type Outcome = Result<(), String>;
 
@@ -61,31 +64,6 @@ const SINGLE_TOOL_CASES: [(&str, &str, &str, &str); 12] = [
     ),
 ];
 
-fn tools() -> Vec<ToolSpec> {
-    let tool = |name: &str, description: &str, fields: &[&str]| ToolSpec {
-        name: name.into(),
-        description: description.into(),
-        parameters_schema: json!({
-            "type": "object",
-            "properties": fields
-                .iter()
-                .map(|field| (field.to_string(), json!({ "type": "string" })))
-                .collect::<serde_json::Map<_, _>>(),
-            "required": fields,
-            "additionalProperties": false,
-        }),
-    };
-    vec![
-        tool("read", "Read a file.", &["path"]),
-        tool("shell", "Run a shell command.", &["command"]),
-        tool(
-            "edit",
-            "Replace exact text in a file.",
-            &["path", "old_text", "new_text"],
-        ),
-    ]
-}
-
 fn request(prompt: &str, tools: Vec<ToolSpec>) -> Request {
     Request {
         messages: vec![
@@ -121,7 +99,7 @@ fn ensure(condition: bool, failure: impl Into<String>) -> Outcome {
 
 async fn send(client: &ModelClient, request: &Request) -> Result<Turn, String> {
     client
-        .stream(request, |_| {})
+        .respond(request, |_| {})
         .await
         .map_err(|error| error.to_string())
 }
@@ -130,7 +108,7 @@ async fn single_tool(
     client: &ModelClient,
     (prompt, tool, field, expected): (&str, &str, &str, &str),
 ) -> Outcome {
-    let turn = send(client, &request(prompt, tools())).await?;
+    let turn = send(client, &request(prompt, Tools::specs())).await?;
     let arguments = arguments(&turn, 0)?;
     ensure(
         turn.tool_calls.len() == 1
@@ -143,7 +121,7 @@ async fn single_tool(
 async fn text_streams_incrementally(client: &ModelClient) -> Outcome {
     let mut pieces = Vec::new();
     let turn = client
-        .stream(&request("Count from 1 to 20.", vec![]), |delta| {
+        .respond(&request("Count from 1 to 20.", vec![]), |delta| {
             if let Delta::Text(text) = delta {
                 pieces.push(text);
             }
@@ -168,7 +146,7 @@ async fn reasoning_is_separate(client: &ModelClient) -> Outcome {
 }
 
 async fn greeting_uses_no_tool(client: &ModelClient) -> Outcome {
-    let turn = send(client, &request("Say hello.", tools())).await?;
+    let turn = send(client, &request("Say hello.", Tools::specs())).await?;
     ensure(
         turn.tool_calls.is_empty() && !turn.text.is_empty(),
         format!("{turn:?}"),
@@ -177,7 +155,7 @@ async fn greeting_uses_no_tool(client: &ModelClient) -> Outcome {
 
 async fn two_files_make_two_calls(client: &ModelClient) -> Outcome {
     let prompt = "Read both a.txt and b.txt. Make both calls at once.";
-    let turn = send(client, &request(prompt, tools())).await?;
+    let turn = send(client, &request(prompt, Tools::specs())).await?;
     let paths = [
         arguments(&turn, 0)?["path"].clone(),
         arguments(&turn, 1)?["path"].clone(),
@@ -189,7 +167,7 @@ async fn two_files_make_two_calls(client: &ModelClient) -> Outcome {
 }
 
 async fn tool_result_is_used(client: &ModelClient) -> Outcome {
-    let mut request = request("What is the port in config.toml?", tools());
+    let mut request = request("What is the port in config.toml?", Tools::specs());
     let first = send(client, &request).await?;
     let call = first
         .tool_calls
@@ -204,7 +182,7 @@ async fn tool_result_is_used(client: &ModelClient) -> Outcome {
 }
 
 async fn tool_error_is_handled(client: &ModelClient) -> Outcome {
-    let mut request = request("Read confg.toml and tell me the port.", tools());
+    let mut request = request("Read confg.toml and tell me the port.", Tools::specs());
     let first = send(client, &request).await?;
     let call = first
         .tool_calls
@@ -236,7 +214,7 @@ async fn cancelling_leaves_server_usable(client: &ModelClient) -> Outcome {
 
 async fn oversized_prompt_is_rejected(client: &ModelClient) -> Outcome {
     let result = client
-        .stream(&request(&"word ".repeat(60_000), vec![]), |_| {})
+        .respond(&request(&"word ".repeat(60_000), vec![]), |_| {})
         .await;
     ensure(
         matches!(result, Err(ModelError::Status { status: 400, .. })),
