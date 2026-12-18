@@ -14,6 +14,7 @@ use barness_core::model::ModelClient;
 use barness_core::runner::{AgentHandle, Command, Outcome, SessionUpdate, Update};
 use barness_core::sandbox::{Sandbox, find_project};
 use barness_core::tools::Tools;
+use clap::{Parser, Subcommand};
 use crossterm::style::Stylize;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -21,38 +22,35 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use conversation::{Choice, Conversations};
 use transcript::{Piece, Tone, Transcript, describe_sessions};
 
-const USAGE: &str = "\
-usage:
-  barness                            start a new session
-  barness run <prompt>               answer one prompt and exit
-  barness resume [number]            open the latest session, or a specific one
-  barness resume <number> <prompt>   answer one prompt in that session and exit
-  barness sessions                   list the sessions of this project";
 const AGENT_GONE: &str = "the agent stopped unexpectedly";
 
-#[derive(Debug, PartialEq)]
-enum Request {
-    ListSessions,
-    Converse { session: Choice, prompt: String },
+#[derive(Parser)]
+#[command(
+    version,
+    about = "An agent for coding and security research",
+    after_help = "Without a command, barness starts a new session."
+)]
+struct Arguments {
+    #[command(subcommand)]
+    action: Option<Action>,
 }
 
-fn parse(arguments: &[String]) -> Result<Request, &'static str> {
-    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let (session, prompt) = match words.as_slice() {
-        ["sessions"] => return Ok(Request::ListSessions),
-        [] => (Choice::New, Vec::new()),
-        ["run", prompt @ ..] if !prompt.is_empty() => (Choice::New, prompt.to_vec()),
-        ["resume"] => (Choice::Latest, Vec::new()),
-        ["resume", number, prompt @ ..] => {
-            let number = number.parse().map_err(|_| USAGE)?;
-            (Choice::Number(number), prompt.to_vec())
-        }
-        _ => return Err(USAGE),
-    };
-    Ok(Request::Converse {
-        session,
-        prompt: prompt.join(" "),
-    })
+#[derive(Debug, PartialEq, Subcommand)]
+enum Action {
+    #[command(about = "Answer one prompt and exit")]
+    Run {
+        #[arg(required = true, trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
+    #[command(about = "Open an earlier session, or answer one prompt in it and exit")]
+    Resume {
+        #[arg(help = "The session to open [default: the latest]")]
+        number: Option<i64>,
+        #[arg(trailing_var_arg = true)]
+        prompt: Vec<String>,
+    },
+    #[command(about = "List the sessions of this project")]
+    Sessions,
 }
 
 fn is_exit_command(line: &str) -> bool {
@@ -118,7 +116,7 @@ async fn run_once(
 }
 
 async fn run() -> Result<bool, Box<dyn Error>> {
-    let request = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let arguments = Arguments::parse();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     let mut config = Config::load(&home)?;
     let start = std::env::current_dir()?.canonicalize()?;
@@ -137,16 +135,22 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         system_prompt: config.system_prompt,
     };
 
-    let (session, prompt) = match request {
-        Request::ListSessions => {
+    let (session, prompt) = match arguments.action {
+        None => (Choice::New, Vec::new()),
+        Some(Action::Run { prompt }) => (Choice::New, prompt),
+        Some(Action::Resume { number, prompt }) => {
+            (number.map_or(Choice::Latest, Choice::Number), prompt)
+        }
+        Some(Action::Sessions) => {
             println!("{}", describe_sessions(&conversations.list()?));
             return Ok(true);
         }
-        Request::Converse { session, prompt } => (session, prompt),
     };
     let interactive = prompt.is_empty();
     if interactive && !(stdin().is_terminal() && stdout().is_terminal()) {
-        return Err(USAGE.into());
+        return Err(
+            "a conversation needs a terminal; to answer one prompt, use barness run".into(),
+        );
     }
     let mut conversation = conversations.open(session)?;
     if interactive {
@@ -154,7 +158,12 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         Ok(true)
     } else {
         eprintln!("session {}", conversation.agent.session());
-        run_once(&conversation.agent, &mut conversation.updates, prompt).await
+        run_once(
+            &conversation.agent,
+            &mut conversation.updates,
+            prompt.join(" "),
+        )
+        .await
     }
 }
 
@@ -171,30 +180,37 @@ async fn main() {
 mod tests {
     use super::*;
 
-    fn parsed(line: &str) -> Result<Request, &'static str> {
-        parse(
-            &line
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-        )
+    fn parsed(line: &str) -> Result<Option<Action>, clap::Error> {
+        let words = std::iter::once("barness").chain(line.split_whitespace());
+        Arguments::try_parse_from(words).map(|arguments| arguments.action)
     }
 
     #[test]
     fn subcommands_choose_the_session_and_prompt() {
-        for (line, session, prompt) in [
-            ("", Choice::New, ""),
-            ("run resume the work", Choice::New, "resume the work"),
-            ("resume", Choice::Latest, ""),
-            ("resume 12", Choice::Number(12), ""),
-            ("resume 12 fix it", Choice::Number(12), "fix it"),
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect();
+        let resume = |number, prompt| {
+            Some(Action::Resume {
+                number,
+                prompt: words(prompt),
+            })
+        };
+        for (line, expected) in [
+            ("", None),
+            ("sessions", Some(Action::Sessions)),
+            (
+                "run explain ls -la",
+                Some(Action::Run {
+                    prompt: words("explain ls -la"),
+                }),
+            ),
+            ("resume", resume(None, "")),
+            ("resume 12", resume(Some(12), "")),
+            ("resume 12 fix --this", resume(Some(12), "fix --this")),
         ] {
-            let prompt = prompt.into();
-            assert_eq!(parsed(line), Ok(Request::Converse { session, prompt }));
+            assert_eq!(parsed(line).unwrap(), expected, "{line}");
         }
-        assert_eq!(parsed("sessions"), Ok(Request::ListSessions));
-        for line in ["fix it", "run", "resume the work", "sessions 3", "--help"] {
-            assert_eq!(parsed(line), Err(USAGE));
+        for line in ["fix it", "run", "resume the work", "sessions 3"] {
+            assert!(parsed(line).is_err(), "{line}");
         }
     }
 
