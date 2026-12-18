@@ -1,5 +1,6 @@
 CREATE TABLE sessions (
   id         INTEGER PRIMARY KEY,
+  parent_id  INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
   project    TEXT NOT NULL,
   created_at INTEGER NOT NULL
 ) STRICT;

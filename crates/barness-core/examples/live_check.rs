@@ -7,6 +7,7 @@ use barness_core::config::{Config, ModelConfig};
 use barness_core::model::{
     Delta, Message, Model, ModelClient, ModelError, Request, ToolSpec, Turn,
 };
+use barness_core::sandbox::Access;
 use barness_core::tools::Tools;
 use serde_json::Value;
 
@@ -111,7 +112,7 @@ async fn single_tool(
     client: &ModelClient,
     (prompt, tool, field, expected): (&str, &str, &str, &str),
 ) -> Outcome {
-    let turn = send(client, &request(prompt, Tools::specs())).await?;
+    let turn = send(client, &request(prompt, Tools::specs(Access::Full))).await?;
     let arguments = arguments(&turn, 0)?;
     ensure(
         turn.tool_calls.len() == 1
@@ -149,7 +150,7 @@ async fn reasoning_is_separate(client: &ModelClient) -> Outcome {
 }
 
 async fn greeting_uses_no_tool(client: &ModelClient) -> Outcome {
-    let turn = send(client, &request("Say hello.", Tools::specs())).await?;
+    let turn = send(client, &request("Say hello.", Tools::specs(Access::Full))).await?;
     ensure(
         turn.tool_calls.is_empty() && !turn.text.is_empty(),
         format!("{turn:?}"),
@@ -158,7 +159,7 @@ async fn greeting_uses_no_tool(client: &ModelClient) -> Outcome {
 
 async fn two_files_make_two_calls(client: &ModelClient) -> Outcome {
     let prompt = "Read both a.txt and b.txt. Make both calls at once.";
-    let turn = send(client, &request(prompt, Tools::specs())).await?;
+    let turn = send(client, &request(prompt, Tools::specs(Access::Full))).await?;
     let paths = [
         arguments(&turn, 0)?["path"].clone(),
         arguments(&turn, 1)?["path"].clone(),
@@ -170,7 +171,10 @@ async fn two_files_make_two_calls(client: &ModelClient) -> Outcome {
 }
 
 async fn tool_result_is_used(client: &ModelClient) -> Outcome {
-    let mut request = request("What is the port in config.toml?", Tools::specs());
+    let mut request = request(
+        "What is the port in config.toml?",
+        Tools::specs(Access::Full),
+    );
     let first = send(client, &request).await?;
     let call = first
         .tool_calls
@@ -185,7 +189,10 @@ async fn tool_result_is_used(client: &ModelClient) -> Outcome {
 }
 
 async fn tool_error_is_handled(client: &ModelClient) -> Outcome {
-    let mut request = request("Read confg.toml and tell me the port.", Tools::specs());
+    let mut request = request(
+        "Read confg.toml and tell me the port.",
+        Tools::specs(Access::Full),
+    );
     let first = send(client, &request).await?;
     let call = first
         .tool_calls

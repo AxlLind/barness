@@ -30,6 +30,10 @@ pub enum Message {
         tool_call_id: String,
         content: String,
     },
+    Report {
+        session: i64,
+        content: String,
+    },
 }
 
 impl Message {
@@ -171,7 +175,7 @@ impl ModelClient {
     fn body(&self, request: &Request) -> Value {
         let mut body = json!({
             "model": self.config.name,
-            "messages": request.messages,
+            "messages": request.messages.iter().map(wire_message).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": { "include_usage": true },
             "chat_template_kwargs": { "enable_thinking": request.thinking },
@@ -200,6 +204,15 @@ impl ModelClient {
                 .collect();
         }
         body
+    }
+}
+
+fn wire_message(message: &Message) -> Value {
+    match message {
+        Message::Report { session, content } => json!(Message::user(format!(
+            "Report from subagent {session}, not written by the user:\n\n{content}"
+        ))),
+        message => json!(message),
     }
 }
 
@@ -413,6 +426,21 @@ mod tests {
         assert_eq!(turn.tool_calls[1].function.name, "shell");
         assert_eq!(turn.finish_reason, "tool_calls");
         assert_eq!((turn.prompt_tokens, turn.completion_tokens), (7, 9));
+    }
+
+    #[test]
+    fn subagent_reports_are_sent_as_labelled_user_messages() {
+        let report = Message::Report {
+            session: 7,
+            content: "found it".into(),
+        };
+        let sent = wire_message(&report);
+        assert_eq!(sent["role"], "user");
+        let content = sent["content"].as_str().unwrap();
+        assert!(content.contains("subagent 7") && content.ends_with("found it"));
+
+        let stored = serde_json::to_string(&report).unwrap();
+        assert_eq!(serde_json::from_str::<Message>(&stored).unwrap(), report);
     }
 
     #[test]

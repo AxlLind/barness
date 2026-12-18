@@ -5,9 +5,10 @@ const MIN_SHOWN_BYTES: usize = 200;
 
 pub(crate) fn size(message: &Message) -> usize {
     match message {
-        Message::System { content } | Message::User { content } | Message::Tool { content, .. } => {
-            content.len()
-        }
+        Message::System { content }
+        | Message::User { content }
+        | Message::Tool { content, .. }
+        | Message::Report { content, .. } => content.len(),
         Message::Assistant {
             content,
             tool_calls,
@@ -67,6 +68,9 @@ fn transcript(messages: &[Message], limit: usize) -> String {
             Message::System { .. } => {}
             Message::User { content } => add("user", content, usize::MAX),
             Message::Tool { content, .. } => add("tool result", content, limit),
+            Message::Report { session, content } => {
+                add(&format!("report from subagent {session}"), content, limit);
+            }
             Message::Assistant {
                 content,
                 tool_calls,

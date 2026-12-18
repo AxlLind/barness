@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::model::{FunctionCall, ToolSpec};
-use crate::sandbox::{Exit, Sandbox};
+use crate::sandbox::{Access, Exit, Sandbox};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -20,6 +20,8 @@ pub struct ToolOutput {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
+    #[error("this agent has read-only access, so it cannot edit files")]
+    ReadOnly,
     #[error("unknown tool {0}")]
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
@@ -78,6 +80,14 @@ impl Tools {
         Self { sandbox }
     }
 
+    pub fn read_only(&self) -> Self {
+        Self::new(self.sandbox.clone().read_only())
+    }
+
+    pub fn access(&self) -> Access {
+        self.sandbox.access()
+    }
+
     pub fn project(&self) -> &Path {
         self.sandbox.project()
     }
@@ -95,9 +105,16 @@ impl Tools {
         read_text(&file, INSTRUCTIONS_FILE).map(Some)
     }
 
-    pub fn specs() -> Vec<ToolSpec> {
+    pub fn specs(access: Access) -> Vec<ToolSpec> {
+        let persistence = match access {
+            Access::ReadOnly => {
+                "The project is read-only. Write temporary files to /tmp, \
+                 which is emptied after each command."
+            }
+            Access::Full => "Only project files persist between commands.",
+        };
         let text = || json!({ "type": "string" });
-        vec![
+        let mut specs = vec![
             spec(
                 "read",
                 "Read a text file, starting at a line number. Use start_line 1 for the beginning.",
@@ -105,21 +122,26 @@ impl Tools {
             ),
             spec(
                 "shell",
-                "Run a bash command in the project directory. It is stopped after timeout_seconds, \
-                 so allow enough time for slow commands such as builds and little for quick ones. \
-                 Only project files persist between commands.",
+                &format!(
+                    "Run a bash command in the project directory. It is stopped after \
+                     timeout_seconds, so allow enough time for slow commands such as builds \
+                     and little for quick ones. {persistence}"
+                ),
                 json!({
                     "command": text(),
                     "timeout_seconds": { "type": "integer", "minimum": 1 },
                 }),
             ),
-            spec(
+        ];
+        if access == Access::Full {
+            specs.push(spec(
                 "edit",
                 "Replace old_text with new_text in a file. old_text must match exactly once. \
                  To create a new file, leave old_text empty.",
                 json!({ "path": text(), "old_text": text(), "new_text": text() }),
-            ),
-        ]
+            ));
+        }
+        specs
     }
 
     pub async fn run(&self, call: &FunctionCall, max_output_bytes: usize) -> ToolOutput {
@@ -127,6 +149,7 @@ impl Tools {
         let result = match call.name.as_str() {
             "read" => self.read(arguments, max_output_bytes),
             "shell" => self.shell(arguments, max_output_bytes).await,
+            "edit" if self.access() == Access::ReadOnly => Err(ToolError::ReadOnly),
             "edit" => self.edit(arguments),
             name => Err(ToolError::UnknownTool(name.into())),
         };
@@ -341,6 +364,32 @@ mod tests {
         assert_eq!(call(&tools, "read", from_start).await.content, "one\n2\n");
         let absolute = json!({ "path": tools.project().join("src/a.txt"), "start_line": 2 });
         assert_eq!(call(&tools, "read", absolute).await.content, "2\n");
+    }
+
+    #[tokio::test]
+    async fn read_only_tools_cannot_change_the_project() {
+        let (_root, tools) = fixture();
+        let file = tools.project().join("a.txt");
+        fs::write(&file, "x").unwrap();
+        let tools = tools.read_only();
+        let names: Vec<String> = Tools::specs(tools.access())
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert_eq!(names, ["read", "shell"]);
+
+        for arguments in [edit("a.txt", "x", "y"), edit("new.txt", "", "y")] {
+            assert!(call(&tools, "edit", arguments).await.is_error);
+        }
+        let command = "cat a.txt; echo y > /tmp/b && cat /tmp/b; echo y > a.txt";
+        let arguments = json!({ "command": command, "timeout_seconds": 20 });
+        let output = call(&tools, "shell", arguments).await;
+        assert!(
+            output.is_error && output.content.starts_with("xy\n"),
+            "{output:?}"
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "x");
+        assert!(!tools.project().join("new.txt").exists());
     }
 
     #[tokio::test]

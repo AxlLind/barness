@@ -125,7 +125,7 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         Session::resume_latest(&database, tools.project())?
             .ok_or("there is no session to continue in this directory")?
     } else {
-        Session::create(&database, tools.project())?
+        Session::create(&database, tools.project(), None)?
     };
     eprintln!("session {}", session.id());
     let history = session.recent_prompts()?;

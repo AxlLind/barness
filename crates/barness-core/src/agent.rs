@@ -123,7 +123,7 @@ impl<M: Model> Agent<M> {
             self.summarize_if_full(&mut on_event).await?;
             let request = Request {
                 messages: self.session.context(),
-                tools: Tools::specs(),
+                tools: Tools::specs(self.tools.access()),
                 max_tokens: None,
                 thinking: true,
             };
@@ -429,7 +429,7 @@ pub(crate) mod tests {
 
         pub(crate) fn skip_session_id(&self) {
             let database = self.root.path().join("data/barness.db");
-            Session::create(&database, self.root.path()).unwrap();
+            Session::create(&database, self.root.path(), None).unwrap();
         }
 
         pub(crate) fn agent<'a>(&self, model: &'a ScriptedModel) -> Agent<&'a ScriptedModel> {
@@ -437,7 +437,7 @@ pub(crate) mod tests {
             let project = self.tools.project();
             let session = Session::resume_latest(&database, project)
                 .unwrap()
-                .unwrap_or_else(|| Session::create(&database, project).unwrap());
+                .unwrap_or_else(|| Session::create(&database, project, None).unwrap());
             let instructions = Some("use tabs".into());
             Agent::new(
                 model,

@@ -31,6 +31,12 @@ pub enum Exit {
     TimedOut(Duration),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    ReadOnly,
+    Full,
+}
+
 #[derive(Debug)]
 pub struct ShellResult {
     pub output: String,
@@ -42,6 +48,7 @@ pub struct Sandbox {
     project: PathBuf,
     home: PathBuf,
     config: SandboxConfig,
+    access: Access,
 }
 
 impl Sandbox {
@@ -58,7 +65,19 @@ impl Sandbox {
             project,
             home,
             config,
+            access: Access::Full,
         })
+    }
+
+    pub fn read_only(self) -> Self {
+        Self {
+            access: Access::ReadOnly,
+            ..self
+        }
+    }
+
+    pub fn access(&self) -> Access {
+        self.access
     }
 
     pub fn project(&self) -> &Path {
@@ -135,7 +154,11 @@ impl Sandbox {
         for path in self.config.read_only.iter().chain(name_servers.iter()) {
             command.arg("--ro-bind").arg(path).arg(path);
         }
-        command.arg("--bind").arg(&self.project).arg(&self.project);
+        let bind = match self.access {
+            Access::ReadOnly => "--ro-bind",
+            Access::Full => "--bind",
+        };
+        command.arg(bind).arg(&self.project).arg(&self.project);
         command.arg("--chdir").arg(&self.project);
         command.args([
             "--unshare-user",

@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -45,11 +45,11 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn create(path: &Path, project: &Path) -> Result<Self, SessionError> {
+    pub fn create(path: &Path, project: &Path, parent: Option<i64>) -> Result<Self, SessionError> {
         let database = open(path)?;
         database.execute(
-            "INSERT INTO sessions (project, created_at) VALUES (?1, ?2)",
-            params![text(project)?, now_ms()],
+            "INSERT INTO sessions (parent_id, project, created_at) VALUES (?1, ?2, ?3)",
+            params![parent, text(project)?, now_ms()],
         )?;
         let id = database.last_insert_rowid();
         Ok(Self {
@@ -67,7 +67,7 @@ impl Session {
             .query_row(
                 "SELECT sessions.id
                  FROM sessions JOIN messages ON messages.session_id = sessions.id
-                 WHERE sessions.project = ?1
+                 WHERE sessions.project = ?1 AND sessions.parent_id IS NULL
                  GROUP BY sessions.id
                  ORDER BY max(messages.created_at) DESC, sessions.id DESC
                  LIMIT 1",
@@ -180,6 +180,7 @@ impl Session {
                 "SELECT json_extract(message, '$.content')
                  FROM messages JOIN sessions ON sessions.id = messages.session_id
                  WHERE json_extract(message, '$.role') = 'user'
+                 AND sessions.parent_id IS NULL
                  AND sessions.project = (SELECT project FROM sessions WHERE id = ?1)
                  ORDER BY messages.rowid DESC
                  LIMIT ?2",
@@ -285,7 +286,7 @@ mod tests {
         }
 
         fn create(&self) -> Session {
-            Session::create(&self.database, Path::new(PROJECT)).unwrap()
+            Session::create(&self.database, Path::new(PROJECT), None).unwrap()
         }
 
         fn resume(&self) -> Option<Session> {
@@ -302,7 +303,7 @@ mod tests {
         newer.append(Message::user("newer")).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         older.append(Message::user("older")).unwrap();
-        let mut elsewhere = Session::create(&fixture.database, Path::new("/b")).unwrap();
+        let mut elsewhere = Session::create(&fixture.database, Path::new("/b"), None).unwrap();
         elsewhere.append(Message::user("elsewhere")).unwrap();
         fixture.create();
         let expected = older.id();
@@ -346,11 +347,49 @@ mod tests {
         let mut first = fixture.create();
         first.append(Message::system("ignored")).unwrap();
         first.append(Message::user("one")).unwrap();
-        let mut elsewhere = Session::create(&fixture.database, Path::new("/b")).unwrap();
+        let mut elsewhere = Session::create(&fixture.database, Path::new("/b"), None).unwrap();
         elsewhere.append(Message::user("elsewhere")).unwrap();
         let mut second = fixture.create();
         second.append(Message::user("two")).unwrap();
         assert_eq!(second.recent_prompts().unwrap(), ["one", "two"]);
+    }
+
+    #[test]
+    fn subagent_sessions_are_not_resumed_and_their_prompts_are_not_recalled() {
+        let fixture = Fixture::new();
+        let mut parent = fixture.create();
+        parent.append(Message::user("from me")).unwrap();
+        let mut child =
+            Session::create(&fixture.database, Path::new(PROJECT), Some(parent.id())).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        child.append(Message::user("from the parent")).unwrap();
+        assert_eq!(parent.recent_prompts().unwrap(), ["from me"]);
+        let expected = parent.id();
+        drop((parent, child));
+        assert_eq!(fixture.resume().unwrap().id(), expected);
+    }
+
+    #[test]
+    fn a_report_is_not_mistaken_for_the_last_request() {
+        let fixture = Fixture::new();
+        let mut session = fixture.create();
+        let report = |content: &str| Message::Report {
+            session: 2,
+            content: content.into(),
+        };
+        for message in [
+            Message::system("system"),
+            Message::user("my request"),
+            report("early"),
+            report("late"),
+        ] {
+            session.append(message).unwrap();
+        }
+        session.summarize("note".into(), 3).unwrap();
+        let context = session.context();
+        assert!(matches!(&context[1], Message::User { content }
+            if content.ends_with("my request")));
+        assert_eq!(context[2..], [report("late")]);
     }
 
     #[test]
@@ -376,7 +415,7 @@ mod tests {
             .pragma_update(None, "user_version", 99)
             .unwrap();
         assert!(matches!(
-            Session::create(&fixture.database, Path::new(PROJECT)),
+            Session::create(&fixture.database, Path::new(PROJECT), None),
             Err(SessionError::DifferentSchema(_))
         ));
     }
