@@ -138,14 +138,14 @@ impl ModelError {
     }
 }
 
-pub trait Model {
+pub trait Model: Send + Sync {
     fn respond(
         &self,
         request: &Request,
-        on_delta: impl FnMut(Delta),
-    ) -> impl Future<Output = Result<Turn, ModelError>>;
+        on_delta: impl FnMut(Delta) + Send,
+    ) -> impl Future<Output = Result<Turn, ModelError>> + Send;
 
-    fn context_window(&self) -> impl Future<Output = Result<Option<u32>, ModelError>>;
+    fn context_window(&self) -> impl Future<Output = Result<Option<u32>, ModelError>> + Send;
 }
 
 #[derive(Debug, Clone)]
@@ -220,7 +220,7 @@ impl Model for ModelClient {
     async fn respond(
         &self,
         request: &Request,
-        mut on_delta: impl FnMut(Delta),
+        mut on_delta: impl FnMut(Delta) + Send,
     ) -> Result<Turn, ModelError> {
         let mut response = self
             .http

@@ -89,18 +89,27 @@ impl<M: Model> Agent<M> {
         }
     }
 
+    pub fn session_id(&self) -> i64 {
+        self.session.id()
+    }
+
     pub async fn send(
         &mut self,
         prompt: &str,
-        mut on_event: impl FnMut(Event),
+        mut on_event: impl FnMut(Event) + Send,
         mut take_message: impl FnMut() -> Option<String>,
     ) -> Result<StopReason, AgentError> {
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
 
         if self.context_window.is_none() {
-            self.context_window =
-                with_retries(&mut on_event, async |_| self.model.context_window().await).await?;
+            let mut backoff = Backoff::default();
+            self.context_window = loop {
+                match self.model.context_window().await {
+                    Ok(window) => break window,
+                    Err(error) => backoff.wait(error, &mut on_event).await?,
+                }
+            };
         }
 
         let mut is_finished = false;
@@ -118,10 +127,8 @@ impl<M: Model> Agent<M> {
                 max_tokens: None,
                 thinking: true,
             };
-            let turn = with_retries(&mut on_event, async |on_event| {
-                self.model
-                    .respond(&request, |delta| on_event(Event::Delta(delta)))
-                    .await
+            let turn = respond(&self.model, &request, &mut on_event, |on_event, delta| {
+                on_event(Event::Delta(delta));
             })
             .await?;
 
@@ -164,7 +171,7 @@ impl<M: Model> Agent<M> {
 
     async fn summarize_if_full(
         &mut self,
-        on_event: &mut impl FnMut(Event),
+        on_event: &mut (impl FnMut(Event) + Send),
     ) -> Result<bool, AgentError> {
         let Some(window) = self.context_window.map(|tokens| tokens as usize) else {
             return Ok(false);
@@ -186,6 +193,7 @@ impl<M: Model> Agent<M> {
         on_event(Event::Summarizing);
         let mut replaced = self.session.context();
         replaced.truncate(replaced.len() - (messages.len() - first_kept));
+        let mut failure = AgentError::NoSummary;
         for percent in SUMMARY_INPUT_WINDOW_PERCENTS {
             let request = Request {
                 messages: compaction::summary_request(&replaced, bytes(percent)),
@@ -193,10 +201,14 @@ impl<M: Model> Agent<M> {
                 max_tokens: None,
                 thinking: true,
             };
-            let turn = with_retries(on_event, async |_| {
-                self.model.respond(&request, |_| {}).await
-            })
-            .await?;
+            let turn = match respond(&self.model, &request, on_event, |_, _| {}).await {
+                Ok(turn) => turn,
+                Err(rejection @ ModelError::Status { .. }) => {
+                    failure = rejection.into();
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let summary = compaction::shorten(turn.text.trim(), bytes(SUMMARY_WINDOW_PERCENT));
             if summary.is_empty() || turn.finish_reason == CUT_OFF {
                 continue;
@@ -206,7 +218,7 @@ impl<M: Model> Agent<M> {
             on_event(Event::Summarized(summary));
             return Ok(true);
         }
-        Err(AgentError::NoSummary)
+        Err(failure)
     }
 
     fn estimated_tokens(&self) -> usize {
@@ -245,20 +257,51 @@ impl<M: Model> Agent<M> {
     }
 }
 
-async fn with_retries<F: FnMut(Event), T>(
+struct Backoff {
+    delay: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            delay: FIRST_RETRY_DELAY,
+        }
+    }
+}
+
+impl Backoff {
+    async fn wait(
+        &mut self,
+        error: ModelError,
+        on_event: &mut (impl FnMut(Event) + Send),
+    ) -> Result<(), ModelError> {
+        if !error.is_transient() {
+            return Err(error);
+        }
+        on_event(Event::Retrying {
+            problem: error.to_string(),
+            delay: self.delay,
+        });
+        tokio::time::sleep(self.delay).await;
+        self.delay = (self.delay * 2).min(MAX_RETRY_DELAY);
+        Ok(())
+    }
+}
+
+async fn respond<M: Model, F: FnMut(Event) + Send>(
+    model: &M,
+    request: &Request,
     on_event: &mut F,
-    mut attempt: impl AsyncFnMut(&mut F) -> Result<T, ModelError>,
-) -> Result<T, ModelError> {
-    let mut delay = FIRST_RETRY_DELAY;
+    on_delta: impl Fn(&mut F, Delta) + Send + Sync,
+) -> Result<Turn, ModelError> {
+    let mut backoff = Backoff::default();
     loop {
-        match attempt(on_event).await {
-            Err(error) if error.is_transient() => {
-                let problem = error.to_string();
-                on_event(Event::Retrying { problem, delay });
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(MAX_RETRY_DELAY);
-            }
-            result => return result,
+        match model
+            .respond(request, |delta| on_delta(on_event, delta))
+            .await
+        {
+            Ok(turn) => return Ok(turn),
+            Err(error) => backoff.wait(error, on_event).await?,
         }
     }
 }
@@ -277,36 +320,36 @@ fn message_with_parseable_arguments(turn: &Turn) -> Message {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::SandboxConfig;
     use crate::model::FunctionCall;
     use crate::sandbox::Sandbox;
-    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::fs;
+    use std::sync::Mutex;
 
     const WINDOW: u32 = 200_000;
 
-    struct ScriptedModel {
-        turns: RefCell<VecDeque<Result<Turn, ModelError>>>,
-        requests: RefCell<Vec<Request>>,
+    pub(crate) struct ScriptedModel {
+        turns: Mutex<VecDeque<Result<Turn, ModelError>>>,
+        requests: Mutex<Vec<Request>>,
     }
 
     impl ScriptedModel {
-        fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
+        pub(crate) fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
             Self::with_failures(turns.into_iter().map(Ok))
         }
 
         fn with_failures(turns: impl IntoIterator<Item = Result<Turn, ModelError>>) -> Self {
             Self {
-                turns: RefCell::new(turns.into_iter().collect()),
-                requests: RefCell::default(),
+                turns: Mutex::new(turns.into_iter().collect()),
+                requests: Mutex::default(),
             }
         }
 
         fn history(&self, request: usize) -> Vec<Message> {
-            self.requests.borrow()[request].messages.clone()
+            self.requests.lock().unwrap()[request].messages.clone()
         }
     }
 
@@ -314,11 +357,12 @@ mod tests {
         async fn respond(
             &self,
             request: &Request,
-            _on_delta: impl FnMut(Delta),
+            _on_delta: impl FnMut(Delta) + Send,
         ) -> Result<Turn, ModelError> {
-            self.requests.borrow_mut().push(request.clone());
+            self.requests.lock().unwrap().push(request.clone());
             self.turns
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| Err(rejected()))
         }
@@ -342,7 +386,7 @@ mod tests {
         }
     }
 
-    fn says(text: &str) -> Turn {
+    pub(crate) fn says(text: &str) -> Turn {
         Turn {
             text: text.into(),
             finish_reason: "stop".into(),
@@ -350,7 +394,7 @@ mod tests {
         }
     }
 
-    fn calls(name: &str, arguments: &str) -> Turn {
+    pub(crate) fn calls(name: &str, arguments: &str) -> Turn {
         Turn {
             tool_calls: vec![ToolCall {
                 id: "call".into(),
@@ -365,13 +409,13 @@ mod tests {
         }
     }
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         root: tempfile::TempDir,
         tools: Tools,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().join("home");
             fs::create_dir_all(home.join("project")).unwrap();
@@ -383,7 +427,12 @@ mod tests {
             }
         }
 
-        fn agent<'a>(&self, model: &'a ScriptedModel) -> Agent<&'a ScriptedModel> {
+        pub(crate) fn skip_session_id(&self) {
+            let database = self.root.path().join("data/barness.db");
+            Session::create(&database, self.root.path()).unwrap();
+        }
+
+        pub(crate) fn agent<'a>(&self, model: &'a ScriptedModel) -> Agent<&'a ScriptedModel> {
             let database = self.root.path().join("data/barness.db");
             let project = self.tools.project();
             let session = Session::resume_latest(&database, project)
@@ -595,7 +644,7 @@ mod tests {
         let model = ScriptedModel::with_failures([Err(rejected())]);
         let result = fixture.agent(&model).send("go", |_| {}, || None).await;
         assert!(matches!(result, Err(AgentError::Model(_))));
-        assert_eq!(model.requests.borrow().len(), 1);
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -626,6 +675,31 @@ mod tests {
         let project = fixture.tools.project().display().to_string();
         assert!(matches!(&model.history(0)[0], Message::System { content }
             if content.starts_with(&format!("in {project}")) && content.contains("use tabs")));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_summary_request_is_retried_with_less_input() {
+        let fixture = Fixture::new();
+        let full = Turn {
+            prompt_tokens: WINDOW * 9 / 10,
+            ..calls("shell", r#"{"command":"echo output","timeout_seconds":20}"#)
+        };
+        let model = ScriptedModel::with_failures([
+            Ok(full),
+            Err(rejected()),
+            Ok(says("the note")),
+            Ok(says("done")),
+        ]);
+        let long_prompt = "x".repeat(WINDOW as usize * 3);
+        let stop = fixture
+            .agent(&model)
+            .send(&long_prompt, |_| {}, || None)
+            .await
+            .unwrap();
+
+        assert_eq!(stop, StopReason::Finished);
+        let size = |request| format!("{:?}", model.history(request)).len();
+        assert!(size(2) < size(1));
     }
 
     #[tokio::test]
@@ -725,6 +799,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stop, StopReason::Finished);
-        assert_eq!(model.requests.borrow().len(), 201);
+        assert_eq!(model.requests.lock().unwrap().len(), 201);
     }
 }

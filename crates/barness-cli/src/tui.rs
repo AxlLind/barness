@@ -1,10 +1,8 @@
-use std::cell::RefCell;
 use std::io::{self, stdout};
-use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use barness_core::agent::{Agent, Event as AgentEvent};
-use barness_core::model::Model;
+use barness_core::agent::Event as AgentEvent;
+use barness_core::runner::{AgentHandle, Command, SessionUpdate, Update};
 use crossterm::cursor::{MoveTo, Show};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
@@ -15,32 +13,71 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::MissedTickBehavior;
 
 use crate::input::{Action, Input};
 use crate::transcript::{Piece, Tone, Transcript, describe_usage, printable};
-use crate::{is_exit_command, problem};
+use crate::{AGENT_GONE, is_exit_command, problem};
 
 const VIEWPORT_HEIGHT: u16 = 5;
 const MAX_INPUT_HEIGHT: u16 = 3;
-const KEY_INTERVAL: Duration = Duration::from_millis(20);
+const TICK: Duration = Duration::from_millis(20);
+const IDLE_STATUS: &str = "enter to send, alt-enter for a new line, ctrl-d to quit";
 const TAB: &str = "    ";
 
-pub async fn converse<M: Model>(agent: &mut Agent<M>, history: Vec<String>) -> io::Result<()> {
+pub async fn converse(
+    agent: &AgentHandle,
+    mut updates: UnboundedReceiver<SessionUpdate>,
+    history: Vec<String>,
+) -> io::Result<()> {
     let mut screen = Screen::open(Input::new(history))?;
+    let mut clock = tokio::time::interval(TICK);
+    clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut is_quitting = false;
+    let mut is_changed = true;
     loop {
-        screen.draw("enter to send, alt-enter for a new line, ctrl-d to quit")?;
-        match screen.input.handle(event::read()?) {
-            Some(Action::Submit(prompt)) if is_exit_command(&prompt) => return Ok(()),
-            Some(Action::Submit(prompt)) => {
-                if screen.run(agent, &prompt).await? == AfterRun::Quit {
-                    return Ok(());
+        if is_changed || screen.run.is_some() {
+            screen.draw()?;
+        }
+        is_changed = false;
+        clock.tick().await;
+
+        while let Some(event) = waiting_event()? {
+            is_changed = true;
+            let is_working = screen.run.is_some();
+            match screen.input.handle(event) {
+                Some(Action::Submit(text)) if is_exit_command(&text) => is_quitting = true,
+                Some(Action::Submit(text)) => {
+                    if let Some(run) = &mut screen.run {
+                        run.queued = Some(text.clone());
+                    }
+                    agent.send(Command::Message(text));
                 }
+                Some(Action::Interrupt) if is_working => agent.send(Command::Cancel),
+                Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
+                Some(Action::Interrupt) => is_quitting = true,
+                Some(Action::Quit) => is_quitting |= !is_working,
+                None => {}
             }
-            Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
-            Some(Action::Interrupt | Action::Quit) => return Ok(()),
-            None => {}
+            if is_quitting {
+                agent.send(Command::Cancel);
+                break;
+            }
+        }
+        loop {
+            match updates.try_recv() {
+                Ok(SessionUpdate { update, .. }) => {
+                    is_changed = true;
+                    screen.show(update)?;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Err(io::Error::other(AGENT_GONE)),
+            }
+        }
+        if is_quitting && screen.run.is_none() {
+            return Ok(());
         }
     }
 }
@@ -53,10 +90,21 @@ fn waiting_event() -> io::Result<Option<Event>> {
     }
 }
 
-#[derive(PartialEq)]
-enum AfterRun {
-    Continue,
-    Quit,
+struct Run {
+    started: Instant,
+    transcript: Transcript,
+    queued: Option<String>,
+}
+
+impl Run {
+    fn status(&self) -> String {
+        let seconds = self.started.elapsed().as_secs();
+        match &self.queued {
+            Some(message) => format!("working {seconds}s, queued: {}", printable(message)),
+            None => format!("working {seconds}s, enter to steer, ctrl-c to cancel"),
+        }
+        .replace('\n', " ")
+    }
 }
 
 struct Screen {
@@ -64,6 +112,7 @@ struct Screen {
     input: Input,
     unfinished_line: Line<'static>,
     usage: String,
+    run: Option<Run>,
 }
 
 impl Screen {
@@ -83,79 +132,49 @@ impl Screen {
             input,
             unfinished_line: Line::default(),
             usage: String::new(),
+            run: None,
         };
         execute!(stdout(), EnableBracketedPaste)?;
         Ok(screen)
     }
 
-    async fn run<M: Model>(&mut self, agent: &mut Agent<M>, prompt: &str) -> io::Result<AfterRun> {
-        let shown_prompt = format!("\n> {}\n\n", printable(prompt));
-        self.print(vec![Piece::new(Tone::Prompt, shown_prompt)])?;
-
-        let started = Instant::now();
-        let mut transcript = Transcript::new();
-        let mut clock = tokio::time::interval(KEY_INTERVAL);
-        clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let (sender, mut progress) = unbounded_channel();
-        let queued = RefCell::new(Vec::<String>::new());
-        let mut after_run = AfterRun::Continue;
-        let result = {
-            let mut work = pin!(agent.send(
-                prompt,
-                |event| {
-                    let _ = sender.send(event);
-                },
-                || {
-                    let messages = queued.take();
-                    (!messages.is_empty()).then(|| messages.join("\n\n"))
-                },
-            ));
-            'working: loop {
-                tokio::select! {
-                    result = &mut work => break Some(result),
-                    _ = clock.tick() => {}
-                }
-                while let Some(event) = waiting_event()? {
-                    match self.input.handle(event) {
-                        Some(Action::Submit(message)) if is_exit_command(&message) => {
-                            after_run = AfterRun::Quit;
-                            break 'working None;
-                        }
-                        Some(Action::Submit(message)) => queued.borrow_mut().push(message),
-                        Some(Action::Interrupt) => break 'working None,
-                        Some(Action::Quit) | None => {}
-                    }
-                }
-                while let Ok(event) = progress.try_recv() {
-                    self.show(&mut transcript, &event)?;
-                }
-                let seconds = started.elapsed().as_secs();
-                let status = match queued.borrow().last() {
-                    Some(message) => format!("working {seconds}s, queued: {}", printable(message)),
-                    None => format!("working {seconds}s, enter to steer, ctrl-c to cancel"),
-                };
-                self.draw(&status.replace('\n', " "))?;
+    fn show(&mut self, update: Update) -> io::Result<()> {
+        match update {
+            Update::Started(prompt) => {
+                self.run = Some(Run {
+                    started: Instant::now(),
+                    transcript: Transcript::new(),
+                    queued: None,
+                });
+                let shown_prompt = format!("\n> {}\n\n", printable(&prompt));
+                self.print(vec![Piece::new(Tone::Prompt, shown_prompt)])
             }
-        };
-        while let Ok(event) = progress.try_recv() {
-            self.show(&mut transcript, &event)?;
+            Update::Progress(event) => {
+                if let AgentEvent::ContextUsed(usage) = event {
+                    self.usage = describe_usage(usage);
+                }
+                let Some(run) = &mut self.run else {
+                    return Ok(());
+                };
+                if matches!(event, AgentEvent::UserMessage(_)) {
+                    run.queued = None;
+                }
+                let pieces = run.transcript.render(&event);
+                self.print(pieces)
+            }
+            Update::Stopped { outcome, unread } => {
+                if let Some(mut run) = self.run.take() {
+                    self.print(run.transcript.finish())?;
+                }
+                if !unread.is_empty() {
+                    self.input.put_back(&unread.join("\n"));
+                }
+                match problem(outcome) {
+                    Some(problem) => self.print(vec![Piece::new(Tone::Error, problem + "\n")]),
+                    None => Ok(()),
+                }
+            }
         }
-        self.print(transcript.finish())?;
-        if let Some(problem) = problem(result) {
-            self.print(vec![Piece::new(Tone::Error, problem + "\n")])?;
-        }
-        let unread = queued.take();
-        if !unread.is_empty() {
-            self.input.put_back(&unread.join("\n"));
-        }
-        Ok(after_run)
-    }
-
-    fn show(&mut self, transcript: &mut Transcript, event: &AgentEvent) -> io::Result<()> {
-        if let AgentEvent::ContextUsed(usage) = event {
-            self.usage = describe_usage(*usage);
-        }
-        self.print(transcript.render(event))
     }
 
     fn print(&mut self, pieces: Vec<Piece>) -> io::Result<()> {
@@ -180,14 +199,16 @@ impl Screen {
             })
     }
 
-    fn draw(&mut self, status: &str) -> io::Result<()> {
+    fn draw(&mut self) -> io::Result<()> {
+        let status = self.run.as_ref().map_or(IDLE_STATUS.into(), Run::status);
         let Self {
             terminal,
             input,
             unfinished_line,
             usage,
+            ..
         } = self;
-        terminal.draw(|frame| draw(frame, input, unfinished_line, status, usage))?;
+        terminal.draw(|frame| draw(frame, input, unfinished_line, &status, usage))?;
         Ok(())
     }
 }

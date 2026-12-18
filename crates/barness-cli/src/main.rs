@@ -6,18 +6,21 @@ use std::error::Error;
 use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use barness_core::agent::{Agent, AgentError, StopReason};
+use barness_core::agent::Agent;
 use barness_core::config::Config;
 use barness_core::model::ModelClient;
+use barness_core::runner::{self, AgentHandle, Command, Outcome, SessionUpdate, Update};
 use barness_core::sandbox::Sandbox;
 use barness_core::session::Session;
 use barness_core::tools::Tools;
 use crossterm::style::Stylize;
-use tokio::signal::ctrl_c;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use transcript::{Piece, Tone, Transcript};
 
 const USAGE: &str = "usage: barness [--continue] [prompt]";
+const AGENT_GONE: &str = "the agent stopped unexpectedly";
 
 struct Options {
     resume: bool,
@@ -44,12 +47,12 @@ fn is_exit_command(line: &str) -> bool {
     matches!(line.trim(), "quit" | "exit")
 }
 
-fn problem(result: Option<Result<StopReason, AgentError>>) -> Option<String> {
-    match result {
-        Some(Ok(StopReason::Finished)) => None,
-        Some(Ok(StopReason::ResponseTooLong)) => Some("stopped: the response was cut off".into()),
-        Some(Err(error)) => Some(format!("error: {error}")),
-        None => Some("cancelled".into()),
+fn problem(outcome: Outcome) -> Option<String> {
+    match outcome {
+        Outcome::Finished => None,
+        Outcome::ResponseTooLong => Some("stopped: the response was cut off".into()),
+        Outcome::Cancelled => Some("cancelled".into()),
+        Outcome::Failed(error) => Some(format!("error: {error}")),
     }
 }
 
@@ -70,24 +73,35 @@ fn print_plain(pieces: Vec<Piece>, with_colors: bool) {
     let _ = stdout().flush();
 }
 
-async fn run_once(agent: &mut Agent<ModelClient>, prompt: &str) -> bool {
+async fn run_once(
+    agent: &AgentHandle,
+    updates: &mut UnboundedReceiver<SessionUpdate>,
+    prompt: String,
+) -> Result<bool, Box<dyn Error>> {
     let with_colors = stdout().is_terminal();
     let mut transcript = Transcript::new();
-    let result = tokio::select! {
-        result = agent.send(
-            prompt,
-            |event| print_plain(transcript.render(&event), with_colors),
-            || None,
-        ) => Some(result),
-        _ = ctrl_c() => None,
-    };
-    print_plain(transcript.finish(), with_colors);
-    match problem(result) {
-        Some(problem) => {
-            eprintln!("{problem}");
-            false
+    let mut interrupts = signal(SignalKind::interrupt())?;
+    agent.send(Command::Message(prompt));
+    loop {
+        let update = tokio::select! {
+            update = updates.recv() => update.ok_or(AGENT_GONE)?.update,
+            _ = interrupts.recv() => {
+                agent.send(Command::Cancel);
+                continue;
+            }
+        };
+        match update {
+            Update::Started(_) => {}
+            Update::Progress(event) => print_plain(transcript.render(&event), with_colors),
+            Update::Stopped { outcome, .. } => {
+                print_plain(transcript.finish(), with_colors);
+                let problem = problem(outcome);
+                if let Some(problem) = &problem {
+                    eprintln!("{problem}");
+                }
+                return Ok(problem.is_none());
+            }
         }
-        None => true,
     }
 }
 
@@ -115,13 +129,16 @@ async fn run() -> Result<bool, Box<dyn Error>> {
     };
     eprintln!("session {}", session.id());
     let history = session.recent_prompts()?;
-    let mut agent = Agent::new(model, tools, session, config.system_prompt, instructions);
+    let agent = Agent::new(model, tools, session, config.system_prompt, instructions);
+
+    let (sender, mut updates) = unbounded_channel();
+    let agent = runner::start(agent, sender);
 
     if interactive {
-        tui::converse(&mut agent, history).await?;
+        tui::converse(&agent, updates, history).await?;
         Ok(true)
     } else {
-        Ok(run_once(&mut agent, &options.prompt).await)
+        run_once(&agent, &mut updates, options.prompt).await
     }
 }
 
