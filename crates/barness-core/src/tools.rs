@@ -125,7 +125,9 @@ impl Tools {
                 &format!(
                     "Run a bash command in the project directory. It is stopped after \
                      timeout_seconds, so allow enough time for slow commands such as builds \
-                     and little for quick ones. {persistence}"
+                     and little for quick ones. {persistence} \
+                     Make independent tool calls in the same answer: they all run at the same \
+                     time. When a call depends on another, wait for that result first."
                 ),
                 json!({
                     "command": text(),

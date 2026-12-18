@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use barness_core::agent::{ContextUsage, Event};
 use barness_core::model::Delta;
 use barness_core::tools::ToolOutput;
@@ -43,6 +45,8 @@ enum Section {
 pub struct Transcript {
     section: Section,
     held_whitespace: String,
+    running: VecDeque<Piece>,
+    are_parallel: bool,
 }
 
 impl Transcript {
@@ -50,6 +54,8 @@ impl Transcript {
         Self {
             section: Section::Start,
             held_whitespace: String::new(),
+            running: VecDeque::new(),
+            are_parallel: false,
         }
     }
 
@@ -61,10 +67,22 @@ impl Transcript {
             Event::Delta(Delta::Text(text)) => self.stream(Section::Answer, Tone::Answer, text),
             Event::ToolStarted { name, arguments } => {
                 let mut pieces = vec![self.enter(Section::Tool)];
-                pieces.extend(describe_call(name, arguments));
+                let call = describe_call(name, arguments);
+                self.are_parallel = !self.running.is_empty();
+                self.running.extend(call.first().cloned());
+                pieces.extend(call);
                 pieces
             }
-            Event::ToolFinished(output) => vec![describe_output(output)],
+            Event::ToolFinished(output) => {
+                let call = self.running.pop_front();
+                let mut pieces = Vec::new();
+                if self.are_parallel {
+                    pieces.push(self.enter(Section::Tool));
+                    pieces.extend(call);
+                }
+                pieces.push(describe_output(output));
+                pieces
+            }
             Event::ContextUsed(_) | Event::SubagentsRunning(_) => Vec::new(),
             Event::SubagentFinished {
                 session,
@@ -316,5 +334,32 @@ mod tests {
         assert!(shown.starts_with("1\n"));
         assert!(shown.ends_with("\n100"));
         assert!(shown.contains("88 more lines"));
+    }
+
+    #[test]
+    fn outputs_of_parallel_calls_are_labelled_with_their_call() {
+        let mut transcript = Transcript::new();
+        let start = |command: &str| Event::ToolStarted {
+            name: "shell".into(),
+            arguments: format!(r#"{{"command":"{command}"}}"#),
+        };
+        let finish = |content: &str| {
+            Event::ToolFinished(ToolOutput {
+                content: content.into(),
+                is_error: false,
+            })
+        };
+        let mut show = |events: &[Event]| -> String {
+            events
+                .iter()
+                .flat_map(|event| transcript.render(event))
+                .map(|piece| piece.text)
+                .collect()
+        };
+        assert_eq!(
+            show(&[start("a"), start("b"), finish("1"), finish("2")]),
+            "$ a\n\n$ b\n\n$ a\n1\n\n$ b\n2\n"
+        );
+        assert_eq!(show(&[start("c"), finish("3")]), "\n$ c\n3\n");
     }
 }

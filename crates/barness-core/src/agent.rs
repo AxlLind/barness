@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesOrdered;
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -202,20 +204,32 @@ impl<M: Model> Agent<M> {
             }
             is_finished = turn.tool_calls.is_empty();
             let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
-            for call in turn.tool_calls {
+            for call in &turn.tool_calls {
                 on_event(Event::ToolStarted {
                     name: call.function.name.clone(),
                     arguments: call.function.unvalidated_arguments.clone(),
                 });
-                let output = if call.function.name == subagent::TOOL && self.can_start_subagents {
-                    let started = self.start_subagent(&call.function.unvalidated_arguments);
+            }
+            let mut running = FuturesOrdered::new();
+            for call in &turn.tool_calls {
+                let mut started = None;
+                if call.function.name == subagent::TOOL && self.can_start_subagents {
+                    let result = self.start_subagent(&call.function.unvalidated_arguments);
+                    started = Some(result.map_or_else(failure, success));
                     on_event(Event::SubagentsRunning(self.subagents.count()));
-                    started.map_or_else(failure, success)
-                } else {
-                    self.tools.run(&call.function, max_output_bytes).await
-                };
+                }
+                let tools = self.tools.clone();
+                running.push_back(async move {
+                    let output = match started {
+                        Some(output) => output,
+                        None => tools.run(&call.function, max_output_bytes).await,
+                    };
+                    (call, output)
+                });
+            }
+            while let Some((call, output)) = running.next().await {
                 self.session
-                    .append(Message::tool_result(&call, output.content.clone()))?;
+                    .append(Message::tool_result(call, output.content.clone()))?;
                 on_event(Event::ToolFinished(output));
             }
         }
@@ -969,6 +983,29 @@ pub(crate) mod tests {
                 assert_eq!(tools, ["read", "shell", "edit", "subagent"]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn calls_in_one_answer_run_together_and_keep_their_order() {
+        let fixture = Fixture::new();
+        let mut both = shell("until [ -e ready ]; do sleep 0.05; done; echo first");
+        both.tool_calls
+            .extend(shell("touch ready; echo second").tool_calls);
+        let model = ScriptedModel::new([both, says("done")]);
+        let started = std::time::Instant::now();
+        fixture
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
+            .await
+            .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let history = model.last_history();
+        assert!(matches!(
+            history.as_slice(),
+            [.., Message::Tool { content: first, .. }, Message::Tool { content: second, .. }]
+                if first.starts_with("first") && second.starts_with("second")
+        ));
     }
 
     #[tokio::test]
