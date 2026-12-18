@@ -6,7 +6,7 @@ mod transcript;
 mod tui;
 
 use std::error::Error;
-use std::io::{IsTerminal, Write, stdin, stdout};
+use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
 use barness_core::config::Config;
@@ -66,21 +66,22 @@ fn problem(outcome: Outcome) -> Option<String> {
     }
 }
 
-fn print_plain(pieces: Vec<Piece>, with_colors: bool) {
+fn print_plain(pieces: Vec<Piece>, with_colors: bool) -> io::Result<()> {
+    let mut output = stdout().lock();
     for Piece { tone, text } in pieces {
         if !with_colors {
-            print!("{text}");
+            write!(output, "{text}")?;
             continue;
         }
         match tone {
-            Tone::Prompt | Tone::Answer => print!("{text}"),
-            Tone::Thinking | Tone::Output => print!("{}", text.dim()),
-            Tone::Call => print!("{}", text.cyan()),
-            Tone::Error | Tone::Removed => print!("{}", text.red()),
-            Tone::Added => print!("{}", text.green()),
+            Tone::Prompt | Tone::Answer => write!(output, "{text}")?,
+            Tone::Thinking | Tone::Output => write!(output, "{}", text.dim())?,
+            Tone::Call => write!(output, "{}", text.cyan())?,
+            Tone::Error | Tone::Removed => write!(output, "{}", text.red())?,
+            Tone::Added => write!(output, "{}", text.green())?,
         }
     }
-    let _ = stdout().flush();
+    output.flush()
 }
 
 async fn run_once(
@@ -102,9 +103,9 @@ async fn run_once(
         };
         match update {
             Update::Started(_) => {}
-            Update::Progress(event) => print_plain(transcript.render(&event), with_colors),
+            Update::Progress(event) => print_plain(transcript.render(&event), with_colors)?,
             Update::Stopped { outcome, .. } => {
-                print_plain(transcript.finish(), with_colors);
+                print_plain(transcript.finish(), with_colors)?;
                 let problem = problem(outcome);
                 if let Some(problem) = &problem {
                     eprintln!("{problem}");
@@ -142,7 +143,7 @@ async fn run() -> Result<bool, Box<dyn Error>> {
             (number.map_or(Choice::Latest, Choice::Number), prompt)
         }
         Some(Action::Sessions) => {
-            println!("{}", describe_sessions(&conversations.list()?));
+            writeln!(stdout(), "{}", describe_sessions(&conversations.list()?))?;
             return Ok(true);
         }
     };
@@ -167,10 +168,18 @@ async fn run() -> Result<bool, Box<dyn Error>> {
     }
 }
 
+fn is_closed_pipe(error: &(dyn Error + 'static)) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+}
+
 #[tokio::main]
 async fn main() {
     let succeeded = run().await.unwrap_or_else(|error| {
-        eprintln!("{error}");
+        if !is_closed_pipe(error.as_ref()) {
+            eprintln!("{error}");
+        }
         false
     });
     std::process::exit(i32::from(!succeeded))

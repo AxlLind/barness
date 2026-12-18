@@ -1,9 +1,10 @@
 use std::io::{self, stdout};
 use std::time::{Duration, Instant};
+use std::{panic, thread};
 
 use barness_core::agent::Event as AgentEvent;
 use barness_core::runner::{Command, SessionUpdate, Update};
-use crossterm::cursor::{MoveTo, Show};
+use crossterm::cursor::{MoveTo, MoveToColumn, Show};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
@@ -38,6 +39,7 @@ pub async fn converse(
     mut conversation: Conversation,
 ) -> io::Result<()> {
     let prompts = std::mem::take(&mut conversation.prompts);
+    leave_raw_mode_before_panic_message();
     let mut screen = Screen::open(Input::new(prompts))?;
     let mut completer = Completer::new(conversations);
     screen.introduce(&conversation)?;
@@ -155,6 +157,18 @@ impl Run {
         }
         .replace('\n', " ")
     }
+}
+
+fn leave_raw_mode_before_panic_message() {
+    let interface = thread::current().id();
+    let print_message = panic::take_hook();
+    panic::set_hook(Box::new(move |details| {
+        if thread::current().id() == interface {
+            let _ = disable_raw_mode();
+            let _ = execute!(stdout(), MoveToColumn(0), Clear(ClearType::FromCursorDown));
+        }
+        print_message(details);
+    }));
 }
 
 struct Screen {
@@ -318,13 +332,10 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         let top = self.terminal.get_frame().area().y;
-        let _ = execute!(
-            stdout(),
-            MoveTo(0, top),
-            Clear(ClearType::FromCursorDown),
-            DisableBracketedPaste,
-            Show
-        );
+        if !thread::panicking() {
+            let _ = execute!(stdout(), MoveTo(0, top), Clear(ClearType::FromCursorDown));
+        }
+        let _ = execute!(stdout(), DisableBracketedPaste, Show);
         let _ = disable_raw_mode();
     }
 }

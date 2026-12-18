@@ -1,8 +1,9 @@
-use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -26,8 +27,8 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
     Arguments(#[from] serde_json::Error),
-    #[error("{0} is outside the project directory")]
-    OutsideProject(String),
+    #[error("cannot open the project directory: {0}")]
+    Project(io::Error),
     #[error("{path}: {source}")]
     File { path: String, source: io::Error },
     #[error("{0} is not a regular file")]
@@ -106,7 +107,7 @@ impl Tools {
             }
             let shown = path.strip_prefix(self.project()).unwrap_or(&path);
             let shown = shown.display().to_string();
-            let text = read_text(&self.resolve(&shown)?, &shown)?;
+            let text = self.read_text(&shown)?;
             instructions.push(format!("From {shown}:\n\n{text}"));
         }
         Ok((!instructions.is_empty()).then(|| instructions.join("\n\n")))
@@ -167,7 +168,7 @@ impl Tools {
 
     fn read(&self, arguments: &str, max_output_bytes: usize) -> Result<ToolOutput, ToolError> {
         let ReadArguments { path, start_line } = serde_json::from_str(arguments)?;
-        let text = read_text(&self.resolve(&path)?, &path)?;
+        let text = self.read_text(&path)?;
         let lines = text.split_inclusive('\n').count();
         let skipped = start_line.saturating_sub(1);
         if skipped > 0 && skipped >= lines {
@@ -235,55 +236,62 @@ impl Tools {
             old_text,
             new_text,
         } = serde_json::from_str(arguments)?;
-        let file = self.resolve(&path)?;
+        let project = self.open()?;
+        let file = self.inside(&path);
         let failed = |source| ToolError::File {
             path: path.clone(),
             source,
         };
 
         if old_text.is_empty() {
-            if file.exists() {
+            if project.symlink_metadata(file).is_ok() {
                 return Err(ToolError::AlreadyExists(path));
             }
             if let Some(parent) = file.parent() {
-                fs::create_dir_all(parent).map_err(failed)?;
+                project.create_dir_all(parent).map_err(failed)?;
             }
-            fs::write(&file, new_text).map_err(failed)?;
+            project.write(file, new_text).map_err(failed)?;
             return Ok(success(format!("created {path}")));
         }
 
-        let text = read_text(&file, &path)?;
+        let text = self.read_text(&path)?;
         match text.matches(&old_text).count() {
             0 => Err(ToolError::NoMatch(path)),
             1 => {
-                fs::write(&file, text.replacen(&old_text, &new_text, 1)).map_err(failed)?;
+                project
+                    .write(file, text.replacen(&old_text, &new_text, 1))
+                    .map_err(failed)?;
                 Ok(success(format!("edited {path}")))
             }
             count => Err(ToolError::ManyMatches { path, count }),
         }
     }
 
-    fn resolve(&self, requested: &str) -> Result<PathBuf, ToolError> {
-        let outside = || ToolError::OutsideProject(requested.into());
-        let path = self.project().join(requested);
-        if path.components().any(|part| part == Component::ParentDir) {
-            return Err(outside());
-        }
-        let existing = path
-            .ancestors()
-            .find(|ancestor| ancestor.symlink_metadata().is_ok())
-            .ok_or_else(outside)?;
-        let resolved = existing.canonicalize().map_err(|source| ToolError::File {
-            path: requested.into(),
+    fn open(&self) -> Result<Dir, ToolError> {
+        Dir::open_ambient_dir(self.project(), ambient_authority()).map_err(ToolError::Project)
+    }
+
+    fn inside<'a>(&self, requested: &'a str) -> &'a Path {
+        let path = Path::new(requested);
+        path.strip_prefix(self.project()).unwrap_or(path)
+    }
+
+    fn read_text(&self, path: &str) -> Result<String, ToolError> {
+        let failed = |source| ToolError::File {
+            path: path.into(),
             source,
-        })?;
-        if !resolved.starts_with(self.project()) {
-            return Err(outside());
+        };
+        let project = self.open()?;
+        let file = self.inside(path);
+        let metadata = project.metadata(file).map_err(failed)?;
+        if !metadata.is_file() {
+            return Err(ToolError::NotAFile(path.into()));
         }
-        match path.strip_prefix(existing) {
-            Ok(missing) if !missing.as_os_str().is_empty() => Ok(resolved.join(missing)),
-            _ => Ok(resolved),
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(ToolError::TooLarge(path.into()));
         }
+        String::from_utf8(project.read(file).map_err(failed)?)
+            .map_err(|_| ToolError::Binary(path.into()))
     }
 }
 
@@ -319,26 +327,11 @@ pub(crate) fn failure(error: impl std::fmt::Display) -> ToolOutput {
     }
 }
 
-fn read_text(file: &Path, shown_path: &str) -> Result<String, ToolError> {
-    let failed = |source| ToolError::File {
-        path: shown_path.into(),
-        source,
-    };
-    let metadata = fs::metadata(file).map_err(failed)?;
-    if !metadata.is_file() {
-        return Err(ToolError::NotAFile(shown_path.into()));
-    }
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(ToolError::TooLarge(shown_path.into()));
-    }
-    String::from_utf8(fs::read(file).map_err(failed)?)
-        .map_err(|_| ToolError::Binary(shown_path.into()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::SandboxConfig;
+    use std::fs;
     use std::os::unix::fs::symlink;
 
     fn fixture() -> (tempfile::TempDir, Tools) {
@@ -430,7 +423,7 @@ mod tests {
         symlink(home.join("planted"), tools.project().join("dangling")).unwrap();
         for path in ["../secret", "link/secret", "/etc/passwd"] {
             let output = call(&tools, "read", json!({ "path": path, "start_line": 1 })).await;
-            assert!(output.content.contains("outside the project"), "{output:?}");
+            assert!(output.content.contains("outside"), "{output:?}");
         }
         for path in ["../planted", "link/planted", "dangling", "link/new/planted"] {
             let output = call(&tools, "edit", edit(path, "", "x")).await;
@@ -456,7 +449,7 @@ mod tests {
         symlink(outside, tools.project().join("src/AGENTS.md")).unwrap();
         assert!(matches!(
             tools.project_instructions(&start),
-            Err(ToolError::OutsideProject(_))
+            Err(ToolError::File { .. })
         ));
     }
 

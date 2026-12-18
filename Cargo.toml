@@ -8,6 +8,7 @@ edition = "2024"
 
 [workspace.dependencies]
 barness-core = { path = "crates/barness-core" }
+cap-std = "4"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }

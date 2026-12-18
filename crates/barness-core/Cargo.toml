@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+cap-std.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
