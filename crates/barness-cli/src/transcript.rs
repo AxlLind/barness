@@ -7,6 +7,7 @@ use barness_core::session::SessionSummary;
 use barness_core::tools::ToolOutput;
 use serde_json::Value;
 
+const SUCCESS: &str = "[exit code 0]";
 const MAX_SHOWN_LINES: usize = 12;
 const MAX_LISTED_SESSIONS: usize = 20;
 const MAX_PROMPT_PREVIEW: usize = 60;
@@ -98,7 +99,7 @@ impl Transcript {
                     Some(problem) => (Tone::Error, format!("failed: {problem}")),
                     None => (Tone::Call, "finished".into()),
                 };
-                let text = format!("subagent {session} ({description}) {outcome}");
+                let text = format!("● subagent {session} ({description}) {outcome}");
                 vec![
                     self.enter(Section::Tool),
                     Piece::new(tone, printable(&text) + "\n"),
@@ -271,7 +272,7 @@ fn compact(count: u32) -> String {
 fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
     let field = |key: &str| parsed[key].as_str().map(printable);
-    let call = |text: String| Piece::new(Tone::Call, text + "\n");
+    let call = |text: String| Piece::new(Tone::Call, format!("● {text}\n"));
     match (name, field("command"), field("path")) {
         ("shell", Some(command), _) => vec![call(format!("$ {}", shortened(&command)))],
         ("read", _, Some(path)) => match parsed["start_line"].as_u64() {
@@ -287,7 +288,7 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
             let marked = |tone, marker, key| {
                 let lines = shortened(&field(key).unwrap_or_default())
                     .lines()
-                    .map(|line| format!("{marker} {line}\n"))
+                    .map(|line| format!("  {marker} {line}\n"))
                     .collect::<String>();
                 Piece::new(tone, lines)
             };
@@ -311,7 +312,16 @@ fn describe_output(output: &ToolOutput) -> Piece {
     } else {
         Tone::Output
     };
-    Piece::new(tone, shortened(&printable(&output.content)) + "\n")
+    let content = printable(&output.content);
+    let visible = match content.strip_suffix(SUCCESS).unwrap_or(&content) {
+        "" => "done",
+        visible => visible,
+    };
+    let indented = shortened(visible)
+        .lines()
+        .map(|line| format!("  {line}\n"))
+        .collect::<String>();
+    Piece::new(tone, indented)
 }
 
 pub fn printable(text: &str) -> String {
@@ -376,7 +386,7 @@ mod tests {
         pieces.extend(transcript.finish());
         assert_eq!(
             joined(&pieces),
-            "hmm\n\nok\n\nHi there\n\n$ ls\na.txt\n[exit code 0]\n\nDone.\n"
+            "hmm\n\nok\n\nHi there\n\n● $ ls\n  a.txt\n\nDone.\n"
         );
     }
 
@@ -384,14 +394,14 @@ mod tests {
     fn tool_calls_are_shown_without_json() {
         let edit = r#"{"path":"a.rs","old_text":"one\ntwo","new_text":"three"}"#;
         for (name, arguments, expected) in [
-            ("read", r#"{"path":"a.rs","start_line":1}"#, "read a.rs\n"),
+            ("read", r#"{"path":"a.rs","start_line":1}"#, "● read a.rs\n"),
             (
                 "read",
                 r#"{"path":"a.rs","start_line":9}"#,
-                "read a.rs from line 9\n",
+                "● read a.rs from line 9\n",
             ),
-            ("edit", edit, "edit a.rs\n- one\n- two\n+ three\n"),
-            ("shell", "{broken", "shell {broken\n"),
+            ("edit", edit, "● edit a.rs\n  - one\n  - two\n  + three\n"),
+            ("shell", "{broken", "● shell {broken\n"),
         ] {
             assert_eq!(joined(&describe_call(name, arguments)), expected);
         }
@@ -414,7 +424,7 @@ mod tests {
     fn terminal_escape_sequences_are_removed() {
         assert_eq!(printable("a\x1b[2J\x07\n\tå"), "a[2J\n\tå");
         let call = describe_call("shell", r#"{"command":"echo \u001b[2J"}"#);
-        assert_eq!(joined(&call), "$ echo [2J\n");
+        assert_eq!(joined(&call), "● $ echo [2J\n");
     }
 
     #[test]
@@ -448,9 +458,9 @@ mod tests {
         };
         assert_eq!(
             show(&[start("a"), start("b"), finish("1"), finish("2")]),
-            "$ a\n\n$ b\n\n$ a\n1\n\n$ b\n2\n"
+            "● $ a\n\n● $ b\n\n● $ a\n  1\n\n● $ b\n  2\n"
         );
-        assert_eq!(show(&[start("c"), finish("3")]), "\n$ c\n3\n");
+        assert_eq!(show(&[start("c"), finish("3")]), "\n● $ c\n  3\n");
     }
 
     #[test]

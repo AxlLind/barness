@@ -1,5 +1,7 @@
+mod completion;
 mod conversation;
 mod input;
+mod markdown;
 mod transcript;
 mod tui;
 

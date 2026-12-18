@@ -2,6 +2,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::Style;
 use ratatui_textarea::{CursorMove, TextArea};
 
+use crate::completion::{Suggestion, last_word};
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Submit(String),
@@ -13,6 +15,9 @@ pub struct Input {
     pub area: TextArea<'static>,
     history: Vec<String>,
     shown_entry: usize,
+    pub suggestions: Vec<Suggestion>,
+    pub highlighted: usize,
+    dismissed_at: Option<String>,
 }
 
 impl Input {
@@ -21,6 +26,9 @@ impl Input {
             area: text_area(""),
             shown_entry: history.len(),
             history,
+            suggestions: Vec::new(),
+            highlighted: 0,
+            dismissed_at: None,
         }
     }
 
@@ -41,6 +49,44 @@ impl Input {
         };
     }
 
+    pub fn typed(&self) -> String {
+        let (row, column) = self.position();
+        match self.area.lines().get(row) {
+            Some(line) => line.chars().take(column).collect(),
+            None => String::new(),
+        }
+    }
+
+    pub fn offer(&mut self, suggestions: Vec<Suggestion>) {
+        if self.dismissed_at.as_ref() == Some(&self.typed()) {
+            return;
+        }
+        self.dismissed_at = None;
+        if self.suggestions != suggestions {
+            self.suggestions = suggestions;
+            self.highlighted = 0;
+        }
+    }
+
+    fn position(&self) -> (usize, usize) {
+        let cursor = self.area.cursor();
+        (cursor.0, cursor.1)
+    }
+
+    fn dismiss_suggestions(&mut self) {
+        self.suggestions.clear();
+        self.dismissed_at = Some(self.typed());
+    }
+
+    fn accept_suggestion(&mut self) {
+        let suggestion = self.suggestions.swap_remove(self.highlighted);
+        for _ in last_word(&self.typed()).chars() {
+            self.area.delete_char();
+        }
+        self.area.insert_str(suggestion.text + " ");
+        self.suggestions.clear();
+    }
+
     pub fn handle(&mut self, event: Event) -> Option<Action> {
         match event {
             Event::Paste(text) => {
@@ -56,7 +102,16 @@ impl Input {
     fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let single_line = self.area.lines().len() == 1;
+        let last_suggestion = self.suggestions.len().checked_sub(1);
         match key.code {
+            KeyCode::Tab if last_suggestion.is_some() => self.accept_suggestion(),
+            KeyCode::Esc => self.dismiss_suggestions(),
+            KeyCode::Up if last_suggestion.is_some() => {
+                self.highlighted = self.highlighted.saturating_sub(1);
+            }
+            KeyCode::Down if let Some(last) = last_suggestion => {
+                self.highlighted = (self.highlighted + 1).min(last);
+            }
             KeyCode::Char('c') if control => return Some(Action::Interrupt),
             KeyCode::Char('d') if control && self.is_empty() => return Some(Action::Quit),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -82,6 +137,7 @@ impl Input {
     fn show_entry(&mut self, entry: usize) {
         self.shown_entry = entry.min(self.history.len());
         self.area = text_area(self.history.get(entry).map_or("", String::as_str));
+        self.dismiss_suggestions();
     }
 }
 
@@ -140,6 +196,45 @@ mod tests {
         type_text(&mut input, "typed");
         input.put_back("queued");
         assert_eq!(input.area.lines(), ["queued", "typed"]);
+    }
+
+    #[test]
+    fn tab_replaces_the_word_with_the_highlighted_suggestion() {
+        let suggestion = |text: &str| Suggestion {
+            text: text.into(),
+            note: String::new(),
+        };
+        let mut input = Input::new(vec!["old".into()]);
+        type_text(&mut input, "see å @pa");
+        assert_eq!(input.typed(), "see å @pa");
+        input.offer(vec![suggestion("a.rs"), suggestion("b.rs")]);
+        press(&mut input, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut input, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut input, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(input.area.lines(), ["see å b.rs "]);
+        press(&mut input, KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(input.area.lines(), ["old"]);
+        input.offer(vec![suggestion("a.rs")]);
+        assert!(input.suggestions.is_empty());
+    }
+
+    #[test]
+    fn dismissed_suggestions_return_after_typing_more() {
+        let offered = vec![Suggestion {
+            text: "/new".into(),
+            note: String::new(),
+        }];
+        let mut input = Input::new(Vec::new());
+        type_text(&mut input, "/");
+        input.offer(offered.clone());
+        press(&mut input, KeyCode::Esc, KeyModifiers::NONE);
+        input.offer(offered.clone());
+        assert!(input.suggestions.is_empty());
+        type_text(&mut input, "n");
+        input.offer(offered.clone());
+        assert_eq!(input.suggestions, offered);
+        let sent = press(&mut input, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(sent, Some(Action::Submit("/n".into())));
     }
 
     #[test]

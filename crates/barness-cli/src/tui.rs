@@ -8,7 +8,7 @@ use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event}
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
@@ -16,8 +16,10 @@ use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::MissedTickBehavior;
 
+use crate::completion::Completer;
 use crate::conversation::{Choice, Conversation, Conversations};
 use crate::input::{Action, Input};
+use crate::markdown::Markdown;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
 };
@@ -26,8 +28,9 @@ use crate::{AGENT_GONE, is_exit_command, problem};
 const VIEWPORT_HEIGHT: u16 = 5;
 const MAX_INPUT_HEIGHT: u16 = 3;
 const TICK: Duration = Duration::from_millis(20);
-const IDLE_STATUS: &str =
-    "enter to send, alt-enter for a new line, /sessions, /new, ctrl-d to quit";
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-d to quit";
 const TAB: &str = "    ";
 
 pub async fn converse(
@@ -36,6 +39,7 @@ pub async fn converse(
 ) -> io::Result<()> {
     let prompts = std::mem::take(&mut conversation.prompts);
     let mut screen = Screen::open(Input::new(prompts))?;
+    let mut completer = Completer::new(conversations);
     screen.introduce(&conversation)?;
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -79,6 +83,8 @@ pub async fn converse(
                 Some(Action::Quit) => is_quitting |= !is_working,
                 None => {}
             }
+            let typed = screen.input.typed();
+            screen.input.offer(completer.suggest(&typed));
             if is_quitting {
                 conversation.agent.send(Command::Cancel);
                 break;
@@ -134,15 +140,18 @@ struct Run {
 
 impl Run {
     fn status(&self) -> String {
-        let seconds = self.started.elapsed().as_secs();
+        let elapsed = self.started.elapsed();
+        let seconds = elapsed.as_secs();
+        let frame = elapsed.as_millis() / SPINNER_INTERVAL.as_millis();
+        let spinner = SPINNER[frame as usize % SPINNER.len()];
         let working = match self.subagents {
-            0 => format!("working {seconds}s"),
-            1 => format!("working {seconds}s, 1 subagent"),
-            count => format!("working {seconds}s, {count} subagents"),
+            0 => format!("{spinner} working {seconds}s"),
+            1 => format!("{spinner} working {seconds}s · 1 subagent"),
+            count => format!("{spinner} working {seconds}s · {count} subagents"),
         };
         match &self.queued {
-            Some(message) => format!("{working}, queued: {}", printable(message)),
-            None => format!("{working}, enter to steer, ctrl-c to cancel"),
+            Some(message) => format!("{working} · queued: {}", printable(message)),
+            None => format!("{working} · enter to steer · ctrl-c to cancel"),
         }
         .replace('\n', " ")
     }
@@ -152,6 +161,7 @@ struct Screen {
     terminal: DefaultTerminal,
     input: Input,
     unfinished_line: Line<'static>,
+    markdown: Markdown,
     usage: String,
     run: Option<Run>,
 }
@@ -172,6 +182,7 @@ impl Screen {
             terminal,
             input,
             unfinished_line: Line::default(),
+            markdown: Markdown::default(),
             usage: String::new(),
             run: None,
         };
@@ -274,6 +285,14 @@ impl Screen {
     }
 
     fn print_line(&mut self, line: Line<'static>) -> io::Result<()> {
+        let line = match line.spans.as_slice() {
+            [] => line,
+            [answer] if answer.style == style(Tone::Answer) => self.markdown.style(&answer.content),
+            _ => {
+                self.markdown.leave_code();
+                line
+            }
+        };
         let paragraph = wrapped(line);
         let height = paragraph.line_count(self.terminal.size()?.width).max(1);
         self.terminal
@@ -318,10 +337,10 @@ fn draw(
     usage: &str,
 ) {
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
-    let [streaming, status_row, input_row] = Layout::vertical([
+    let [streaming, input_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(1),
         Constraint::Length(input_height),
+        Constraint::Length(1),
     ])
     .areas(frame.area());
     let [marker, text] =
@@ -332,7 +351,11 @@ fn draw(
         .line_count(streaming.width)
         .saturating_sub(streaming.height.into());
     let offset = (u16::try_from(hidden).unwrap_or(u16::MAX), 0);
-    frame.render_widget(paragraph.scroll(offset), streaming);
+    if input.suggestions.is_empty() {
+        frame.render_widget(paragraph.scroll(offset), streaming);
+    } else {
+        draw_suggestions(frame, input, streaming);
+    }
     let [status_area, _, usage_area] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(1),
@@ -341,8 +364,31 @@ fn draw(
     .areas(status_row);
     frame.render_widget(Line::from(status).dim(), status_area);
     frame.render_widget(Line::from(usage).dim(), usage_area);
-    frame.render_widget(Line::from("> ").bold(), marker);
+    frame.render_widget(Line::from("> ").bold().cyan(), marker);
     frame.render_widget(&input.area, text);
+}
+
+fn draw_suggestions(frame: &mut Frame, input: &Input, area: Rect) {
+    let rows = usize::from(area.height).min(input.suggestions.len());
+    let first = (input.highlighted + 1).saturating_sub(rows);
+    let lines = input
+        .suggestions
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(index, suggestion)| {
+            let text = format!("  {:<12}", suggestion.text);
+            let text = match index == input.highlighted {
+                true => text.cyan().bold(),
+                false => text.into(),
+            };
+            Line::from(vec![text, format!("  {}", suggestion.note).dim()])
+        })
+        .collect::<Vec<_>>();
+    let [_, list] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(rows as u16)]).areas(area);
+    frame.render_widget(Paragraph::new(lines), list);
 }
 
 fn wrapped(line: Line<'static>) -> Paragraph<'static> {
@@ -372,6 +418,7 @@ fn style(tone: Tone) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completion::Suggestion;
     use ratatui::backend::TestBackend;
 
     #[test]
@@ -407,7 +454,29 @@ mod tests {
             .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
-        assert_eq!(rows[3], "working a lo 9k (3%)");
-        assert!(rows[4].starts_with("> "));
+        assert!(rows[3].starts_with("> "));
+        assert_eq!(rows[4], "working a lo 9k (3%)");
+    }
+
+    #[test]
+    fn the_highlighted_suggestion_stays_visible() {
+        let mut terminal = Terminal::new(TestBackend::new(20, VIEWPORT_HEIGHT)).unwrap();
+        let mut input = Input::new(Vec::new());
+        input.suggestions = (0..9)
+            .map(|number| Suggestion {
+                text: format!("file{number}"),
+                note: String::new(),
+            })
+            .collect();
+        input.highlighted = 7;
+        terminal
+            .draw(|frame| draw(frame, &input, &Line::default(), "", ""))
+            .unwrap();
+        let shown = terminal.backend().to_string();
+        assert!(
+            shown.contains("file7") && shown.contains("file5"),
+            "{shown}"
+        );
+        assert!(!shown.contains("file4") && !shown.contains("file8"));
     }
 }
