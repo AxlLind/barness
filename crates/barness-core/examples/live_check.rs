@@ -93,8 +93,7 @@ fn request(prompt: &str, tools: Vec<ToolSpec>) -> Request {
             Message::user(prompt),
         ],
         tools,
-        max_tokens: 1024,
-        temperature: 0.0,
+        max_tokens: Some(1024),
         thinking: false,
     }
 }
@@ -160,7 +159,7 @@ async fn text_streams_incrementally(client: &ModelClient) -> Outcome {
 async fn reasoning_is_separate(client: &ModelClient) -> Outcome {
     let mut request = request("What is 17 * 23?", vec![]);
     request.thinking = true;
-    request.max_tokens = 4096;
+    request.max_tokens = Some(4096);
     let turn = send(client, &request).await?;
     ensure(
         !turn.reasoning.is_empty() && turn.text.contains("391") && !turn.text.contains("think>"),
@@ -224,7 +223,7 @@ async fn tool_error_is_handled(client: &ModelClient) -> Outcome {
 
 async fn cancelling_leaves_server_usable(client: &ModelClient) -> Outcome {
     let mut long = request("Write a very long story about a lighthouse.", vec![]);
-    long.max_tokens = 8192;
+    long.max_tokens = Some(8192);
     let cancelled = tokio::time::timeout(Duration::from_secs(1), send(client, &long)).await;
     ensure(cancelled.is_err(), "the request finished before the cancel")?;
     let started = Instant::now();
@@ -250,7 +249,7 @@ async fn main() -> Result<ExitCode, ModelError> {
     let base_url =
         std::env::var("BARNESS_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into());
     let model = std::env::var("BARNESS_MODEL").unwrap_or_else(|_| "qwen3.5-4b".into());
-    let client = ModelClient::new(base_url, model)?;
+    let client = ModelClient::new(base_url, model)?.with_temperature(Some(0.0));
     let mut results: Vec<(String, Outcome)> = Vec::new();
 
     for case in SINGLE_TOOL_CASES {

@@ -1,13 +1,20 @@
 use serde_json::{Map, Value};
 
+use crate::compaction;
 use crate::model::{Delta, Message, ModelClient, ModelError, Request, ToolCall, Turn};
 use crate::session::{Session, SessionError};
 use crate::tools::{ToolOutput, Tools};
 
 const SYSTEM_PROMPT: &str = include_str!("system_prompt.md");
-const MAX_MODEL_CALLS_PER_PROMPT: usize = 50;
-const MAX_TOKENS_PER_RESPONSE: u32 = 8192;
-const TEMPERATURE: f32 = 0.6;
+const ASSUMED_WINDOW: u32 = 128_000;
+const MIN_BYTES_PER_TOKEN: usize = 3;
+const MAX_OUTPUT_WINDOW_PERCENT: usize = 10;
+const MAX_OUTPUTS_WINDOW_PERCENT: usize = 20;
+const MIN_OUTPUT_BYTES: usize = 1_000;
+const SUMMARIZE_AT_WINDOW_PERCENT: usize = 80;
+const KEPT_WINDOW_PERCENT: usize = 20;
+const SUMMARY_INPUT_WINDOW_PERCENT: usize = 60;
+const SUMMARY_WINDOW_PERCENT: usize = 10;
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
 
 pub trait Model {
@@ -16,6 +23,8 @@ pub trait Model {
         request: &Request,
         on_delta: impl FnMut(Delta),
     ) -> impl Future<Output = Result<Turn, ModelError>>;
+
+    fn context_window(&self) -> impl Future<Output = Result<Option<u32>, ModelError>>;
 }
 
 impl Model for ModelClient {
@@ -26,11 +35,24 @@ impl Model for ModelClient {
     ) -> Result<Turn, ModelError> {
         self.stream(request, on_delta).await
     }
+
+    async fn context_window(&self) -> Result<Option<u32>, ModelError> {
+        self.context_window().await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub tokens: u32,
+    pub window: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Delta(Delta),
+    ContextUsed(ContextUsage),
+    Summarizing,
+    Summarized(String),
     ToolStarted { name: String, arguments: String },
     ToolFinished(ToolOutput),
 }
@@ -39,7 +61,6 @@ pub enum Event {
 pub enum StopReason {
     Finished,
     ResponseTooLong,
-    TooManyModelCalls,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -48,12 +69,21 @@ pub enum AgentError {
     Model(#[from] ModelError),
     #[error(transparent)]
     Session(#[from] SessionError),
+    #[error("the context is full and the model returned an empty summary")]
+    EmptySummary,
+}
+
+struct Measurement {
+    tokens: usize,
+    messages: usize,
 }
 
 pub struct Agent<M> {
     model: M,
     tools: Tools,
     session: Session,
+    context_window: Option<u32>,
+    measurement: Option<Measurement>,
 }
 
 impl<M: Model> Agent<M> {
@@ -62,6 +92,8 @@ impl<M: Model> Agent<M> {
             model,
             tools,
             session,
+            context_window: None,
+            measurement: None,
         }
     }
 
@@ -73,12 +105,16 @@ impl<M: Model> Agent<M> {
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
 
-        for _ in 0..MAX_MODEL_CALLS_PER_PROMPT {
+        if self.context_window.is_none() {
+            self.context_window = self.model.context_window().await.ok().flatten();
+        }
+
+        loop {
+            self.summarize_if_full(&mut on_event).await?;
             let request = Request {
-                messages: self.session.messages().to_vec(),
+                messages: self.session.context(),
                 tools: self.tools.specs(),
-                max_tokens: MAX_TOKENS_PER_RESPONSE,
-                temperature: TEMPERATURE,
+                max_tokens: None,
                 thinking: true,
             };
             let turn = self
@@ -88,24 +124,91 @@ impl<M: Model> Agent<M> {
             self.session
                 .append(with_parseable_arguments(&turn).to_message())?;
 
+            let tokens = turn.prompt_tokens + turn.completion_tokens;
+            self.measurement = Some(Measurement {
+                tokens: tokens as usize,
+                messages: self.session.messages().len(),
+            });
+            on_event(Event::ContextUsed(ContextUsage {
+                tokens,
+                window: self.context_window,
+            }));
+
             if turn.tool_calls.is_empty() {
                 return Ok(match turn.finish_reason.as_str() {
                     "length" => StopReason::ResponseTooLong,
                     _ => StopReason::Finished,
                 });
             }
+            let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
             for call in turn.tool_calls {
                 on_event(Event::ToolStarted {
                     name: call.function.name.clone(),
                     arguments: call.function.unvalidated_arguments.clone(),
                 });
-                let output = self.tools.run(&call.function).await;
+                let output = self.tools.run(&call.function, max_output_bytes).await;
                 self.session
                     .append(Message::tool_result(&call, output.content.clone()))?;
                 on_event(Event::ToolFinished(output));
             }
         }
-        Ok(StopReason::TooManyModelCalls)
+    }
+
+    async fn summarize_if_full(
+        &mut self,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), AgentError> {
+        let Some(window) = self.context_window.map(|tokens| tokens as usize) else {
+            return Ok(());
+        };
+        if self.estimated_tokens() * 100 < window * SUMMARIZE_AT_WINDOW_PERCENT {
+            return Ok(());
+        }
+        let bytes = |percent| window * MIN_BYTES_PER_TOKEN * percent / 100;
+        let messages = self.session.messages();
+        let start = self.session.first_unsummarized();
+        let Some(first_kept) = [bytes(KEPT_WINDOW_PERCENT), 0]
+            .into_iter()
+            .map(|budget| compaction::first_kept(messages, start, budget))
+            .find(|&first_kept| first_kept > start)
+        else {
+            return Ok(());
+        };
+
+        on_event(Event::Summarizing);
+        let mut replaced = self.session.context();
+        replaced.truncate(replaced.len() - (messages.len() - first_kept));
+        let request = Request {
+            messages: compaction::summary_request(&replaced, bytes(SUMMARY_INPUT_WINDOW_PERCENT)),
+            tools: Vec::new(),
+            max_tokens: None,
+            thinking: true,
+        };
+        let turn = self.model.respond(&request, |_| {}).await?;
+        let summary = compaction::shorten(turn.text.trim(), bytes(SUMMARY_WINDOW_PERCENT));
+        if summary.is_empty() {
+            return Err(AgentError::EmptySummary);
+        }
+        self.session.summarize(summary.clone(), first_kept)?;
+        self.measurement = None;
+        on_event(Event::Summarized(summary));
+        Ok(())
+    }
+
+    fn estimated_tokens(&self) -> usize {
+        let bytes = |messages: &[Message]| messages.iter().map(compaction::size).sum::<usize>();
+        match &self.measurement {
+            Some(Measurement { tokens, messages }) => {
+                tokens + bytes(&self.session.messages()[*messages..]) / MIN_BYTES_PER_TOKEN
+            }
+            None => bytes(&self.session.context()) / MIN_BYTES_PER_TOKEN,
+        }
+    }
+
+    fn max_output_bytes(&self, calls: usize) -> usize {
+        let window = self.context_window.unwrap_or(ASSUMED_WINDOW) as usize;
+        let percent = MAX_OUTPUT_WINDOW_PERCENT.min(MAX_OUTPUTS_WINDOW_PERCENT / calls.max(1));
+        (window * MIN_BYTES_PER_TOKEN * percent / 100).max(MIN_OUTPUT_BYTES)
     }
 
     fn prepare_history(&mut self) -> Result<(), SessionError> {
@@ -142,6 +245,8 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    const WINDOW: u32 = 200_000;
+
     struct ScriptedModel {
         turns: RefCell<VecDeque<Turn>>,
         requests: RefCell<Vec<Request>>,
@@ -171,6 +276,10 @@ mod tests {
                 .borrow_mut()
                 .pop_front()
                 .ok_or(ModelError::Truncated)
+        }
+
+        async fn context_window(&self) -> Result<Option<u32>, ModelError> {
+            Ok(Some(WINDOW))
         }
     }
 
@@ -240,8 +349,18 @@ mod tests {
 
         assert_eq!(stop, StopReason::Finished);
         assert!(fixture.tools.project().join("made.txt").exists());
-        assert!(matches!(events[0], Event::ToolStarted { .. }));
-        assert!(matches!(&events[1], Event::ToolFinished(output) if !output.is_error));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::ContextUsed(_),
+                Event::ToolStarted { .. },
+                Event::ToolFinished(ToolOutput {
+                    is_error: false,
+                    ..
+                }),
+                Event::ContextUsed(_),
+            ]
+        ));
         assert!(matches!(
             model.history(1).as_slice(),
             [
@@ -251,6 +370,92 @@ mod tests {
                 Message::Tool { .. }
             ]
         ));
+    }
+
+    #[tokio::test]
+    async fn reports_how_much_of_the_window_is_used() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([Turn {
+            prompt_tokens: 1000,
+            completion_tokens: 50,
+            ..says("hi")
+        }]);
+        let mut events = Vec::new();
+        let mut agent = fixture.agent(&model);
+        agent.send("hi", |event| events.push(event)).await.unwrap();
+        let usage = ContextUsage {
+            tokens: 1050,
+            window: Some(WINDOW),
+        };
+        assert_eq!(events, [Event::ContextUsed(usage)]);
+    }
+
+    #[tokio::test]
+    async fn a_full_context_is_summarized_and_the_work_continues() {
+        let fixture = Fixture::new();
+        let nearly_full = |mut turn: Turn| {
+            turn.prompt_tokens = WINDOW * 9 / 10;
+            turn
+        };
+        let model = ScriptedModel::new([
+            calls("shell", r#"{"command":"echo first-output"}"#),
+            nearly_full(calls("shell", r#"{"command":"echo second-output"}"#)),
+            says("the note"),
+            says("done"),
+        ]);
+        let long_prompt = format!("goal {}", "x".repeat(WINDOW as usize));
+        let mut events = Vec::new();
+        let stop = fixture
+            .agent(&model)
+            .send(&long_prompt, |event| events.push(event))
+            .await
+            .unwrap();
+
+        assert_eq!(stop, StopReason::Finished);
+        assert!(events.contains(&Event::Summarized("the note".into())));
+        let summary_request = format!("{:?}", model.history(2));
+        assert!(summary_request.contains("goal x"));
+        let continued = model.history(3);
+        let [
+            Message::System { .. },
+            Message::User { content: handover },
+            kept @ ..,
+        ] = continued.as_slice()
+        else {
+            panic!("unexpected history {continued:?}");
+        };
+        assert!(handover.contains("the note") && handover.ends_with(&long_prompt));
+        assert!(format!("{kept:?}").contains("second-output"));
+        assert!(matches!(kept[0], Message::Assistant { .. }));
+        assert_eq!(fixture.agent(&model).session.context()[..4], continued[..4]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_summary_is_an_error_and_loses_nothing() {
+        let fixture = Fixture::new();
+        let mut full = calls("shell", r#"{"command":"echo output"}"#);
+        full.prompt_tokens = WINDOW;
+        let model = ScriptedModel::new([full, says(" ")]);
+        let mut agent = fixture.agent(&model);
+        let result = agent.send("go", |_| {}).await;
+        assert!(matches!(result, Err(AgentError::EmptySummary)));
+        assert_eq!(agent.session.context(), agent.session.messages());
+    }
+
+    #[tokio::test]
+    async fn output_limits_grow_with_the_window_and_are_shared_by_parallel_calls() {
+        let model = ScriptedModel::new([]);
+        let mut agent = Fixture::new().agent(&model);
+        for (window, calls, expected) in [
+            (200_000, 1, 60_000),
+            (200_000, 2, 60_000),
+            (200_000, 4, 30_000),
+            (32_768, 1, 9_830),
+            (200_000, 50, 1_000),
+        ] {
+            agent.context_window = Some(window);
+            assert_eq!(agent.max_output_bytes(calls), expected);
+        }
     }
 
     #[tokio::test]
@@ -297,12 +502,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endless_tool_calls_are_stopped() {
+    async fn long_tasks_run_until_the_model_is_finished() {
         let fixture = Fixture::new();
-        let endless = (0..=MAX_MODEL_CALLS_PER_PROMPT).map(|_| calls("unknown", "{}"));
-        let model = ScriptedModel::new(endless);
+        let steps = (0..200).map(|_| calls("unknown", "{}"));
+        let model = ScriptedModel::new(steps.chain([says("done")]));
         let stop = fixture.agent(&model).send("go", |_| {}).await.unwrap();
-        assert_eq!(stop, StopReason::TooManyModelCalls);
-        assert_eq!(model.requests.borrow().len(), MAX_MODEL_CALLS_PER_PROMPT);
+        assert_eq!(stop, StopReason::Finished);
+        assert_eq!(model.requests.borrow().len(), 201);
     }
 }

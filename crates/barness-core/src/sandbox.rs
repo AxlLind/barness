@@ -9,7 +9,6 @@ use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
 
-const MAX_OUTPUT_BYTES: usize = 12_000;
 const RESOURCE_LIMITS: [&str; 3] = ["MemoryMax=8G", "MemorySwapMax=0", "TasksMax=512"];
 
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +52,12 @@ impl Sandbox {
         &self.project
     }
 
-    pub async fn run(&self, script: &str, timeout: Duration) -> io::Result<ShellResult> {
+    pub async fn run(
+        &self,
+        script: &str,
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> io::Result<ShellResult> {
         let (reader, writer) = io::pipe()?;
         let mut child = self
             .command(script)
@@ -63,7 +67,7 @@ impl Sandbox {
             .kill_on_drop(true)
             .spawn()?;
         let mut reader = Receiver::from_owned_fd(reader.into())?;
-        let mut output = BoundedOutput::default();
+        let mut output = BoundedOutput::new(max_output_bytes);
 
         let finished = tokio::time::timeout(timeout, async {
             let mut buffer = [0; 8192];
@@ -142,20 +146,28 @@ impl Sandbox {
     }
 }
 
-#[derive(Default)]
 struct BoundedOutput {
+    half: usize,
     head: Vec<u8>,
     tail: VecDeque<u8>,
     omitted: usize,
 }
 
 impl BoundedOutput {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            half: max_bytes / 2,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            omitted: 0,
+        }
+    }
+
     fn push(&mut self, bytes: &[u8]) {
-        let half = MAX_OUTPUT_BYTES / 2;
-        let (head, rest) = bytes.split_at(bytes.len().min(half - self.head.len()));
+        let (head, rest) = bytes.split_at(bytes.len().min(self.half - self.head.len()));
         self.head.extend_from_slice(head);
         self.tail.extend(rest);
-        let excess = self.tail.len().saturating_sub(half);
+        let excess = self.tail.len().saturating_sub(self.half);
         self.tail.drain(..excess);
         self.omitted += excess;
     }
@@ -180,6 +192,7 @@ mod tests {
     use std::fs;
     use std::time::Instant;
 
+    const MAX_OUTPUT_BYTES: usize = 12_000;
     const TIMEOUT: Duration = Duration::from_secs(20);
 
     fn fixture() -> (tempfile::TempDir, Sandbox) {
@@ -198,6 +211,7 @@ mod tests {
             .run(
                 "echo hi > made.txt; echo out; echo err >&2; exit 3",
                 TIMEOUT,
+                MAX_OUTPUT_BYTES,
             )
             .await
             .unwrap();
@@ -215,7 +229,10 @@ mod tests {
                       for path in /usr/x /etc/x; do \
                       touch $path 2>/dev/null && echo writable $path; done; \
                       echo changed > ../secret; echo checked";
-        let result = sandbox.run(script, TIMEOUT).await.unwrap();
+        let result = sandbox
+            .run(script, TIMEOUT, MAX_OUTPUT_BYTES)
+            .await
+            .unwrap();
         assert_eq!(result.output, "checked\n");
         let secret = fs::read_to_string(sandbox.home.join("secret")).unwrap();
         assert_eq!(secret, "secret");
@@ -226,7 +243,10 @@ mod tests {
         let (_root, sandbox) = fixture();
         let script = "echo before; sleep 3; echo late > late.txt";
         let started = Instant::now();
-        let result = sandbox.run(script, Duration::from_secs(1)).await.unwrap();
+        let result = sandbox
+            .run(script, Duration::from_secs(1), MAX_OUTPUT_BYTES)
+            .await
+            .unwrap();
         assert_eq!(result.exit, Exit::TimedOut);
         assert_eq!(result.output, "before\n");
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -237,7 +257,10 @@ mod tests {
     #[tokio::test]
     async fn background_processes_end_with_the_command() {
         let (_root, sandbox) = fixture();
-        let result = sandbox.run("sleep 60 & echo done", TIMEOUT).await.unwrap();
+        let result = sandbox
+            .run("sleep 60 & echo done", TIMEOUT, MAX_OUTPUT_BYTES)
+            .await
+            .unwrap();
         assert_eq!(result.exit, Exit::Code(0));
         assert_eq!(result.output, "done\n");
     }
@@ -245,7 +268,10 @@ mod tests {
     #[tokio::test]
     async fn huge_output_keeps_the_start_and_the_end() {
         let (_root, sandbox) = fixture();
-        let result = sandbox.run("seq 1 1000000", TIMEOUT).await.unwrap();
+        let result = sandbox
+            .run("seq 1 1000000", TIMEOUT, MAX_OUTPUT_BYTES)
+            .await
+            .unwrap();
         assert!(result.output.starts_with("1\n2\n"));
         assert!(result.output.ends_with("\n1000000\n"));
         assert!(result.output.contains("bytes omitted"));

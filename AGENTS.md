@@ -18,9 +18,15 @@ This is the most important rule in this repository. Never write code comments in
 - `crates/barness-cli`: the `barness` command, a thin frontend over the core.
 - `scripts/vllm.sh`: starts and stops the local test model.
 
+## Model independence
+
+The local Qwen model is a small stand-in for testing. Never base a design decision, limit, prompt, or feature on what it can or cannot do. Design for capable models, and read model properties such as the context window from the server.
+
 ## Scope
 
 Keep changes small and get things working before adding features. Do not build ahead of the current step.
+
+This is an early prototype. Never write database migrations or other backward compatibility code. When the SQL schema changes, edit `schema.sql`, increase `SCHEMA_VERSION`, and delete the database.
 
 ## Checks
 

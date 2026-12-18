@@ -11,7 +11,6 @@ use crate::sandbox::{Exit, Sandbox};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_READ_BYTES: usize = 12_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutput {
@@ -105,11 +104,11 @@ impl Tools {
         ]
     }
 
-    pub async fn run(&self, call: &FunctionCall) -> ToolOutput {
+    pub async fn run(&self, call: &FunctionCall, max_output_bytes: usize) -> ToolOutput {
         let arguments = &call.unvalidated_arguments;
         let result = match call.name.as_str() {
-            "read" => self.read(arguments),
-            "shell" => self.shell(arguments).await,
+            "read" => self.read(arguments, max_output_bytes),
+            "shell" => self.shell(arguments, max_output_bytes).await,
             "edit" => self.edit(arguments),
             name => Err(ToolError::UnknownTool(name.into())),
         };
@@ -119,7 +118,7 @@ impl Tools {
         })
     }
 
-    fn read(&self, arguments: &str) -> Result<ToolOutput, ToolError> {
+    fn read(&self, arguments: &str, max_output_bytes: usize) -> Result<ToolOutput, ToolError> {
         let ReadArguments { path, start_line } = serde_json::from_str(arguments)?;
         let text = read_text(&self.resolve(&path)?, &path)?;
         let lines = text.split_inclusive('\n').count();
@@ -131,7 +130,7 @@ impl Tools {
         let mut content = String::new();
         let mut shown = skipped;
         for line in text.split_inclusive('\n').skip(skipped) {
-            if content.len() + line.len() > MAX_READ_BYTES {
+            if content.len() + line.len() > max_output_bytes {
                 break;
             }
             content.push_str(line);
@@ -152,11 +151,15 @@ impl Tools {
         Ok(success(content))
     }
 
-    async fn shell(&self, arguments: &str) -> Result<ToolOutput, ToolError> {
+    async fn shell(
+        &self,
+        arguments: &str,
+        max_output_bytes: usize,
+    ) -> Result<ToolOutput, ToolError> {
         let ShellArguments { command } = serde_json::from_str(arguments)?;
         let result = self
             .sandbox
-            .run(&command, SHELL_TIMEOUT)
+            .run(&command, SHELL_TIMEOUT, max_output_bytes)
             .await
             .map_err(ToolError::Sandbox)?;
         let status = match result.exit {
@@ -290,10 +293,13 @@ mod tests {
 
     async fn call(tools: &Tools, name: &str, arguments: Value) -> ToolOutput {
         tools
-            .run(&FunctionCall {
-                name: name.into(),
-                unvalidated_arguments: arguments.to_string(),
-            })
+            .run(
+                &FunctionCall {
+                    name: name.into(),
+                    unvalidated_arguments: arguments.to_string(),
+                },
+                12_000,
+            )
             .await
     }
 

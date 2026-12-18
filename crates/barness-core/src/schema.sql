@@ -13,3 +13,13 @@ CREATE TABLE messages (
 ) STRICT;
 
 CREATE INDEX sessions_by_project ON sessions(project);
+
+CREATE TABLE summaries (
+  id                  INTEGER PRIMARY KEY,
+  session_id          INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  first_kept_position INTEGER NOT NULL,
+  created_at          INTEGER NOT NULL,
+  summary             TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX summaries_by_session ON summaries(session_id);

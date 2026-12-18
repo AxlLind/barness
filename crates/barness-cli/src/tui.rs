@@ -2,7 +2,7 @@ use std::io::{self, stdout};
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use barness_core::agent::{Agent, Model};
+use barness_core::agent::{Agent, Event as AgentEvent, Model};
 use crossterm::cursor::{MoveTo, Show};
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
@@ -17,7 +17,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::MissedTickBehavior;
 
 use crate::input::{Action, Input};
-use crate::transcript::{Piece, Tone, Transcript, printable};
+use crate::transcript::{Piece, Tone, Transcript, describe_usage, printable};
 use crate::{is_exit_command, problem};
 
 const VIEWPORT_HEIGHT: u16 = 5;
@@ -51,6 +51,7 @@ struct Screen {
     terminal: DefaultTerminal,
     input: Input,
     unfinished_line: Line<'static>,
+    usage: String,
 }
 
 impl Screen {
@@ -69,6 +70,7 @@ impl Screen {
             terminal,
             input,
             unfinished_line: Line::default(),
+            usage: String::new(),
         };
         execute!(stdout(), EnableBracketedPaste)?;
         Ok(screen)
@@ -98,20 +100,27 @@ impl Screen {
                     }
                 }
                 while let Ok(event) = progress.try_recv() {
-                    self.print(transcript.render(&event))?;
+                    self.show(&mut transcript, &event)?;
                 }
                 let seconds = started.elapsed().as_secs();
                 self.draw(&format!("working {seconds}s, ctrl-c to cancel"))?;
             }
         };
         while let Ok(event) = progress.try_recv() {
-            self.print(transcript.render(&event))?;
+            self.show(&mut transcript, &event)?;
         }
         self.print(transcript.finish())?;
         match problem(result) {
             Some(problem) => self.print(vec![Piece::new(Tone::Error, problem + "\n")]),
             None => Ok(()),
         }
+    }
+
+    fn show(&mut self, transcript: &mut Transcript, event: &AgentEvent) -> io::Result<()> {
+        if let AgentEvent::ContextUsed(usage) = event {
+            self.usage = describe_usage(*usage);
+        }
+        self.print(transcript.render(event))
     }
 
     fn print(&mut self, pieces: Vec<Piece>) -> io::Result<()> {
@@ -141,8 +150,9 @@ impl Screen {
             terminal,
             input,
             unfinished_line,
+            usage,
         } = self;
-        terminal.draw(|frame| draw(frame, input, unfinished_line, status))?;
+        terminal.draw(|frame| draw(frame, input, unfinished_line, status, usage))?;
         Ok(())
     }
 }
@@ -161,7 +171,13 @@ impl Drop for Screen {
     }
 }
 
-fn draw(frame: &mut Frame, input: &Input, unfinished_line: &Line<'static>, status: &str) {
+fn draw(
+    frame: &mut Frame,
+    input: &Input,
+    unfinished_line: &Line<'static>,
+    status: &str,
+    usage: &str,
+) {
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
     let [streaming, status_row, input_row] = Layout::vertical([
         Constraint::Fill(1),
@@ -178,7 +194,14 @@ fn draw(frame: &mut Frame, input: &Input, unfinished_line: &Line<'static>, statu
         .saturating_sub(streaming.height.into());
     let offset = (u16::try_from(hidden).unwrap_or(u16::MAX), 0);
     frame.render_widget(paragraph.scroll(offset), streaming);
-    frame.render_widget(Line::from(status).dim(), status_row);
+    let [status_area, _, usage_area] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(Line::from(usage).width() as u16),
+    ])
+    .areas(status_row);
+    frame.render_widget(Line::from(status).dim(), status_area);
+    frame.render_widget(Line::from(usage).dim(), usage_area);
     frame.render_widget(Line::from("> ").bold(), marker);
     frame.render_widget(&input.area, text);
 }
@@ -222,7 +245,7 @@ mod tests {
         assert_eq!(line.spans.len(), 1);
         let input = Input::new(Vec::new());
         terminal
-            .draw(|frame| draw(frame, &input, &line, "working"))
+            .draw(|frame| draw(frame, &input, &line, "working a long time", "9k (3%)"))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -230,7 +253,7 @@ mod tests {
             .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
-        assert!(rows[3].starts_with("working"));
+        assert_eq!(rows[3], "working a lo 9k (3%)");
         assert!(rows[4].starts_with("> "));
     }
 }

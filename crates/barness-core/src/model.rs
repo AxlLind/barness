@@ -74,8 +74,7 @@ pub struct ToolSpec {
 pub struct Request {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
-    pub max_tokens: u32,
-    pub temperature: f32,
+    pub max_tokens: Option<u32>,
     pub thinking: bool,
 }
 
@@ -124,6 +123,7 @@ pub struct ModelClient {
     http: reqwest::Client,
     base_url: String,
     model: String,
+    temperature: Option<f32>,
 }
 
 impl ModelClient {
@@ -136,7 +136,28 @@ impl ModelClient {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             model: model.into(),
+            temperature: None,
         })
+    }
+
+    pub fn with_temperature(self, temperature: Option<f32>) -> Self {
+        Self {
+            temperature,
+            ..self
+        }
+    }
+
+    pub async fn context_window(&self) -> Result<Option<u32>, ModelError> {
+        let models: ModelList = self
+            .http
+            .get(format!("{}/models", self.base_url))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(models.window_of(&self.model))
     }
 
     pub async fn stream(
@@ -178,12 +199,16 @@ impl ModelClient {
         let mut body = json!({
             "model": self.model,
             "messages": request.messages,
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
             "stream": true,
             "stream_options": { "include_usage": true },
             "chat_template_kwargs": { "enable_thinking": request.thinking },
         });
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = max_tokens.into();
+        }
+        if let Some(temperature) = self.temperature {
+            body["temperature"] = temperature.into();
+        }
         if !request.tools.is_empty() {
             body["tools"] = request
                 .tools
@@ -202,6 +227,26 @@ impl ModelClient {
                 .collect();
         }
         body
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelList {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+    max_model_len: Option<u32>,
+}
+
+impl ModelList {
+    fn window_of(&self, model: &str) -> Option<u32> {
+        self.data
+            .iter()
+            .find(|entry| entry.id == model)
+            .and_then(|entry| entry.max_model_len)
     }
 }
 
@@ -345,6 +390,36 @@ mod tests {
         assert_eq!(turn.tool_calls[1].function.name, "shell");
         assert_eq!(turn.finish_reason, "tool_calls");
         assert_eq!((turn.prompt_tokens, turn.completion_tokens), (7, 9));
+    }
+
+    #[test]
+    fn limits_and_temperature_are_left_to_the_server_unless_set() {
+        let client = ModelClient::new("http://localhost/v1", "m").unwrap();
+        let mut request = Request {
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: None,
+            thinking: true,
+        };
+        let body = client.body(&request);
+        assert!(body.get("max_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+
+        request.max_tokens = Some(10);
+        let body = client.with_temperature(Some(0.5)).body(&request);
+        assert_eq!(body["max_tokens"], 10);
+        assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn finds_the_context_window_of_the_selected_model() {
+        let models: ModelList = serde_json::from_str(
+            r#"{"data":[{"id":"a","max_model_len":1000},{"id":"b","max_model_len":200000},{"id":"c"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models.window_of("b"), Some(200_000));
+        assert_eq!(models.window_of("c"), None);
+        assert_eq!(models.window_of("missing"), None);
     }
 
     #[test]

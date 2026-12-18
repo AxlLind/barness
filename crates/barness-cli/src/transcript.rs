@@ -1,4 +1,4 @@
-use barness_core::agent::Event;
+use barness_core::agent::{ContextUsage, Event};
 use barness_core::model::Delta;
 use barness_core::tools::ToolOutput;
 use serde_json::Value;
@@ -65,6 +65,14 @@ impl Transcript {
                 pieces
             }
             Event::ToolFinished(output) => vec![describe_output(output)],
+            Event::ContextUsed(_) => Vec::new(),
+            Event::Summarizing => vec![
+                self.enter(Section::Tool),
+                Piece::new(Tone::Call, "context is full, summarizing earlier work\n"),
+            ],
+            Event::Summarized(summary) => {
+                vec![Piece::new(Tone::Output, printable(summary) + "\n")]
+            }
         }
     }
 
@@ -105,6 +113,27 @@ impl Transcript {
         self.section = section;
         Piece::new(Tone::Answer, gap)
     }
+}
+
+pub fn describe_usage(usage: ContextUsage) -> String {
+    let tokens = compact(usage.tokens);
+    match usage.window {
+        Some(window) if window > 0 => {
+            let percent = 100.0 * f64::from(usage.tokens) / f64::from(window);
+            format!("{tokens} / {} ({percent:.0}%)", compact(window))
+        }
+        _ => format!("{tokens} tokens"),
+    }
+}
+
+fn compact(count: u32) -> String {
+    let (divisor, unit) = match count {
+        0..1_000 => return count.to_string(),
+        1_000..999_950 => (1e3, "k"),
+        _ => (1e6, "M"),
+    };
+    let number = format!("{:.1}", f64::from(count) / divisor);
+    format!("{}{unit}", number.trim_end_matches(".0"))
 }
 
 fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
@@ -228,6 +257,19 @@ mod tests {
             ("shell", "{broken", "shell {broken\n"),
         ] {
             assert_eq!(joined(&describe_call(name, arguments)), expected);
+        }
+    }
+
+    #[test]
+    fn usage_shows_tokens_window_and_percentage() {
+        for (tokens, window, expected) in [
+            (950, Some(32_768), "950 / 32.8k (3%)"),
+            (18_240, Some(32_768), "18.2k / 32.8k (56%)"),
+            (100_000, Some(200_000), "100k / 200k (50%)"),
+            (999_999, Some(1_000_000), "1M / 1M (100%)"),
+            (1_234, None, "1.2k tokens"),
+        ] {
+            assert_eq!(describe_usage(ContextUsage { tokens, window }), expected);
         }
     }
 

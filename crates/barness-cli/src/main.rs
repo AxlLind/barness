@@ -47,7 +47,6 @@ fn problem(result: Option<Result<StopReason, AgentError>>) -> Option<String> {
     match result {
         Some(Ok(StopReason::Finished)) => None,
         Some(Ok(StopReason::ResponseTooLong)) => Some("stopped: the response was cut off".into()),
-        Some(Ok(StopReason::TooManyModelCalls)) => Some("stopped: too many steps".into()),
         Some(Err(error)) => Some(format!("error: {error}")),
         None => Some("cancelled".into()),
     }
@@ -96,10 +95,19 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         return Err(USAGE.into());
     }
     let setting = |name, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+    let temperature = match std::env::var("BARNESS_TEMPERATURE") {
+        Ok(value) => Some(
+            value
+                .parse()
+                .map_err(|_| "BARNESS_TEMPERATURE is not a number")?,
+        ),
+        Err(_) => None,
+    };
     let model = ModelClient::new(
         setting("BARNESS_BASE_URL", "http://127.0.0.1:8000/v1"),
         setting("BARNESS_MODEL", "qwen3.5-4b"),
-    )?;
+    )?
+    .with_temperature(temperature);
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
     let database = home.join(".local/share/barness/barness.db");
     let tools = Tools::new(Sandbox::new(&std::env::current_dir()?, &home)?);

@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
@@ -23,10 +23,16 @@ pub enum SessionError {
     Message(#[from] serde_json::Error),
     #[error("the project path is not valid UTF-8")]
     ProjectPath,
-    #[error("the session database has schema version {0}, which this barness does not support")]
-    UnsupportedSchema(i64),
+    #[error("{0} was made by a different version of barness; delete it to start fresh")]
+    DifferentSchema(PathBuf),
     #[error("session {0} was continued by another barness; start a new session or continue again")]
     ContinuedElsewhere(i64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Summary {
+    text: String,
+    first_kept: usize,
 }
 
 #[derive(Debug)]
@@ -34,6 +40,7 @@ pub struct Session {
     database: Connection,
     id: i64,
     messages: Vec<Message>,
+    summary: Option<Summary>,
 }
 
 impl Session {
@@ -47,6 +54,7 @@ impl Session {
             id: database.last_insert_rowid(),
             database,
             messages: Vec::new(),
+            summary: None,
         })
     }
 
@@ -72,10 +80,24 @@ impl Session {
             .query_map([id], |row| row.get::<_, String>(0))?
             .map(|message| Ok(serde_json::from_str(&message?)?))
             .collect::<Result<_, SessionError>>()?;
+        let summary = database
+            .query_row(
+                "SELECT summary, first_kept_position FROM summaries
+                 WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                [id],
+                |row| {
+                    Ok(Summary {
+                        text: row.get(0)?,
+                        first_kept: row.get::<_, i64>(1)? as usize,
+                    })
+                },
+            )
+            .optional()?;
         Ok(Some(Self {
             database,
             id,
             messages,
+            summary,
         }))
     }
 
@@ -100,6 +122,53 @@ impl Session {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub fn summarize(&mut self, text: String, first_kept: usize) -> Result<(), SessionError> {
+        self.database.execute(
+            "INSERT INTO summaries (session_id, first_kept_position, created_at, summary)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![self.id, first_kept as i64, now_ms(), text],
+        )?;
+        self.summary = Some(Summary { text, first_kept });
+        Ok(())
+    }
+
+    pub fn first_unsummarized(&self) -> usize {
+        self.summary
+            .as_ref()
+            .map_or(1, |summary| summary.first_kept)
+    }
+
+    pub fn context(&self) -> Vec<Message> {
+        let Some(Summary { text, first_kept }) = &self.summary else {
+            return self.messages.clone();
+        };
+        let (summarized, kept) = self.messages.split_at(*first_kept);
+        let mut handover = format!(
+            "The earlier part of this conversation was replaced by this handover note:\n\n{text}"
+        );
+        let kept = match kept {
+            [Message::User { content }, rest @ ..] => {
+                handover.push_str(&format!("\n\nThe user's latest message:\n\n{content}"));
+                rest
+            }
+            _ => {
+                let latest = summarized.iter().rev().find_map(|message| match message {
+                    Message::User { content } => Some(content),
+                    _ => None,
+                });
+                if let Some(content) = latest {
+                    handover.push_str(&format!(
+                        "\n\nThe request you are working on, exactly as the user wrote it:\n\n{content}"
+                    ));
+                }
+                kept
+            }
+        };
+        let mut context = vec![self.messages[0].clone(), Message::user(handover)];
+        context.extend_from_slice(kept);
+        context
     }
 
     pub fn id(&self) -> i64 {
@@ -163,16 +232,16 @@ fn open(path: &Path) -> Result<Connection, SessionError> {
     database.pragma_update(None, "synchronous", "FULL")?;
     database.pragma_update(None, "foreign_keys", true)?;
 
-    let migration = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    match migration.pragma_query_value(None, "user_version", |row| row.get(0))? {
+    let setup = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match setup.pragma_query_value(None, "user_version", |row| row.get(0))? {
         0 => {
-            migration.execute_batch(SCHEMA)?;
-            migration.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            setup.execute_batch(SCHEMA)?;
+            setup.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         SCHEMA_VERSION => {}
-        version => return Err(SessionError::UnsupportedSchema(version)),
+        _ => return Err(SessionError::DifferentSchema(path.into())),
     }
-    migration.commit()?;
+    setup.commit()?;
     Ok(database)
 }
 
@@ -190,7 +259,6 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::model::FunctionCall;
-    use std::path::PathBuf;
 
     const PROJECT: &str = "/a";
 
@@ -293,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_schema_version_is_refused() {
+    fn a_database_with_a_different_schema_is_refused() {
         let fixture = Fixture::new();
         fixture
             .create()
@@ -302,8 +370,48 @@ mod tests {
             .unwrap();
         assert!(matches!(
             Session::create(&fixture.database, Path::new(PROJECT)),
-            Err(SessionError::UnsupportedSchema(99))
+            Err(SessionError::DifferentSchema(_))
         ));
+    }
+
+    #[test]
+    fn a_summary_replaces_old_messages_in_the_context_but_not_in_the_log() {
+        let fixture = Fixture::new();
+        let mut session = fixture.create();
+        let answer = |text: &str| Message::Assistant {
+            content: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        };
+        let log = [
+            Message::system("system"),
+            Message::user("first request"),
+            answer("one"),
+            answer("two"),
+            Message::user("second request"),
+            answer("three"),
+        ];
+        for message in &log {
+            session.append(message.clone()).unwrap();
+        }
+        assert_eq!(session.context(), log);
+
+        for (first_kept, request, rest) in [
+            (3, "first request", &log[3..]),
+            (4, "second request", &log[5..]),
+        ] {
+            session
+                .summarize(format!("note {first_kept}"), first_kept)
+                .unwrap();
+            let resumed = fixture.resume().unwrap();
+            assert_eq!(resumed.messages(), log);
+            assert_eq!(resumed.first_unsummarized(), first_kept);
+            let context = resumed.context();
+            assert_eq!(context[0], log[0]);
+            assert!(matches!(&context[1], Message::User { content }
+                if content.contains(&format!("note {first_kept}")) && content.ends_with(request)));
+            assert_eq!(&context[2..], rest);
+        }
     }
 
     #[test]
