@@ -1,11 +1,13 @@
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::compaction;
-use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, Turn};
+use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
-use crate::tools::{ToolOutput, Tools};
+use crate::subagent::{self, Finished, Kind, Subagents};
+use crate::tools::{ToolOutput, Tools, failure, success};
 
 const ASSUMED_WINDOW: u32 = 128_000;
 const MIN_BYTES_PER_TOKEN: usize = 3;
@@ -20,6 +22,8 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const CUT_OFF: &str = "length";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
+const NO_REPORT: &str = "The work was stopped before this report was delivered. \
+                         Any changes the subagent made are still there.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextUsage {
@@ -34,9 +38,21 @@ pub enum Event {
     UserMessage(String),
     Summarizing,
     Summarized(String),
-    Retrying { problem: String, delay: Duration },
-    ToolStarted { name: String, arguments: String },
+    Retrying {
+        problem: String,
+        delay: Duration,
+    },
+    ToolStarted {
+        name: String,
+        arguments: String,
+    },
     ToolFinished(ToolOutput),
+    SubagentsRunning(usize),
+    SubagentFinished {
+        session: i64,
+        description: String,
+        problem: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +71,14 @@ pub enum AgentError {
     NoSummary,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SubagentError {
+    #[error("invalid arguments: {0}")]
+    Arguments(#[from] serde_json::Error),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+}
+
 struct Measurement {
     tokens: usize,
     messages: usize,
@@ -66,6 +90,8 @@ pub struct Agent<M> {
     session: Session,
     system_prompt: String,
     project_instructions: Option<String>,
+    can_start_subagents: bool,
+    subagents: Subagents,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
 }
@@ -84,6 +110,8 @@ impl<M: Model> Agent<M> {
             session,
             system_prompt,
             project_instructions,
+            can_start_subagents: true,
+            subagents: Subagents::default(),
             context_window: None,
             measurement: None,
         }
@@ -97,7 +125,7 @@ impl<M: Model> Agent<M> {
         &mut self,
         prompt: &str,
         mut on_event: impl FnMut(Event) + Send,
-        mut take_message: impl FnMut() -> Option<String>,
+        messages: &mut UnboundedReceiver<String>,
     ) -> Result<StopReason, AgentError> {
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
@@ -114,16 +142,34 @@ impl<M: Model> Agent<M> {
 
         let mut is_finished = false;
         loop {
-            if let Some(message) = take_message() {
-                self.session.append(Message::user(&message))?;
-                on_event(Event::UserMessage(message));
-            } else if is_finished {
+            while let Some(finished) = self.subagents.try_next() {
+                self.receive_report(finished, &mut on_event)?;
+                is_finished = false;
+            }
+            let waiting = drain(messages);
+            if !waiting.is_empty() {
+                self.receive_message(waiting.join("\n\n"), &mut on_event)?;
+                is_finished = false;
+            }
+            if is_finished && self.subagents.count() == 0 {
                 return Ok(StopReason::Finished);
+            }
+            if is_finished {
+                tokio::select! {
+                    Some(finished) = self.subagents.next() => {
+                        self.receive_report(finished, &mut on_event)?;
+                    }
+                    Some(message) = messages.recv() => {
+                        self.receive_message(message, &mut on_event)?;
+                    }
+                }
+                is_finished = false;
+                continue;
             }
             self.summarize_if_full(&mut on_event).await?;
             let request = Request {
                 messages: self.session.context(),
-                tools: Tools::specs(self.tools.access()),
+                tools: self.tool_specs(),
                 max_tokens: None,
                 thinking: true,
             };
@@ -161,12 +207,111 @@ impl<M: Model> Agent<M> {
                     name: call.function.name.clone(),
                     arguments: call.function.unvalidated_arguments.clone(),
                 });
-                let output = self.tools.run(&call.function, max_output_bytes).await;
+                let output = if call.function.name == subagent::TOOL && self.can_start_subagents {
+                    let started = self.start_subagent(&call.function.unvalidated_arguments);
+                    on_event(Event::SubagentsRunning(self.subagents.count()));
+                    started.map_or_else(failure, success)
+                } else {
+                    self.tools.run(&call.function, max_output_bytes).await
+                };
                 self.session
                     .append(Message::tool_result(&call, output.content.clone()))?;
                 on_event(Event::ToolFinished(output));
             }
         }
+    }
+
+    pub async fn stop_subagents(&mut self) {
+        self.subagents.stop().await;
+    }
+
+    async fn complete(mut self, prompt: String) -> Result<String, String> {
+        let (_, mut no_messages) = unbounded_channel();
+        let stop = self.send(&prompt, |_| {}, &mut no_messages).await;
+        let answer = match self.session.messages().last() {
+            Some(Message::Assistant { content, .. }) => content.trim(),
+            _ => "",
+        };
+        match stop {
+            Ok(StopReason::Finished) if answer.is_empty() => Err("it gave no answer".into()),
+            Ok(StopReason::Finished) => Ok(answer.into()),
+            Ok(StopReason::ResponseTooLong) => Err(format!("its answer was cut off: {answer}")),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn start_subagent(&mut self, arguments: &str) -> Result<String, SubagentError> {
+        let subagent::Arguments {
+            kind,
+            description,
+            prompt,
+        } = serde_json::from_str(arguments)?;
+        let session = self.session.create_child(self.tools.project())?;
+        let id = session.id();
+        let tools = match kind {
+            Kind::Explore => self.tools.read_only(),
+            Kind::General => self.tools.clone(),
+        };
+        let mut child = Self::new(
+            self.model.clone(),
+            tools,
+            session,
+            format!("{}\n\n{}\n", self.system_prompt, kind.instructions()),
+            self.project_instructions.clone(),
+        );
+        child.can_start_subagents = false;
+        child.context_window = self.context_window;
+        self.subagents
+            .start(id, description, child.complete(prompt));
+        Ok(format!(
+            "started subagent {id}; its report will arrive as a message"
+        ))
+    }
+
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        let mut specs = Tools::specs(self.tools.access());
+        if self.can_start_subagents {
+            specs.push(subagent::tool_spec());
+        }
+        specs
+    }
+
+    fn receive_message(
+        &mut self,
+        message: String,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        self.session.append(Message::user(&message))?;
+        on_event(Event::UserMessage(message));
+        Ok(())
+    }
+
+    fn receive_report(
+        &mut self,
+        finished: Finished,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        let Finished {
+            session,
+            description,
+            result,
+        } = finished;
+        let outcome = match &result {
+            Ok(answer) => answer.clone(),
+            Err(problem) => format!("The subagent failed: {problem}"),
+        };
+        let content = compaction::shorten(&outcome, self.max_output_bytes(1));
+        self.session.append(Message::Report {
+            session,
+            content: format!("Task: {description}\n\n{content}"),
+        })?;
+        on_event(Event::SubagentsRunning(self.subagents.count()));
+        on_event(Event::SubagentFinished {
+            session,
+            description,
+            problem: result.err(),
+        });
+        Ok(())
     }
 
     async fn summarize_if_full(
@@ -253,8 +398,18 @@ impl<M: Model> Agent<M> {
             self.session
                 .append(Message::tool_result(&call, INTERRUPTED))?;
         }
+        for session in self.session.unreported_children()? {
+            self.session.append(Message::Report {
+                session,
+                content: NO_REPORT.into(),
+            })?;
+        }
         Ok(())
     }
+}
+
+pub(crate) fn drain(messages: &mut UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| messages.try_recv().ok()).collect()
 }
 
 struct Backoff {
@@ -333,19 +488,42 @@ pub(crate) mod tests {
 
     pub(crate) struct ScriptedModel {
         turns: Mutex<VecDeque<Result<Turn, ModelError>>>,
+        subagent_turns: Mutex<VecDeque<Turn>>,
         requests: Mutex<Vec<Request>>,
     }
 
     impl ScriptedModel {
-        pub(crate) fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
+        pub(crate) fn new(turns: impl IntoIterator<Item = Turn>) -> &'static Self {
             Self::with_failures(turns.into_iter().map(Ok))
         }
 
-        fn with_failures(turns: impl IntoIterator<Item = Result<Turn, ModelError>>) -> Self {
-            Self {
+        fn with_failures(
+            turns: impl IntoIterator<Item = Result<Turn, ModelError>>,
+        ) -> &'static Self {
+            Box::leak(Box::new(Self {
                 turns: Mutex::new(turns.into_iter().collect()),
+                subagent_turns: Mutex::default(),
                 requests: Mutex::default(),
-            }
+            }))
+        }
+
+        pub(crate) fn with_subagents(
+            turns: impl IntoIterator<Item = Turn>,
+            subagent_turns: impl IntoIterator<Item = Turn>,
+        ) -> &'static Self {
+            let model = Self::new(turns);
+            model.subagent_turns.lock().unwrap().extend(subagent_turns);
+            model
+        }
+
+        pub(crate) fn last_history(&self) -> Vec<Message> {
+            self.requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .messages
+                .clone()
         }
 
         fn history(&self, request: usize) -> Vec<Message> {
@@ -353,13 +531,17 @@ pub(crate) mod tests {
         }
     }
 
-    impl Model for &ScriptedModel {
+    impl Model for &'static ScriptedModel {
         async fn respond(
             &self,
             request: &Request,
             _on_delta: impl FnMut(Delta) + Send,
         ) -> Result<Turn, ModelError> {
             self.requests.lock().unwrap().push(request.clone());
+            if is_from_subagent(request) {
+                let turn = self.subagent_turns.lock().unwrap().pop_front();
+                return turn.ok_or_else(rejected);
+            }
             self.turns
                 .lock()
                 .unwrap()
@@ -370,6 +552,27 @@ pub(crate) mod tests {
         async fn context_window(&self) -> Result<Option<u32>, ModelError> {
             Ok(Some(WINDOW))
         }
+    }
+
+    fn no_messages() -> UnboundedReceiver<String> {
+        unbounded_channel().1
+    }
+
+    fn is_from_subagent(request: &Request) -> bool {
+        matches!(&request.messages[0], Message::System { content }
+            if content.contains("You are a subagent"))
+    }
+
+    pub(crate) fn starts(kind: &str) -> Turn {
+        let arguments = format!(r#"{{"type":"{kind}","description":"look","prompt":"find it"}}"#);
+        calls("subagent", &arguments)
+    }
+
+    pub(crate) fn shell(command: &str) -> Turn {
+        calls(
+            "shell",
+            &format!(r#"{{"command":"{command}","timeout_seconds":60}}"#),
+        )
     }
 
     fn rejected() -> ModelError {
@@ -427,12 +630,16 @@ pub(crate) mod tests {
             }
         }
 
+        pub(crate) fn project(&self) -> &std::path::Path {
+            self.tools.project()
+        }
+
         pub(crate) fn skip_session_id(&self) {
             let database = self.root.path().join("data/barness.db");
             Session::create(&database, self.root.path(), None).unwrap();
         }
 
-        pub(crate) fn agent<'a>(&self, model: &'a ScriptedModel) -> Agent<&'a ScriptedModel> {
+        pub(crate) fn agent(&self, model: &'static ScriptedModel) -> Agent<&'static ScriptedModel> {
             let database = self.root.path().join("data/barness.db");
             let project = self.tools.project();
             let session = Session::resume_latest(&database, project)
@@ -461,8 +668,12 @@ pub(crate) mod tests {
         ]);
         let mut events = Vec::new();
         let stop = fixture
-            .agent(&model)
-            .send("make a file", |event| events.push(event), || None)
+            .agent(model)
+            .send(
+                "make a file",
+                |event| events.push(event),
+                &mut no_messages(),
+            )
             .await
             .unwrap();
 
@@ -500,9 +711,9 @@ pub(crate) mod tests {
             ..says("hi")
         }]);
         let mut events = Vec::new();
-        let mut agent = fixture.agent(&model);
+        let mut agent = fixture.agent(model);
         agent
-            .send("hi", |event| events.push(event), || None)
+            .send("hi", |event| events.push(event), &mut no_messages())
             .await
             .unwrap();
         let usage = ContextUsage {
@@ -534,8 +745,8 @@ pub(crate) mod tests {
         let long_prompt = format!("goal {}", "x".repeat(WINDOW as usize));
         let mut events = Vec::new();
         let stop = fixture
-            .agent(&model)
-            .send(&long_prompt, |event| events.push(event), || None)
+            .agent(model)
+            .send(&long_prompt, |event| events.push(event), &mut no_messages())
             .await
             .unwrap();
 
@@ -555,7 +766,7 @@ pub(crate) mod tests {
         assert!(handover.contains("the note") && handover.ends_with(&long_prompt));
         assert!(format!("{kept:?}").contains("second-output"));
         assert!(matches!(kept[0], Message::Assistant { .. }));
-        assert_eq!(fixture.agent(&model).session.context()[..4], continued[..4]);
+        assert_eq!(fixture.agent(model).session.context()[..4], continued[..4]);
     }
 
     #[tokio::test]
@@ -572,14 +783,14 @@ pub(crate) mod tests {
             says("note"),
             says("done"),
         ]);
-        let mut agent = fixture.agent(&usable);
-        agent.send("go", |_| {}, || None).await.unwrap();
+        let mut agent = fixture.agent(usable);
+        agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         assert!(format!("{:?}", agent.session.context()).contains("note"));
 
         let fixture = Fixture::new();
         let unusable = ScriptedModel::new([full(), says(""), says(""), says("")]);
-        let mut agent = fixture.agent(&unusable);
-        let result = agent.send("go", |_| {}, || None).await;
+        let mut agent = fixture.agent(unusable);
+        let result = agent.send("go", |_| {}, &mut no_messages()).await;
         assert!(matches!(result, Err(AgentError::NoSummary)));
         assert_eq!(agent.session.context(), agent.session.messages());
     }
@@ -596,8 +807,8 @@ pub(crate) mod tests {
             says("note"),
             says("whole answer"),
         ]);
-        let mut agent = fixture.agent(&model);
-        let stop = agent.send("go", |_| {}, || None).await.unwrap();
+        let mut agent = fixture.agent(model);
+        let stop = agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         assert_eq!(stop, StopReason::Finished);
         let log = format!("{:?}", agent.session.messages());
         assert!(log.contains("whole answer") && !log.contains("half an ans"));
@@ -608,8 +819,8 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([cut_off(says("half"))]);
         let stop = fixture
-            .agent(&model)
-            .send("go", |_| {}, || None)
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
             .await
             .unwrap();
         assert_eq!(stop, StopReason::ResponseTooLong);
@@ -622,7 +833,7 @@ pub(crate) mod tests {
         let model = ScriptedModel::with_failures(failures.chain([Ok(says("back"))]));
         let mut delays = Vec::new();
         let stop = fixture
-            .agent(&model)
+            .agent(model)
             .send(
                 "go",
                 |event| {
@@ -630,7 +841,7 @@ pub(crate) mod tests {
                         delays.push(delay.as_secs());
                     }
                 },
-                || None,
+                &mut no_messages(),
             )
             .await
             .unwrap();
@@ -642,7 +853,10 @@ pub(crate) mod tests {
     async fn rejected_requests_are_not_retried() {
         let fixture = Fixture::new();
         let model = ScriptedModel::with_failures([Err(rejected())]);
-        let result = fixture.agent(&model).send("go", |_| {}, || None).await;
+        let result = fixture
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
+            .await;
         assert!(matches!(result, Err(AgentError::Model(_))));
         assert_eq!(model.requests.lock().unwrap().len(), 1);
     }
@@ -650,7 +864,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn output_limits_grow_with_the_window_and_are_shared_by_parallel_calls() {
         let model = ScriptedModel::new([]);
-        let mut agent = Fixture::new().agent(&model);
+        let mut agent = Fixture::new().agent(model);
         for (window, calls, expected) in [
             (200_000, 1, 60_000),
             (200_000, 2, 60_000),
@@ -668,8 +882,8 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([says("hi")]);
         fixture
-            .agent(&model)
-            .send("go", |_| {}, || None)
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
             .await
             .unwrap();
         let project = fixture.tools.project().display().to_string();
@@ -692,8 +906,8 @@ pub(crate) mod tests {
         ]);
         let long_prompt = "x".repeat(WINDOW as usize * 3);
         let stop = fixture
-            .agent(&model)
-            .send(&long_prompt, |_| {}, || None)
+            .agent(model)
+            .send(&long_prompt, |_| {}, &mut no_messages())
             .await
             .unwrap();
 
@@ -703,21 +917,109 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_report_wakes_the_parent_after_its_turn_ended() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_subagents(
+            [starts("explore"), says("waiting"), says("done")],
+            [
+                calls("edit", r#"{"path":"x","old_text":"","new_text":"x"}"#),
+                shell("sleep 0.3; touch y"),
+                says("found it"),
+            ],
+        );
+        let mut events = Vec::new();
+        let stop = fixture
+            .agent(model)
+            .send("go", |event| events.push(event), &mut no_messages())
+            .await
+            .unwrap();
+
+        assert_eq!(stop, StopReason::Finished);
+        let history = model.last_history();
+        let [
+            ..,
+            Message::Assistant { .. },
+            Message::Report { content, .. },
+        ] = history.as_slice()
+        else {
+            panic!("unexpected history {history:?}");
+        };
+        assert!(content.contains("look") && content.contains("found it"));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::SubagentFinished { problem: None, .. }))
+        );
+        for file in ["x", "y"] {
+            assert!(!fixture.tools.project().join(file).exists());
+        }
+
+        let requests = model.requests.lock().unwrap();
+        for request in requests.iter() {
+            let tools: Vec<&str> = request
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect();
+            if is_from_subagent(request) {
+                assert_eq!(tools, ["read", "shell"]);
+                assert!(matches!(&request.messages[1], Message::User { content }
+                    if content == "find it"));
+            } else {
+                assert_eq!(tools, ["read", "shell", "edit", "subagent"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_subagents_are_reported() {
+        let fixture = Fixture::new();
+        let mut two = starts("general");
+        two.tool_calls = vec![two.tool_calls[0].clone(); 2];
+        let model = ScriptedModel::with_subagents(
+            [two, says("waiting"), says("waiting"), says("done")],
+            [],
+        );
+        let mut problems = 0;
+        fixture
+            .agent(model)
+            .send(
+                "go",
+                |event| {
+                    if let Event::SubagentFinished { problem, .. } = event {
+                        problems += usize::from(problem.is_some());
+                    }
+                },
+                &mut no_messages(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(problems, 2);
+    }
+
+    #[tokio::test]
     async fn messages_sent_during_work_are_read_before_the_next_step() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([calls("unknown", "{}"), says("done"), says("really done")]);
-        let mut waiting = VecDeque::from([
-            None,
-            Some("wrong file".to_owned()),
-            Some("one more thing".to_owned()),
-        ]);
+        let (sender, mut messages) = unbounded_channel();
+        let mut later = vec!["one more thing"];
         let mut events = Vec::new();
         let stop = fixture
-            .agent(&model)
+            .agent(model)
             .send(
                 "go",
-                |event| events.push(event),
-                || waiting.pop_front().flatten(),
+                |event| {
+                    if matches!(event, Event::ToolFinished(_)) {
+                        sender.send("wrong file".into()).unwrap();
+                    }
+                    if events.contains(&Event::UserMessage("wrong file".into()))
+                        && let Some(message) = later.pop()
+                    {
+                        sender.send(message.into()).unwrap();
+                    }
+                    events.push(event);
+                },
+                &mut messages,
             )
             .await
             .unwrap();
@@ -740,8 +1042,8 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([calls("shell", r#"{"command":"#), says("sorry")]);
         fixture
-            .agent(&model)
-            .send("go", |_| {}, || None)
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
             .await
             .unwrap();
 
@@ -768,17 +1070,20 @@ pub(crate) mod tests {
             ),
             says("resumed"),
         ]);
-        let mut agent = fixture.agent(&model);
+        let mut agent = fixture.agent(model);
         let cancelled = tokio::time::timeout(
             Duration::from_millis(500),
-            agent.send("go", |_| {}, || None),
+            agent.send("go", |_| {}, &mut no_messages()),
         )
         .await;
         assert!(cancelled.is_err());
         drop(agent);
 
-        let mut resumed = fixture.agent(&model);
-        resumed.send("continue", |_| {}, || None).await.unwrap();
+        let mut resumed = fixture.agent(model);
+        resumed
+            .send("continue", |_| {}, &mut no_messages())
+            .await
+            .unwrap();
         let history = model.history(1);
         let [.., Message::Tool { content, .. }, Message::User { .. }] = history.as_slice() else {
             panic!("unexpected history {history:?}");
@@ -794,8 +1099,8 @@ pub(crate) mod tests {
         let steps = (0..200).map(|_| calls("unknown", "{}"));
         let model = ScriptedModel::new(steps.chain([says("done")]));
         let stop = fixture
-            .agent(&model)
-            .send("go", |_| {}, || None)
+            .agent(model)
+            .send("go", |_| {}, &mut no_messages())
             .await
             .unwrap();
         assert_eq!(stop, StopReason::Finished);

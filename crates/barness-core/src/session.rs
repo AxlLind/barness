@@ -37,6 +37,7 @@ struct Summary {
 
 #[derive(Debug)]
 pub struct Session {
+    path: PathBuf,
     database: Connection,
     id: i64,
     messages: Vec<Message>,
@@ -54,11 +55,16 @@ impl Session {
         let id = database.last_insert_rowid();
         Ok(Self {
             _lock: lock(path, id)?,
+            path: path.into(),
             id,
             database,
             messages: Vec::new(),
             summary: None,
         })
+    }
+
+    pub fn create_child(&self, project: &Path) -> Result<Self, SessionError> {
+        Self::create(&self.path, project, Some(self.id))
     }
 
     pub fn resume_latest(path: &Path, project: &Path) -> Result<Option<Self>, SessionError> {
@@ -98,6 +104,7 @@ impl Session {
             )
             .optional()?;
         Ok(Some(Self {
+            path: path.into(),
             database,
             id,
             messages,
@@ -189,6 +196,20 @@ impl Session {
             .collect::<Result<Vec<String>, _>>()?;
         prompts.reverse();
         Ok(prompts)
+    }
+
+    pub fn unreported_children(&self) -> Result<Vec<i64>, SessionError> {
+        let mut children = self
+            .database
+            .prepare("SELECT id FROM sessions WHERE parent_id = ?1 ORDER BY id")?
+            .query_map([self.id], |row| row.get(0))?
+            .collect::<Result<Vec<i64>, _>>()?;
+        children.retain(|child| {
+            !self.messages.iter().any(
+                |message| matches!(message, Message::Report { session, .. } if session == child),
+            )
+        });
+        Ok(children)
     }
 
     pub fn unanswered_tool_calls(&self) -> Vec<ToolCall> {
@@ -359,8 +380,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut parent = fixture.create();
         parent.append(Message::user("from me")).unwrap();
-        let mut child =
-            Session::create(&fixture.database, Path::new(PROJECT), Some(parent.id())).unwrap();
+        let mut child = parent.create_child(Path::new(PROJECT)).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         child.append(Message::user("from the parent")).unwrap();
         assert_eq!(parent.recent_prompts().unwrap(), ["from me"]);

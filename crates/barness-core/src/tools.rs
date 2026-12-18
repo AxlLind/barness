@@ -153,10 +153,7 @@ impl Tools {
             "edit" => self.edit(arguments),
             name => Err(ToolError::UnknownTool(name.into())),
         };
-        result.unwrap_or_else(|error| ToolOutput {
-            content: format!("error: {error}"),
-            is_error: true,
-        })
+        result.unwrap_or_else(failure)
     }
 
     fn read(&self, arguments: &str, max_output_bytes: usize) -> Result<ToolOutput, ToolError> {
@@ -281,7 +278,7 @@ impl Tools {
     }
 }
 
-fn spec(name: &str, description: &str, properties: Value) -> ToolSpec {
+pub(crate) fn spec(name: &str, description: &str, properties: Value) -> ToolSpec {
     let required: Vec<String> = properties
         .as_object()
         .into_iter()
@@ -299,10 +296,17 @@ fn spec(name: &str, description: &str, properties: Value) -> ToolSpec {
     }
 }
 
-fn success(content: String) -> ToolOutput {
+pub(crate) fn success(content: String) -> ToolOutput {
     ToolOutput {
         content,
         is_error: false,
+    }
+}
+
+pub(crate) fn failure(error: impl std::fmt::Display) -> ToolOutput {
+    ToolOutput {
+        content: format!("error: {error}"),
+        is_error: true,
     }
 }
 

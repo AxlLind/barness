@@ -94,14 +94,20 @@ struct Run {
     started: Instant,
     transcript: Transcript,
     queued: Option<String>,
+    subagents: usize,
 }
 
 impl Run {
     fn status(&self) -> String {
         let seconds = self.started.elapsed().as_secs();
+        let working = match self.subagents {
+            0 => format!("working {seconds}s"),
+            1 => format!("working {seconds}s, 1 subagent"),
+            count => format!("working {seconds}s, {count} subagents"),
+        };
         match &self.queued {
-            Some(message) => format!("working {seconds}s, queued: {}", printable(message)),
-            None => format!("working {seconds}s, enter to steer, ctrl-c to cancel"),
+            Some(message) => format!("{working}, queued: {}", printable(message)),
+            None => format!("{working}, enter to steer, ctrl-c to cancel"),
         }
         .replace('\n', " ")
     }
@@ -145,6 +151,7 @@ impl Screen {
                     started: Instant::now(),
                     transcript: Transcript::new(),
                     queued: None,
+                    subagents: 0,
                 });
                 let shown_prompt = format!("\n> {}\n\n", printable(&prompt));
                 self.print(vec![Piece::new(Tone::Prompt, shown_prompt)])
@@ -158,6 +165,9 @@ impl Screen {
                 };
                 if matches!(event, AgentEvent::UserMessage(_)) {
                     run.queued = None;
+                }
+                if let AgentEvent::SubagentsRunning(count) = event {
+                    run.subagents = count;
                 }
                 let pieces = run.transcript.render(&event);
                 self.print(pieces)

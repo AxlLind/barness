@@ -2,7 +2,7 @@ use std::pin::pin;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{Agent, AgentError, Event, StopReason};
+use crate::agent::{Agent, AgentError, Event, StopReason, drain};
 use crate::model::Model;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,10 +51,7 @@ impl AgentHandle {
     }
 }
 
-pub fn start<M: Model + 'static>(
-    agent: Agent<M>,
-    updates: UnboundedSender<SessionUpdate>,
-) -> AgentHandle {
+pub fn start<M: Model>(agent: Agent<M>, updates: UnboundedSender<SessionUpdate>) -> AgentHandle {
     let session = agent.session_id();
     let (commands, received) = unbounded_channel();
     tokio::spawn(serve(agent, received, move |update| {
@@ -78,10 +75,7 @@ async fn serve<M: Model>(
             let mut work = pin!(agent.send(
                 &prompt,
                 |event| report(Update::Progress(event)),
-                || {
-                    let messages = drain(&mut queued);
-                    (!messages.is_empty()).then(|| messages.join("\n\n"))
-                },
+                &mut queued,
             ));
             loop {
                 tokio::select! {
@@ -95,13 +89,10 @@ async fn serve<M: Model>(
                 }
             }
         };
+        agent.stop_subagents().await;
         let unread = drain(&mut queued);
         report(Update::Stopped { outcome, unread });
     }
-}
-
-fn drain(queued: &mut UnboundedReceiver<String>) -> Vec<String> {
-    std::iter::from_fn(|| queued.try_recv().ok()).collect()
 }
 
 impl From<Result<StopReason, AgentError>> for Outcome {
@@ -117,8 +108,8 @@ impl From<Result<StopReason, AgentError>> for Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{Fixture, ScriptedModel, calls, says};
-    use crate::model::Turn;
+    use crate::agent::tests::{Fixture, ScriptedModel, calls, says, shell, starts};
+    use crate::model::{Message, Turn};
 
     const WAIT: &str = r#"{"command":"sleep 30","timeout_seconds":60}"#;
 
@@ -127,8 +118,7 @@ mod tests {
         turns: impl IntoIterator<Item = Turn>,
         updates: &UnboundedSender<SessionUpdate>,
     ) -> AgentHandle {
-        let model = Box::leak(Box::new(ScriptedModel::new(turns)));
-        start(fixture.agent(model), updates.clone())
+        start(fixture.agent(ScriptedModel::new(turns)), updates.clone())
     }
 
     fn message(text: &str) -> Command {
@@ -193,6 +183,46 @@ mod tests {
         agent.send(message("again"));
         let (_, update) = wait_for_stop(&mut updates).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
+    }
+
+    #[tokio::test]
+    async fn a_parent_waiting_for_subagents_can_be_steered_and_cancelled() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_subagents(
+            [
+                starts("general"),
+                says("waiting"),
+                says("still waiting"),
+                says("hi"),
+            ],
+            [shell("echo started > started; sleep 5; touch too-late")],
+        );
+        let (sender, mut updates) = unbounded_channel();
+        let agent = start(fixture.agent(model), sender);
+        agent.send(message("go"));
+        wait_for_tool(&mut updates).await;
+        let started = fixture.project().join("started");
+        while !started.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        agent.send(message("how is it going?"));
+        let expected = Update::Progress(Event::UserMessage("how is it going?".into()));
+        while updates.recv().await.unwrap().update != expected {}
+        agent.send(Command::Cancel);
+        let (_, update) = wait_for_stop(&mut updates).await;
+        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
+
+        agent.send(message("again"));
+        let (_, update) = wait_for_stop(&mut updates).await;
+        assert_eq!(update, stopped(Outcome::Finished, &[]));
+        let history = model.last_history();
+        assert!(matches!(
+            history.as_slice(),
+            [.., Message::Report { content, .. }, Message::User { .. }]
+                if content.contains("stopped before")
+        ));
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(!fixture.project().join("too-late").exists());
     }
 
     #[tokio::test]

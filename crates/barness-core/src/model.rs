@@ -142,7 +142,7 @@ impl ModelError {
     }
 }
 
-pub trait Model: Send + Sync {
+pub trait Model: Clone + Send + Sync + 'static {
     fn respond(
         &self,
         request: &Request,

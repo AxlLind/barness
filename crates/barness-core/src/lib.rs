@@ -6,4 +6,5 @@ pub mod runner;
 pub mod sandbox;
 pub mod session;
 mod sse;
+mod subagent;
 pub mod tools;

@@ -65,7 +65,22 @@ impl Transcript {
                 pieces
             }
             Event::ToolFinished(output) => vec![describe_output(output)],
-            Event::ContextUsed(_) => Vec::new(),
+            Event::ContextUsed(_) | Event::SubagentsRunning(_) => Vec::new(),
+            Event::SubagentFinished {
+                session,
+                description,
+                problem,
+            } => {
+                let (tone, outcome) = match problem {
+                    Some(problem) => (Tone::Error, format!("failed: {problem}")),
+                    None => (Tone::Call, "finished".into()),
+                };
+                let text = format!("subagent {session} ({description}) {outcome}");
+                vec![
+                    self.enter(Section::Tool),
+                    Piece::new(tone, printable(&text) + "\n"),
+                ]
+            }
             Event::UserMessage(text) => vec![
                 self.enter(Section::Tool),
                 Piece::new(Tone::Prompt, format!("> {}\n", printable(text))),
@@ -155,6 +170,11 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
             Some(line) if line > 1 => vec![call(format!("read {path} from line {line}"))],
             _ => vec![call(format!("read {path}"))],
         },
+        ("subagent", _, _) => {
+            let [kind, description] =
+                ["type", "description"].map(|key| field(key).unwrap_or_default());
+            vec![call(format!("{kind} subagent: {description}"))]
+        }
         ("edit", _, Some(path)) => {
             let marked = |tone, marker, key| {
                 let lines = shortened(&field(key).unwrap_or_default())
