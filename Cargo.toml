@@ -8,10 +8,13 @@ edition = "2024"
 
 [workspace.dependencies]
 barness-core = { path = "crates/barness-core" }
+crossterm = "0.29"
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+ratatui-textarea = "0.9"
 reqwest = { version = "0.13", features = ["json"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

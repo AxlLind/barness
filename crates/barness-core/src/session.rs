@@ -10,6 +10,7 @@ use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
 const SCHEMA_VERSION: i64 = 1;
+const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
@@ -107,6 +108,23 @@ impl Session {
 
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    pub fn recent_prompts(&self) -> Result<Vec<String>, SessionError> {
+        let mut prompts = self
+            .database
+            .prepare(
+                "SELECT json_extract(message, '$.content')
+                 FROM messages JOIN sessions ON sessions.id = messages.session_id
+                 WHERE json_extract(message, '$.role') = 'user'
+                 AND sessions.project = (SELECT project FROM sessions WHERE id = ?1)
+                 ORDER BY messages.rowid DESC
+                 LIMIT ?2",
+            )?
+            .query_map([self.id, MAX_RECENT_PROMPTS], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        prompts.reverse();
+        Ok(prompts)
     }
 
     pub fn unanswered_tool_calls(&self) -> Vec<ToolCall> {
@@ -246,6 +264,19 @@ mod tests {
             fixture.resume().unwrap().messages(),
             ["one", "first"].map(Message::user)
         );
+    }
+
+    #[test]
+    fn recent_prompts_come_from_every_session_of_the_project() {
+        let fixture = Fixture::new();
+        let mut first = fixture.create();
+        first.append(Message::system("ignored")).unwrap();
+        first.append(Message::user("one")).unwrap();
+        let mut elsewhere = Session::create(&fixture.database, Path::new("/b")).unwrap();
+        elsewhere.append(Message::user("elsewhere")).unwrap();
+        let mut second = fixture.create();
+        second.append(Message::user("two")).unwrap();
+        assert_eq!(second.recent_prompts().unwrap(), ["one", "two"]);
     }
 
     #[test]

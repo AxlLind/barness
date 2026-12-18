@@ -1,0 +1,156 @@
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::style::Style;
+use ratatui_textarea::{CursorMove, TextArea};
+
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    Submit(String),
+    Interrupt,
+    Quit,
+}
+
+pub struct Input {
+    pub area: TextArea<'static>,
+    history: Vec<String>,
+    shown_entry: usize,
+}
+
+impl Input {
+    pub fn new(history: Vec<String>) -> Self {
+        Self {
+            area: text_area(""),
+            shown_entry: history.len(),
+            history,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.area.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.shown_entry = self.history.len();
+        self.area = text_area("");
+    }
+
+    pub fn handle(&mut self, event: Event, may_submit: bool) -> Option<Action> {
+        match event {
+            Event::Paste(text) => {
+                self.area
+                    .insert_str(text.replace("\r\n", "\n").replace('\r', "\n"));
+                None
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                self.handle_key(key, may_submit)
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, may_submit: bool) -> Option<Action> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let single_line = self.area.lines().len() == 1;
+        match key.code {
+            KeyCode::Char('c') if control => return Some(Action::Interrupt),
+            KeyCode::Char('d') if control && self.is_empty() => return Some(Action::Quit),
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.area.insert_newline();
+            }
+            KeyCode::Enter => {
+                let text = self.area.lines().join("\n");
+                if may_submit && !text.trim().is_empty() {
+                    self.history.push(text.clone());
+                    self.clear();
+                    return Some(Action::Submit(text));
+                }
+            }
+            KeyCode::Up if single_line => self.show_entry(self.shown_entry.saturating_sub(1)),
+            KeyCode::Down if single_line => self.show_entry(self.shown_entry + 1),
+            _ => {
+                self.area.input(key);
+            }
+        }
+        None
+    }
+
+    fn show_entry(&mut self, entry: usize) {
+        self.shown_entry = entry.min(self.history.len());
+        self.area = text_area(self.history.get(entry).map_or("", String::as_str));
+    }
+}
+
+fn text_area(text: &str) -> TextArea<'static> {
+    let mut area = TextArea::new(text.split('\n').map(str::to_owned).collect());
+    area.set_cursor_line_style(Style::default());
+    area.move_cursor(CursorMove::Bottom);
+    area.move_cursor(CursorMove::End);
+    area
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(input: &mut Input, code: KeyCode, modifiers: KeyModifiers) -> Option<Action> {
+        input.handle(Event::Key(KeyEvent::new(code, modifiers)), true)
+    }
+
+    fn type_text(input: &mut Input, text: &str) {
+        for character in text.chars() {
+            press(input, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn enter_submits_and_clears_but_only_when_allowed() {
+        let mut input = Input::new(Vec::new());
+        assert_eq!(press(&mut input, KeyCode::Enter, KeyModifiers::NONE), None);
+        type_text(&mut input, "hi");
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(input.handle(enter, false), None);
+        assert_eq!(input.area.lines(), ["hi"]);
+        assert_eq!(
+            press(&mut input, KeyCode::Enter, KeyModifiers::NONE),
+            Some(Action::Submit("hi".into()))
+        );
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn pasted_and_alt_enter_newlines_do_not_submit() {
+        let mut input = Input::new(Vec::new());
+        assert_eq!(input.handle(Event::Paste("a\r\nb".into()), true), None);
+        press(&mut input, KeyCode::Enter, KeyModifiers::ALT);
+        type_text(&mut input, "c");
+        assert_eq!(
+            press(&mut input, KeyCode::Enter, KeyModifiers::NONE),
+            Some(Action::Submit("a\nb\nc".into()))
+        );
+    }
+
+    #[test]
+    fn arrows_walk_through_earlier_prompts() {
+        let mut input = Input::new(vec!["one".into(), "two".into()]);
+        for (code, expected) in [
+            (KeyCode::Up, "two"),
+            (KeyCode::Up, "one"),
+            (KeyCode::Up, "one"),
+            (KeyCode::Down, "two"),
+            (KeyCode::Down, ""),
+            (KeyCode::Down, ""),
+            (KeyCode::Up, "two"),
+        ] {
+            press(&mut input, code, KeyModifiers::NONE);
+            assert_eq!(input.area.lines(), [expected]);
+        }
+    }
+
+    #[test]
+    fn control_d_only_quits_an_empty_input() {
+        let mut input = Input::new(Vec::new());
+        let control_d = |input: &mut Input| press(input, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(control_d(&mut input), Some(Action::Quit));
+        type_text(&mut input, "x");
+        assert_eq!(control_d(&mut input), None);
+    }
+}

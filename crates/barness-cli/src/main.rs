@@ -1,17 +1,22 @@
+mod input;
+mod transcript;
+mod tui;
+
 use std::error::Error;
-use std::io::{Write, stdout};
+use std::io::{IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use barness_core::agent::{Agent, Event, StopReason};
-use barness_core::model::{Delta, ModelClient};
+use barness_core::agent::{Agent, AgentError, StopReason};
+use barness_core::model::ModelClient;
 use barness_core::sandbox::Sandbox;
 use barness_core::session::Session;
 use barness_core::tools::Tools;
-use tokio::io::{AsyncBufReadExt, BufReader, stdin};
+use crossterm::style::Stylize;
 use tokio::signal::ctrl_c;
 
+use transcript::{Piece, Tone, Transcript};
+
 const USAGE: &str = "usage: barness [--continue] [prompt]";
-const MAX_SHOWN_TOOL_LINES: usize = 12;
 
 struct Options {
     resume: bool,
@@ -38,82 +43,58 @@ fn is_exit_command(line: &str) -> bool {
     matches!(line.trim(), "quit" | "exit")
 }
 
-fn printable(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
-        .collect()
-}
-
-fn shortened(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let hidden = lines.len().saturating_sub(MAX_SHOWN_TOOL_LINES);
-    if hidden == 0 {
-        return lines.join("\n");
+fn problem(result: Option<Result<StopReason, AgentError>>) -> Option<String> {
+    match result {
+        Some(Ok(StopReason::Finished)) => None,
+        Some(Ok(StopReason::ResponseTooLong)) => Some("stopped: the response was cut off".into()),
+        Some(Ok(StopReason::TooManyModelCalls)) => Some("stopped: too many steps".into()),
+        Some(Err(error)) => Some(format!("error: {error}")),
+        None => Some("cancelled".into()),
     }
-    let half = MAX_SHOWN_TOOL_LINES / 2;
-    format!(
-        "{}\n... {hidden} more lines ...\n{}",
-        lines[..half].join("\n"),
-        lines[lines.len() - half..].join("\n")
-    )
 }
 
-fn render(event: Event) {
-    match event {
-        Event::Delta(Delta::Text(text)) => print!("{}", printable(&text)),
-        Event::Delta(Delta::Reasoning(text)) => print!("\x1b[2m{}\x1b[0m", printable(&text)),
-        Event::ToolStarted { name, arguments } => println!(
-            "\n\x1b[36m> {} {}\x1b[0m",
-            printable(&name),
-            printable(&arguments)
-        ),
-        Event::ToolFinished(output) => {
-            let color = if output.is_error { 31 } else { 32 };
-            let content = shortened(&printable(&output.content));
-            println!("\x1b[{color}m{content}\x1b[0m");
+fn print_plain(pieces: Vec<Piece>, with_colors: bool) {
+    for Piece { tone, text } in pieces {
+        if !with_colors {
+            print!("{text}");
+            continue;
+        }
+        match tone {
+            Tone::Prompt | Tone::Answer => print!("{text}"),
+            Tone::Thinking | Tone::Output => print!("{}", text.dim()),
+            Tone::Call => print!("{}", text.cyan()),
+            Tone::Error | Tone::Removed => print!("{}", text.red()),
+            Tone::Added => print!("{}", text.green()),
         }
     }
     let _ = stdout().flush();
 }
 
-async fn send(agent: &mut Agent<ModelClient>, prompt: &str) -> bool {
+async fn run_once(agent: &mut Agent<ModelClient>, prompt: &str) -> bool {
+    let with_colors = stdout().is_terminal();
+    let mut transcript = Transcript::new();
     let result = tokio::select! {
-        result = agent.send(prompt, render) => Some(result),
+        result = agent.send(prompt, |event| {
+            print_plain(transcript.render(&event), with_colors);
+        }) => Some(result),
         _ = ctrl_c() => None,
     };
-    println!();
-    match result {
-        Some(Ok(StopReason::Finished)) => return true,
-        Some(Ok(StopReason::ResponseTooLong)) => eprintln!("stopped: the response was cut off"),
-        Some(Ok(StopReason::TooManyModelCalls)) => eprintln!("stopped: too many steps"),
-        Some(Err(error)) => eprintln!("error: {error}"),
-        None => eprintln!("cancelled"),
-    }
-    false
-}
-
-async fn converse(agent: &mut Agent<ModelClient>) -> Result<(), Box<dyn Error>> {
-    let mut lines = BufReader::new(stdin()).lines();
-    loop {
-        print!("\n\x1b[1mbarness>\x1b[0m ");
-        stdout().flush()?;
-        let line = tokio::select! {
-            line = lines.next_line() => line?,
-            _ = ctrl_c() => None,
-        };
-        match line {
-            Some(prompt) if prompt.trim().is_empty() => {}
-            Some(prompt) if is_exit_command(&prompt) => return Ok(()),
-            Some(prompt) => {
-                send(agent, &prompt).await;
-            }
-            None => return Ok(()),
+    print_plain(transcript.finish(), with_colors);
+    match problem(result) {
+        Some(problem) => {
+            eprintln!("{problem}");
+            false
         }
+        None => true,
     }
 }
 
 async fn run() -> Result<bool, Box<dyn Error>> {
     let options = parse(std::env::args().skip(1))?;
+    let interactive = options.prompt.is_empty();
+    if interactive && !(stdin().is_terminal() && stdout().is_terminal()) {
+        return Err(USAGE.into());
+    }
     let setting = |name, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
     let model = ModelClient::new(
         setting("BARNESS_BASE_URL", "http://127.0.0.1:8000/v1"),
@@ -129,13 +110,14 @@ async fn run() -> Result<bool, Box<dyn Error>> {
         Session::create(&database, tools.project())?
     };
     eprintln!("session {}", session.id());
+    let history = session.recent_prompts()?;
     let mut agent = Agent::new(model, tools, session);
 
-    if options.prompt.is_empty() {
-        converse(&mut agent).await?;
+    if interactive {
+        tui::converse(&mut agent, history).await?;
         Ok(true)
     } else {
-        Ok(send(&mut agent, &options.prompt).await)
+        Ok(run_once(&mut agent, &options.prompt).await)
     }
 }
 
@@ -169,19 +151,5 @@ mod tests {
         assert!(is_exit_command("quit"));
         assert!(is_exit_command(" exit "));
         assert!(!is_exit_command("exit code 1 means what?"));
-    }
-
-    #[test]
-    fn terminal_escape_sequences_are_removed() {
-        assert_eq!(printable("a\x1b[2J\x07\n\tå"), "a[2J\n\tå");
-    }
-
-    #[test]
-    fn long_tool_output_is_shortened_in_the_middle() {
-        let text: Vec<String> = (1..=100).map(|line| line.to_string()).collect();
-        let shown = shortened(&text.join("\n"));
-        assert!(shown.starts_with("1\n"));
-        assert!(shown.ends_with("\n100"));
-        assert!(shown.contains("88 more lines"));
     }
 }

@@ -1,0 +1,249 @@
+use barness_core::agent::Event;
+use barness_core::model::Delta;
+use barness_core::tools::ToolOutput;
+use serde_json::Value;
+
+const MAX_SHOWN_LINES: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tone {
+    Prompt,
+    Answer,
+    Thinking,
+    Call,
+    Output,
+    Error,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    pub tone: Tone,
+    pub text: String,
+}
+
+impl Piece {
+    pub fn new(tone: Tone, text: impl Into<String>) -> Self {
+        Self {
+            tone,
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    Start,
+    Reasoning,
+    Answer,
+    Tool,
+}
+
+pub struct Transcript {
+    section: Section,
+    held_whitespace: String,
+}
+
+impl Transcript {
+    pub fn new() -> Self {
+        Self {
+            section: Section::Start,
+            held_whitespace: String::new(),
+        }
+    }
+
+    pub fn render(&mut self, event: &Event) -> Vec<Piece> {
+        match event {
+            Event::Delta(Delta::Reasoning(text)) => {
+                self.stream(Section::Reasoning, Tone::Thinking, text)
+            }
+            Event::Delta(Delta::Text(text)) => self.stream(Section::Answer, Tone::Answer, text),
+            Event::ToolStarted { name, arguments } => {
+                let mut pieces = vec![self.enter(Section::Tool)];
+                pieces.extend(describe_call(name, arguments));
+                pieces
+            }
+            Event::ToolFinished(output) => vec![describe_output(output)],
+        }
+    }
+
+    pub fn finish(&mut self) -> Vec<Piece> {
+        match self.section {
+            Section::Reasoning | Section::Answer => vec![Piece::new(Tone::Answer, "\n")],
+            Section::Start | Section::Tool => Vec::new(),
+        }
+    }
+
+    fn stream(&mut self, section: Section, tone: Tone, text: &str) -> Vec<Piece> {
+        let text = printable(text);
+        let mut pieces = Vec::new();
+        let mut text = text.as_str();
+        if self.section != section {
+            text = text.trim_start();
+            if text.is_empty() {
+                return pieces;
+            }
+            pieces.push(self.enter(section));
+        }
+        let visible = text.trim_end();
+        if !visible.is_empty() {
+            let held = std::mem::take(&mut self.held_whitespace);
+            pieces.push(Piece::new(tone, held + visible));
+        }
+        self.held_whitespace.push_str(&text[visible.len()..]);
+        pieces
+    }
+
+    fn enter(&mut self, section: Section) -> Piece {
+        self.held_whitespace.clear();
+        let gap = match self.section {
+            Section::Start => "",
+            Section::Reasoning | Section::Answer => "\n\n",
+            Section::Tool => "\n",
+        };
+        self.section = section;
+        Piece::new(Tone::Answer, gap)
+    }
+}
+
+fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
+    let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
+    let field = |key: &str| parsed[key].as_str().map(printable);
+    let call = |text: String| Piece::new(Tone::Call, text + "\n");
+    match (name, field("command"), field("path")) {
+        ("shell", Some(command), _) => vec![call(format!("$ {}", shortened(&command)))],
+        ("read", _, Some(path)) => match parsed["start_line"].as_u64() {
+            Some(line) if line > 1 => vec![call(format!("read {path} from line {line}"))],
+            _ => vec![call(format!("read {path}"))],
+        },
+        ("edit", _, Some(path)) => {
+            let marked = |tone, marker, key| {
+                let lines = shortened(&field(key).unwrap_or_default())
+                    .lines()
+                    .map(|line| format!("{marker} {line}\n"))
+                    .collect::<String>();
+                Piece::new(tone, lines)
+            };
+            vec![
+                call(format!("edit {path}")),
+                marked(Tone::Removed, '-', "old_text"),
+                marked(Tone::Added, '+', "new_text"),
+            ]
+        }
+        _ => vec![call(format!(
+            "{} {}",
+            printable(name),
+            printable(arguments)
+        ))],
+    }
+}
+
+fn describe_output(output: &ToolOutput) -> Piece {
+    let tone = if output.is_error {
+        Tone::Error
+    } else {
+        Tone::Output
+    };
+    Piece::new(tone, shortened(&printable(&output.content)) + "\n")
+}
+
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect()
+}
+
+fn shortened(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= MAX_SHOWN_LINES {
+        return lines.join("\n");
+    }
+    let half = MAX_SHOWN_LINES / 2;
+    format!(
+        "{}\n... {} more lines ...\n{}",
+        lines[..half].join("\n"),
+        lines.len() - 2 * half,
+        lines[lines.len() - half..].join("\n")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn joined(pieces: &[Piece]) -> String {
+        pieces.iter().map(|piece| piece.text.as_str()).collect()
+    }
+
+    fn reasoning(text: &str) -> Event {
+        Event::Delta(Delta::Reasoning(text.into()))
+    }
+
+    fn answer(text: &str) -> Event {
+        Event::Delta(Delta::Text(text.into()))
+    }
+
+    #[test]
+    fn sections_are_separated_by_exactly_one_blank_line() {
+        let mut transcript = Transcript::new();
+        let mut pieces = Vec::new();
+        for event in [
+            reasoning("\nhm"),
+            reasoning("m\n\n"),
+            reasoning("ok\n"),
+            answer("\n\n"),
+            answer("Hi"),
+            answer(" there\n\n"),
+            Event::ToolStarted {
+                name: "shell".into(),
+                arguments: r#"{"command":"ls"}"#.into(),
+            },
+            Event::ToolFinished(ToolOutput {
+                content: "a.txt\n[exit code 0]".into(),
+                is_error: false,
+            }),
+            answer("\nDone.\n"),
+        ] {
+            pieces.extend(transcript.render(&event));
+        }
+        pieces.extend(transcript.finish());
+        assert_eq!(
+            joined(&pieces),
+            "hmm\n\nok\n\nHi there\n\n$ ls\na.txt\n[exit code 0]\n\nDone.\n"
+        );
+    }
+
+    #[test]
+    fn tool_calls_are_shown_without_json() {
+        let edit = r#"{"path":"a.rs","old_text":"one\ntwo","new_text":"three"}"#;
+        for (name, arguments, expected) in [
+            ("read", r#"{"path":"a.rs","start_line":1}"#, "read a.rs\n"),
+            (
+                "read",
+                r#"{"path":"a.rs","start_line":9}"#,
+                "read a.rs from line 9\n",
+            ),
+            ("edit", edit, "edit a.rs\n- one\n- two\n+ three\n"),
+            ("shell", "{broken", "shell {broken\n"),
+        ] {
+            assert_eq!(joined(&describe_call(name, arguments)), expected);
+        }
+    }
+
+    #[test]
+    fn terminal_escape_sequences_are_removed() {
+        assert_eq!(printable("a\x1b[2J\x07\n\tå"), "a[2J\n\tå");
+        let call = describe_call("shell", r#"{"command":"echo \u001b[2J"}"#);
+        assert_eq!(joined(&call), "$ echo [2J\n");
+    }
+
+    #[test]
+    fn long_text_is_shortened_in_the_middle() {
+        let text: Vec<String> = (1..=100).map(|line| line.to_string()).collect();
+        let shown = shortened(&text.join("\n"));
+        assert!(shown.starts_with("1\n"));
+        assert!(shown.ends_with("\n100"));
+        assert!(shown.contains("88 more lines"));
+    }
+}

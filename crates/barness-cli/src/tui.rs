@@ -1,0 +1,236 @@
+use std::io::{self, stdout};
+use std::pin::pin;
+use std::time::{Duration, Instant};
+
+use barness_core::agent::{Agent, Model};
+use crossterm::cursor::{MoveTo, Show};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::execute;
+use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Widget, Wrap};
+use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::MissedTickBehavior;
+
+use crate::input::{Action, Input};
+use crate::transcript::{Piece, Tone, Transcript, printable};
+use crate::{is_exit_command, problem};
+
+const VIEWPORT_HEIGHT: u16 = 5;
+const MAX_INPUT_HEIGHT: u16 = 3;
+const KEY_INTERVAL: Duration = Duration::from_millis(20);
+const TAB: &str = "    ";
+
+pub async fn converse<M: Model>(agent: &mut Agent<M>, history: Vec<String>) -> io::Result<()> {
+    let mut screen = Screen::open(Input::new(history))?;
+    loop {
+        screen.draw("enter to send, alt-enter for a new line, ctrl-d to quit")?;
+        match screen.input.handle(event::read()?, true) {
+            Some(Action::Submit(prompt)) if is_exit_command(&prompt) => return Ok(()),
+            Some(Action::Submit(prompt)) => screen.run(agent, &prompt).await?,
+            Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
+            Some(Action::Interrupt | Action::Quit) => return Ok(()),
+            None => {}
+        }
+    }
+}
+
+fn waiting_event() -> io::Result<Option<Event>> {
+    if event::poll(Duration::ZERO)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+struct Screen {
+    terminal: DefaultTerminal,
+    input: Input,
+    unfinished_line: Line<'static>,
+}
+
+impl Screen {
+    fn open(input: Input) -> io::Result<Self> {
+        enable_raw_mode()?;
+        let terminal = Terminal::with_options(
+            CrosstermBackend::new(stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(VIEWPORT_HEIGHT),
+            },
+        )
+        .inspect_err(|_| {
+            let _ = disable_raw_mode();
+        })?;
+        let screen = Self {
+            terminal,
+            input,
+            unfinished_line: Line::default(),
+        };
+        execute!(stdout(), EnableBracketedPaste)?;
+        Ok(screen)
+    }
+
+    async fn run<M: Model>(&mut self, agent: &mut Agent<M>, prompt: &str) -> io::Result<()> {
+        let shown_prompt = format!("\n> {}\n\n", printable(prompt));
+        self.print(vec![Piece::new(Tone::Prompt, shown_prompt)])?;
+
+        let started = Instant::now();
+        let mut transcript = Transcript::new();
+        let mut clock = tokio::time::interval(KEY_INTERVAL);
+        clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let (sender, mut progress) = unbounded_channel();
+        let result = {
+            let mut work = pin!(agent.send(prompt, |event| {
+                let _ = sender.send(event);
+            }));
+            'working: loop {
+                tokio::select! {
+                    result = &mut work => break Some(result),
+                    _ = clock.tick() => {}
+                }
+                while let Some(event) = waiting_event()? {
+                    if self.input.handle(event, false) == Some(Action::Interrupt) {
+                        break 'working None;
+                    }
+                }
+                while let Ok(event) = progress.try_recv() {
+                    self.print(transcript.render(&event))?;
+                }
+                let seconds = started.elapsed().as_secs();
+                self.draw(&format!("working {seconds}s, ctrl-c to cancel"))?;
+            }
+        };
+        while let Ok(event) = progress.try_recv() {
+            self.print(transcript.render(&event))?;
+        }
+        self.print(transcript.finish())?;
+        match problem(result) {
+            Some(problem) => self.print(vec![Piece::new(Tone::Error, problem + "\n")]),
+            None => Ok(()),
+        }
+    }
+
+    fn print(&mut self, pieces: Vec<Piece>) -> io::Result<()> {
+        for Piece { tone, text } in pieces {
+            for (index, part) in text.replace('\t', TAB).split('\n').enumerate() {
+                if index > 0 {
+                    let line = std::mem::take(&mut self.unfinished_line);
+                    self.print_line(line)?;
+                }
+                append(&mut self.unfinished_line, part, style(tone));
+            }
+        }
+        Ok(())
+    }
+
+    fn print_line(&mut self, line: Line<'static>) -> io::Result<()> {
+        let paragraph = wrapped(line);
+        let height = paragraph.line_count(self.terminal.size()?.width).max(1);
+        self.terminal
+            .insert_before(u16::try_from(height).unwrap_or(u16::MAX), |buffer| {
+                paragraph.render(buffer.area, buffer);
+            })
+    }
+
+    fn draw(&mut self, status: &str) -> io::Result<()> {
+        let Self {
+            terminal,
+            input,
+            unfinished_line,
+        } = self;
+        terminal.draw(|frame| draw(frame, input, unfinished_line, status))?;
+        Ok(())
+    }
+}
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let top = self.terminal.get_frame().area().y;
+        let _ = execute!(
+            stdout(),
+            MoveTo(0, top),
+            Clear(ClearType::FromCursorDown),
+            DisableBracketedPaste,
+            Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+fn draw(frame: &mut Frame, input: &Input, unfinished_line: &Line<'static>, status: &str) {
+    let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
+    let [streaming, status_row, input_row] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(input_height),
+    ])
+    .areas(frame.area());
+    let [marker, text] =
+        Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)]).areas(input_row);
+
+    let paragraph = wrapped(unfinished_line.clone());
+    let hidden = paragraph
+        .line_count(streaming.width)
+        .saturating_sub(streaming.height.into());
+    let offset = (u16::try_from(hidden).unwrap_or(u16::MAX), 0);
+    frame.render_widget(paragraph.scroll(offset), streaming);
+    frame.render_widget(Line::from(status).dim(), status_row);
+    frame.render_widget(Line::from("> ").bold(), marker);
+    frame.render_widget(&input.area, text);
+}
+
+fn wrapped(line: Line<'static>) -> Paragraph<'static> {
+    Paragraph::new(line).wrap(Wrap { trim: false })
+}
+
+fn append(line: &mut Line<'static>, text: &str, style: Style) {
+    match line.spans.last_mut() {
+        _ if text.is_empty() => {}
+        Some(last) if last.style == style => last.content.to_mut().push_str(text),
+        _ => line.spans.push(Span::styled(text.to_owned(), style)),
+    }
+}
+
+fn style(tone: Tone) -> Style {
+    let plain = Style::default();
+    match tone {
+        Tone::Prompt => plain.bold(),
+        Tone::Answer => plain,
+        Tone::Thinking | Tone::Output => plain.dim(),
+        Tone::Call => plain.fg(Color::Cyan),
+        Tone::Error | Tone::Removed => plain.fg(Color::Red),
+        Tone::Added => plain.fg(Color::Green),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn the_end_of_a_long_streaming_line_stays_visible_above_the_input() {
+        let mut terminal = Terminal::new(TestBackend::new(20, VIEWPORT_HEIGHT)).unwrap();
+        let mut line = Line::default();
+        for word in 1..=60 {
+            append(&mut line, &format!("w{word} "), style(Tone::Answer));
+        }
+        assert_eq!(line.spans.len(), 1);
+        let input = Input::new(Vec::new());
+        terminal
+            .draw(|frame| draw(frame, &input, &line, "working"))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..VIEWPORT_HEIGHT)
+            .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows[..3].concat().contains("w60"), "{rows:?}");
+        assert!(rows[3].starts_with("working"));
+        assert!(rows[4].starts_with("> "));
+    }
+}
