@@ -1,12 +1,10 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use barness_core::config::{Config, ModelConfig};
-use barness_core::model::{
-    Delta, Message, Model, ModelClient, ModelError, Request, ToolSpec, Turn,
-};
-use barness_core::sandbox::Access;
-use barness_core::tools::Tools;
+use crate::config::{Config, ModelConfig};
+use crate::model::{Delta, Message, Model, ModelClient, ModelError, Request, ToolSpec, Turn};
+use crate::sandbox::Access;
+use crate::tools::Tools;
 use serde_json::Value;
 
 fn client() -> ModelClient {

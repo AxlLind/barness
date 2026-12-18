@@ -208,19 +208,20 @@ impl Session {
         &self.messages
     }
 
-    pub fn recent_prompts(&self) -> Result<Vec<String>, SessionError> {
-        let mut prompts = self
-            .database
+    pub fn recent_prompts(path: &Path, project: &Path) -> Result<Vec<String>, SessionError> {
+        let mut prompts = open(path)?
             .prepare(
                 "SELECT json_extract(message, '$.content')
                  FROM messages JOIN sessions ON sessions.id = messages.session_id
                  WHERE json_extract(message, '$.role') = 'user'
                  AND sessions.parent_id IS NULL
-                 AND sessions.project = (SELECT project FROM sessions WHERE id = ?1)
+                 AND sessions.project = ?1
                  ORDER BY messages.rowid DESC
                  LIMIT ?2",
             )?
-            .query_map([self.id, MAX_RECENT_PROMPTS], |row| row.get(0))?
+            .query_map(params![text(project)?, MAX_RECENT_PROMPTS], |row| {
+                row.get(0)
+            })?
             .collect::<Result<Vec<String>, _>>()?;
         prompts.reverse();
         Ok(prompts)
@@ -414,7 +415,10 @@ mod tests {
         elsewhere.append(Message::user("elsewhere")).unwrap();
         let mut second = fixture.create();
         second.append(Message::user("two")).unwrap();
-        assert_eq!(second.recent_prompts().unwrap(), ["one", "two"]);
+        assert_eq!(
+            Session::recent_prompts(&fixture.database, Path::new(PROJECT)).unwrap(),
+            ["one", "two"]
+        );
     }
 
     #[test]
@@ -425,7 +429,10 @@ mod tests {
         let mut child = parent.create_child(Path::new(PROJECT)).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         child.append(Message::user("from the parent")).unwrap();
-        assert_eq!(parent.recent_prompts().unwrap(), ["from me"]);
+        assert_eq!(
+            Session::recent_prompts(&fixture.database, Path::new(PROJECT)).unwrap(),
+            ["from me"]
+        );
         let expected = parent.id();
         drop((parent, child));
         assert_eq!(fixture.resume().unwrap().id(), expected);

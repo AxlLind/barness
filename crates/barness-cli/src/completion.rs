@@ -1,9 +1,8 @@
 use std::path::Path;
 
-use barness_core::session::SessionSummary;
+use barness_core::{Harness, SessionSummary};
 use ignore::WalkBuilder;
 
-use crate::conversation::Conversations;
 use crate::transcript::printable;
 
 const MAX_FILES: usize = 50_000;
@@ -45,14 +44,14 @@ pub fn last_word(typed: &str) -> &str {
 }
 
 pub struct Completer<'a> {
-    conversations: &'a Conversations,
+    harness: &'a Harness,
     files: Option<Vec<String>>,
 }
 
 impl<'a> Completer<'a> {
-    pub fn new(conversations: &'a Conversations) -> Self {
+    pub fn new(harness: &'a Harness) -> Self {
         Self {
-            conversations,
+            harness,
             files: None,
         }
     }
@@ -66,10 +65,10 @@ impl<'a> Completer<'a> {
             None => Vec::new(),
             Some(Query::Command(typed)) => matching_commands(typed),
             Some(Query::Session(typed)) => {
-                matching_sessions(&self.conversations.list().unwrap_or_default(), typed)
+                matching_sessions(&self.harness.sessions().unwrap_or_default(), typed)
             }
             Some(Query::File(typed)) => {
-                let project = self.conversations.tools.project();
+                let project = self.harness.project();
                 let files = self.files.get_or_insert_with(|| list_files(project));
                 matching_files(files, typed)
             }

@@ -1,9 +1,9 @@
+use std::error::Error;
 use std::io::{self, stdout};
 use std::time::{Duration, Instant};
 use std::{panic, thread};
 
-use barness_core::agent::Event as AgentEvent;
-use barness_core::runner::{Command, Update};
+use barness_core::{Conversation, Event as AgentEvent, Harness, Update};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::cursor::{MoveTo, MoveToColumn, Show};
 use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
@@ -14,11 +14,9 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::MissedTickBehavior;
 
 use crate::completion::Completer;
-use crate::conversation::{Choice, Conversation, Conversations};
 use crate::input::{Action, Input};
 use crate::markdown::Markdown;
 use crate::transcript::{
@@ -35,13 +33,13 @@ const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctr
 const TAB: &str = "    ";
 
 pub async fn converse(
-    conversations: &Conversations,
+    harness: &Harness,
     mut conversation: Conversation,
-) -> io::Result<()> {
-    let prompts = std::mem::take(&mut conversation.prompts);
+) -> Result<(), Box<dyn Error>> {
+    let prompts = harness.recent_prompts()?;
     leave_raw_mode_before_panic_message();
     let mut screen = Screen::open(Input::new(prompts))?;
-    let mut completer = Completer::new(conversations);
+    let mut completer = Completer::new(harness);
     screen.introduce(&conversation)?;
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -52,7 +50,15 @@ pub async fn converse(
             screen.draw()?;
         }
         is_changed = false;
-        clock.tick().await;
+        loop {
+            tokio::select! {
+                _ = clock.tick() => break,
+                update = conversation.next() => {
+                    is_changed = true;
+                    screen.show(update.ok_or(AGENT_GONE)?)?;
+                }
+            }
+        }
 
         while let Some(event) = waiting_event()? {
             is_changed = true;
@@ -64,22 +70,20 @@ pub async fn converse(
                         if let Some(run) = &mut screen.run {
                             run.queued = Some(text.clone());
                         }
-                        conversation.agent.send(Command::Message(text));
+                        conversation.send(text);
                     }
                     Some(_) if is_working => {
                         screen.input.put_back(&text);
                         screen.print_error("press ctrl-c to cancel the run first")?;
                     }
                     Some(command) => {
-                        if let Some(opened) =
-                            screen.execute(command, conversations, &conversation)?
-                        {
+                        if let Some(opened) = screen.execute(command, harness, &conversation)? {
                             conversation = opened;
                             screen.introduce(&conversation)?;
                         }
                     }
                 },
-                Some(Action::Interrupt) if is_working => conversation.agent.send(Command::Cancel),
+                Some(Action::Interrupt) if is_working => conversation.cancel(),
                 Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
                 Some(Action::Interrupt) => is_quitting = true,
                 Some(Action::Quit) => is_quitting |= !is_working,
@@ -88,18 +92,8 @@ pub async fn converse(
             let typed = screen.input.typed();
             screen.input.offer(completer.suggest(&typed));
             if is_quitting {
-                conversation.agent.send(Command::Cancel);
+                conversation.cancel();
                 break;
-            }
-        }
-        loop {
-            match conversation.updates.try_recv() {
-                Ok(update) => {
-                    is_changed = true;
-                    screen.show(update)?;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Err(io::Error::other(AGENT_GONE)),
             }
         }
         if is_quitting && screen.run.is_none() {
@@ -119,15 +113,16 @@ fn waiting_event() -> io::Result<Option<Event>> {
 #[derive(Debug, PartialEq)]
 enum SessionCommand {
     List,
-    Open(Choice),
+    New,
+    Resume(i64),
 }
 
 impl SessionCommand {
     fn parse(text: &str) -> Option<Self> {
         match text.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["/sessions" | "/resume"] => Some(Self::List),
-            ["/new"] => Some(Self::Open(Choice::New)),
-            ["/resume", number] => Some(Self::Open(Choice::Number(number.parse().ok()?))),
+            ["/new"] => Some(Self::New),
+            ["/resume", number] => Some(Self::Resume(number.parse().ok()?)),
             _ => None,
         }
     }
@@ -206,36 +201,42 @@ impl Screen {
 
     fn introduce(&mut self, conversation: &Conversation) -> io::Result<()> {
         self.usage.clear();
-        let title = format!("session {}\n", conversation.agent.session());
+        let title = format!("session {}\n", conversation.session());
         self.print(vec![Piece::new(Tone::Output, title)])?;
-        self.print(replay(&conversation.earlier))
+        self.print(replay(conversation.history()))
     }
 
     fn execute(
         &mut self,
         command: SessionCommand,
-        conversations: &Conversations,
+        harness: &Harness,
         current: &Conversation,
     ) -> io::Result<Option<Conversation>> {
-        let problem = match command {
-            SessionCommand::List => match conversations.list() {
-                Ok(sessions) => {
-                    let list = describe_sessions(&sessions) + "\n/resume <number> opens one\n";
-                    self.print(vec![Piece::new(Tone::Output, list)])?;
-                    return Ok(None);
+        let opened = match command {
+            SessionCommand::List => {
+                match harness.sessions() {
+                    Ok(sessions) => {
+                        let list = describe_sessions(&sessions) + "\n/resume <number> opens one\n";
+                        self.print(vec![Piece::new(Tone::Output, list)])?;
+                    }
+                    Err(error) => self.print_error(&error.to_string())?,
                 }
-                Err(error) => error.to_string(),
-            },
-            SessionCommand::Open(Choice::Number(id)) if id == current.agent.session() => {
-                "you are already in this session".into()
+                return Ok(None);
             }
-            SessionCommand::Open(choice) => match conversations.open(choice) {
-                Ok(opened) => return Ok(Some(opened)),
-                Err(error) => error.to_string(),
-            },
+            SessionCommand::Resume(number) if number == current.session() => {
+                self.print_error("you are already in this session")?;
+                return Ok(None);
+            }
+            SessionCommand::Resume(number) => harness.resume(number),
+            SessionCommand::New => harness.start(),
         };
-        self.print_error(&problem)?;
-        Ok(None)
+        match opened {
+            Ok(opened) => Ok(Some(opened)),
+            Err(error) => {
+                self.print_error(&error.to_string())?;
+                Ok(None)
+            }
+        }
     }
 
     fn print_error(&mut self, problem: &str) -> io::Result<()> {
@@ -440,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             SessionCommand::parse("/resume 12"),
-            Some(SessionCommand::Open(Choice::Number(12)))
+            Some(SessionCommand::Resume(12))
         );
         for prompt in ["/etc/passwd", "/new idea: use threads", "/resume it", "new"] {
             assert_eq!(SessionCommand::parse(prompt), None);

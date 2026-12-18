@@ -125,6 +125,10 @@ impl<M: Model> Agent<M> {
         self.session.id()
     }
 
+    pub fn history(&self) -> &[Message] {
+        self.session.messages()
+    }
+
     pub async fn send(
         &mut self,
         prompt: &str,
@@ -660,8 +664,12 @@ pub(crate) mod tests {
             self.tools.project()
         }
 
+        pub(crate) fn database(&self) -> std::path::PathBuf {
+            self.root.path().join("data/barness.db")
+        }
+
         pub(crate) fn agent(&self, model: &'static ScriptedModel) -> Agent<&'static ScriptedModel> {
-            let database = self.root.path().join("data/barness.db");
+            let database = self.database();
             let project = self.tools.project();
             let session = match Session::list(&database, project).unwrap().first() {
                 Some(latest) => Session::resume(&database, project, latest.id).unwrap(),
@@ -1008,7 +1016,10 @@ pub(crate) mod tests {
                 Message::Assistant { .. }
             ]
         ));
-        assert_eq!(agent.session.recent_prompts().unwrap(), ["go"]);
+        assert_eq!(
+            Session::recent_prompts(&fixture.database(), fixture.project()).unwrap(),
+            ["go"]
+        );
     }
 
     #[tokio::test]

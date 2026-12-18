@@ -1,17 +1,14 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
-use barness_core::agent::{ContextUsage, Event};
-use barness_core::model::{Delta, Message};
-use barness_core::session::SessionSummary;
-use barness_core::tools::ToolOutput;
+use barness_core::{ContextUsage, Delta, Event, SessionSummary, ToolOutput};
 use serde_json::Value;
 
 const SUCCESS: &str = "[exit code 0]";
 const MAX_SHOWN_LINES: usize = 12;
 const MAX_LISTED_SESSIONS: usize = 20;
 const MAX_PROMPT_PREVIEW: usize = 60;
-const MAX_REPLAYED_MESSAGES: usize = 50;
+const MAX_REPLAYED_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tone {
@@ -209,54 +206,31 @@ fn describe_age(age: Duration) -> String {
     }
 }
 
-pub fn replay(messages: &[Message]) -> Vec<Piece> {
-    let skipped = messages.len().saturating_sub(MAX_REPLAYED_MESSAGES);
-    let is_result = |message: &&Message| matches!(message, Message::Tool { .. });
-    let shown = messages[skipped..].iter().skip_while(is_result);
+pub fn replay(events: &[Event]) -> Vec<Piece> {
+    let shown = last_events(events, MAX_REPLAYED_EVENTS);
     let mut transcript = Transcript::new();
     let mut pieces = Vec::new();
-    if skipped > 0 {
+    if shown.len() < events.len() {
         let note = "earlier messages are not shown\n";
         pieces.push(Piece::new(Tone::Output, note));
     }
-    for message in shown {
-        for event in events_of(message) {
-            pieces.extend(transcript.render(&event));
-        }
+    for event in shown {
+        pieces.extend(transcript.render(event));
     }
     pieces.extend(transcript.finish());
     pieces
 }
 
-fn events_of(message: &Message) -> Vec<Event> {
-    match message {
-        Message::System { .. } => Vec::new(),
-        Message::User { content } => vec![Event::UserMessage(content.clone())],
-        Message::Assistant {
-            content,
-            tool_calls,
-            ..
-        } => {
-            let calls = tool_calls.iter().map(|call| Event::ToolStarted {
-                name: call.function.name.clone(),
-                arguments: call.function.unvalidated_arguments.clone(),
-            });
-            let text = Event::Delta(Delta::Text(content.clone()));
-            std::iter::once(text).chain(calls).collect()
-        }
-        Message::Tool { content, .. } => vec![Event::ToolFinished(ToolOutput {
-            content: content.clone(),
-            is_error: false,
-        })],
-        Message::Report { session, content } => {
-            let task = content.lines().next().unwrap_or_default();
-            vec![Event::SubagentFinished {
-                session: *session,
-                description: task.trim_start_matches("Task: ").into(),
-                problem: None,
-            }]
-        }
-    }
+fn last_events(events: &[Event], count: usize) -> &[Event] {
+    let is_started = |index: usize| matches!(events[index], Event::ToolStarted { .. });
+    let separates_calls_from_results = |index: usize| {
+        matches!(events[index], Event::ToolFinished(_))
+            || (index > 0 && is_started(index) && is_started(index - 1))
+    };
+    let start = (events.len().saturating_sub(count)..events.len())
+        .find(|&index| !separates_calls_from_results(index))
+        .unwrap_or(events.len());
+    &events[start..]
 }
 
 fn compact(count: u32) -> String {
@@ -464,23 +438,39 @@ mod tests {
     }
 
     #[test]
-    fn a_resumed_conversation_is_shown_again_without_its_oldest_messages() {
-        let mut messages = vec![Message::system("hidden")];
-        for number in 0..MAX_REPLAYED_MESSAGES {
-            messages.push(Message::user(format!("prompt {number}")));
-        }
-        messages.push(Message::Report {
-            session: 7,
-            content: "Task: look\n\nfound".into(),
-        });
-        let text: String = replay(&messages)
-            .into_iter()
-            .map(|piece| piece.text)
+    fn a_long_conversation_is_shown_again_without_its_oldest_events() {
+        let events: Vec<Event> = (0..=MAX_REPLAYED_EVENTS)
+            .map(|number| Event::UserMessage(format!("prompt {number}")))
             .collect();
+        let text = joined(&replay(&events));
         assert!(text.starts_with("earlier messages are not shown"));
-        assert!(!text.contains("hidden") && !text.contains("> prompt 0\n"));
-        assert!(text.contains("> prompt 49\n"));
-        assert!(text.ends_with("subagent 7 (look) finished\n"));
+        assert!(!text.contains("> prompt 0\n") && text.contains("> prompt 1\n"));
+        assert!(!joined(&replay(&events[1..])).contains("not shown"));
+    }
+
+    #[test]
+    fn replaying_never_starts_between_calls_and_their_results() {
+        let started = || Event::ToolStarted {
+            name: "shell".into(),
+            arguments: "{}".into(),
+        };
+        let finished = || {
+            Event::ToolFinished(ToolOutput {
+                content: "x".into(),
+                is_error: false,
+            })
+        };
+        let events = [
+            started(),
+            started(),
+            finished(),
+            finished(),
+            started(),
+            finished(),
+        ];
+        for (count, expected) in [(6, 6), (5, 2), (4, 2), (3, 2), (2, 2), (1, 0)] {
+            assert_eq!(last_events(&events, count).len(), expected, "{count}");
+        }
     }
 
     #[test]

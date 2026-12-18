@@ -14,7 +14,7 @@ This is the most important rule in this repository. Never write code comments in
 
 ## Layout
 
-- `crates/barness-core`: agent loop, runner that gives each agent its own task, subagents, model client, tools, sandbox, and SQLite session store. It must not depend on any user interface.
+- `crates/barness-core`: agent loop, subagents, model client, tools, sandbox, and SQLite session store. It must not depend on any user interface. Interfaces use only what `lib.rs` exports: `Harness` finds, starts, and resumes sessions in one project, and `Conversation` is one running agent.
 - `crates/barness-cli`: the `barness` command, a thin frontend over the core.
 - `~/.config/barness/`: `config.toml` is the only configuration, defined in `config.rs`, and `AGENTS.md` holds the user's instructions for every project. Nothing specific to one language or toolchain belongs in the code.
 - `scripts/vllm.sh`: starts and stops the local test model.
@@ -46,7 +46,7 @@ cargo test --workspace
 With the local model running:
 
 ```bash
-cargo test -p barness-core --test live -- --ignored --test-threads=1
+cargo test -p barness-core live:: -- --ignored --test-threads=1
 ```
 
 ## Local model

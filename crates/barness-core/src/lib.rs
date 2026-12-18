@@ -1,10 +1,20 @@
-pub mod agent;
+mod agent;
 mod compaction;
-pub mod config;
-pub mod model;
-pub mod runner;
-pub mod sandbox;
-pub mod session;
+mod config;
+mod conversation;
+mod harness;
+#[cfg(test)]
+mod live;
+mod model;
+mod sandbox;
+mod session;
 mod sse;
 mod subagent;
-pub mod tools;
+mod tools;
+
+pub use agent::{ContextUsage, Event};
+pub use conversation::{Conversation, Outcome, Update};
+pub use harness::{Harness, HarnessError};
+pub use model::Delta;
+pub use session::SessionSummary;
+pub use tools::ToolOutput;

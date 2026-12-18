@@ -1,5 +1,4 @@
 mod completion;
-mod conversation;
 mod input;
 mod markdown;
 mod transcript;
@@ -9,17 +8,11 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use barness_core::config::Config;
-use barness_core::model::ModelClient;
-use barness_core::runner::{AgentHandle, Command, Outcome, Update};
-use barness_core::sandbox::{Sandbox, find_project};
-use barness_core::tools::Tools;
+use barness_core::{Conversation, Harness, Outcome, Update};
 use clap::{Parser, Subcommand};
 use ratatui::backend::IntoCrossterm;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc::UnboundedReceiver;
 
-use conversation::{Choice, Conversations};
 use transcript::{Piece, Transcript, describe_sessions};
 use tui::style;
 
@@ -78,20 +71,16 @@ fn print_plain(pieces: Vec<Piece>, with_colors: bool) -> io::Result<()> {
     output.flush()
 }
 
-async fn run_once(
-    agent: &AgentHandle,
-    updates: &mut UnboundedReceiver<Update>,
-    prompt: String,
-) -> Result<bool, Box<dyn Error>> {
+async fn run_once(mut conversation: Conversation, prompt: String) -> Result<bool, Box<dyn Error>> {
     let with_colors = stdout().is_terminal();
     let mut transcript = Transcript::new();
     let mut interrupts = signal(SignalKind::interrupt())?;
-    agent.send(Command::Message(prompt));
+    conversation.send(prompt);
     loop {
         let update = tokio::select! {
-            update = updates.recv() => update.ok_or(AGENT_GONE)?,
+            update = conversation.next() => update.ok_or(AGENT_GONE)?,
             _ = interrupts.recv() => {
-                agent.send(Command::Cancel);
+                conversation.cancel();
                 continue;
             }
         };
@@ -113,31 +102,17 @@ async fn run_once(
 async fn run() -> Result<bool, Box<dyn Error>> {
     let arguments = Arguments::parse();
     let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-    let mut config = Config::load(&home)?;
-    let start = std::env::current_dir()?.canonicalize()?;
-    let project = find_project(&start, &home.canonicalize()?);
-    if start != project {
-        config.system_prompt.push_str(&format!(
-            "\n\nThe user started you in {}, which is inside the project.\n",
-            start.display()
-        ));
-    }
-    let conversations = Conversations {
-        database: home.join(".local/share/barness/barness.db"),
-        start,
-        model: ModelClient::new(config.model)?,
-        tools: Tools::new(Sandbox::new(&project, &home, config.sandbox)?),
-        system_prompt: config.system_prompt,
-    };
+    let harness = Harness::open(&home, &std::env::current_dir()?)?;
 
     let (session, prompt) = match arguments.action {
-        None => (Choice::New, Vec::new()),
-        Some(Action::Run { prompt }) => (Choice::New, prompt),
+        None => (None, Vec::new()),
+        Some(Action::Run { prompt }) => (None, prompt),
         Some(Action::Resume { number, prompt }) => {
-            (number.map_or(Choice::Latest, Choice::Number), prompt)
+            let number = number.map_or_else(|| latest_session(&harness), Ok)?;
+            (Some(number), prompt)
         }
         Some(Action::Sessions) => {
-            writeln!(stdout(), "{}", describe_sessions(&conversations.list()?))?;
+            writeln!(stdout(), "{}", describe_sessions(&harness.sessions()?))?;
             return Ok(true);
         }
     };
@@ -147,19 +122,25 @@ async fn run() -> Result<bool, Box<dyn Error>> {
             "a conversation needs a terminal; to answer one prompt, use barness run".into(),
         );
     }
-    let mut conversation = conversations.open(session)?;
+    let conversation = match session {
+        Some(number) => harness.resume(number)?,
+        None => harness.start()?,
+    };
     if interactive {
-        tui::converse(&conversations, conversation).await?;
+        tui::converse(&harness, conversation).await?;
         Ok(true)
     } else {
-        eprintln!("session {}", conversation.agent.session());
-        run_once(
-            &conversation.agent,
-            &mut conversation.updates,
-            prompt.join(" "),
-        )
-        .await
+        eprintln!("session {}", conversation.session());
+        run_once(conversation, prompt.join(" ")).await
     }
+}
+
+fn latest_session(harness: &Harness) -> Result<i64, Box<dyn Error>> {
+    let sessions = harness.sessions()?;
+    let latest = sessions.first();
+    Ok(latest
+        .ok_or("there is no session to continue in this project")?
+        .id)
 }
 
 fn is_closed_pipe(error: &(dyn Error + 'static)) -> bool {
