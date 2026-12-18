@@ -78,12 +78,19 @@ impl Default for SandboxConfig {
 
 impl Config {
     pub fn load(home: &Path) -> Result<Self, ConfigError> {
-        let path = home.join(".config/barness/config.toml");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text, &path, home),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(ConfigError::Read { path, source }),
+        let directory = home.join(".config/barness");
+        let path = directory.join("config.toml");
+        let mut config = match read_optional(&path)? {
+            Some(text) => Self::parse(&text, &path, home)?,
+            None => Self::default(),
+        };
+        if let Some(instructions) = read_optional(&directory.join("AGENTS.md"))? {
+            config.system_prompt.push_str(&format!(
+                "\n\n<user_instructions>\nThese are the user's own rules for every project. \
+                 Follow them.\n\n{instructions}\n</user_instructions>\n"
+            ));
         }
+        Ok(config)
     }
 
     fn parse(text: &str, path: &Path, home: &Path) -> Result<Self, ConfigError> {
@@ -116,9 +123,21 @@ impl Config {
     }
 }
 
+fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Read {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse(text, Path::new("config.toml"), Path::new("/home/me"))
@@ -132,6 +151,21 @@ mod tests {
         assert_eq!(config.model.base_url, ModelConfig::default().base_url);
         let missing = tempfile::tempdir().unwrap();
         assert_eq!(Config::load(missing.path()).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn global_instructions_are_added_to_the_system_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".config/barness");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("AGENTS.md"), "use tabs").unwrap();
+        let prompt = Config::load(home.path()).unwrap().system_prompt;
+        assert!(prompt.starts_with(&Config::default().system_prompt));
+        assert!(prompt.contains("use tabs"));
+
+        fs::write(directory.join("config.toml"), "system_prompt = \"mine\"").unwrap();
+        let prompt = Config::load(home.path()).unwrap().system_prompt;
+        assert!(prompt.starts_with("mine") && prompt.contains("use tabs"));
     }
 
     #[test]
