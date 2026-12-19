@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Wrap,
@@ -11,6 +11,10 @@ use crate::table::{self, is_table_row};
 use crate::transcript::{Piece, Tone, style};
 
 const TAB: &str = "    ";
+const BANNER: [(&str, u8); 2] = [
+    ("█▄▄ ▄▀█ █▀█ █▄ █ █▀▀ █▀ █▀", 45),
+    ("█▄█ █▀█ █▀▄ █ ▀█ ██▄ ▄█ ▄█", 63),
+];
 
 enum Entry {
     Line(Line<'static>),
@@ -43,6 +47,19 @@ pub struct Page {
 }
 
 impl Page {
+    pub fn with_banner() -> Self {
+        let colored = BANNER.map(|(row, color)| Line::styled(row, Color::Indexed(color)));
+        let blank = || std::iter::once(Line::default());
+        Self {
+            entries: blank()
+                .chain(colored)
+                .chain(blank())
+                .map(Entry::Line)
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn print(&mut self, pieces: Vec<Piece>) {
         for Piece { tone, text } in pieces {
             for (index, part) in text.replace('\t', TAB).split('\n').enumerate() {

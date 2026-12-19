@@ -304,7 +304,7 @@ impl Screen {
 
     fn introduce(&mut self, conversation: Option<&Conversation>) {
         self.usage.clear();
-        self.page = Page::default();
+        self.page = Page::with_banner();
         self.last_answer = LastAnswer::default();
         self.run = None;
         self.subagents = Subagents::default();
