@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{Agent, AgentError, Event, drain};
+use crate::agent::{Agent, AgentError, Event, Input, drain};
 use crate::model::{Delta, Message, Model};
 use crate::session::{Outcome, SessionError};
 use crate::tools::ToolOutput;
@@ -13,12 +13,13 @@ use crate::tools::ToolOutput;
 enum Command {
     Message(String, Arc<()>),
     Cancel,
+    StopCommands,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Update {
     Started {
-        prompt: String,
+        prompt: Option<String>,
         at: SystemTime,
     },
     Progress(Event),
@@ -43,7 +44,8 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    pub(crate) fn start<M: Model>(agent: Agent<M>) -> Result<Self, SessionError> {
+    pub(crate) fn start<M: Model>(mut agent: Agent<M>) -> Result<Self, SessionError> {
+        agent.recover()?;
         let session = agent.session().id();
         let history = agent.session().messages();
         let history = history.iter().flat_map(events_of).collect();
@@ -88,6 +90,10 @@ impl Conversation {
         let _ = self.commands.send(Command::Cancel);
     }
 
+    pub fn stop_commands(&self) {
+        let _ = self.commands.send(Command::StopCommands);
+    }
+
     pub async fn next(&mut self) -> Option<Update> {
         self.updates.recv().await
     }
@@ -100,20 +106,46 @@ async fn serve<M: Model>(
 ) {
     let (subagent_events, mut from_subagents) = unbounded_channel();
     agent.report_subagents_to(subagent_events);
-    while let Some(command) = commands.recv().await {
-        let Command::Message(prompt, unhandled) = command else {
-            continue;
+    let stopper = agent.command_stopper();
+    loop {
+        let mut handled = Vec::new();
+        let input = tokio::select! {
+            command = commands.recv() => match command {
+                Some(Command::Message(prompt, unhandled)) => {
+                    handled.push(unhandled);
+                    Input::Message(prompt)
+                }
+                Some(Command::StopCommands) => {
+                    stopper.stop_all();
+                    continue;
+                }
+                Some(Command::Cancel) => continue,
+                None => return,
+            },
+            Some(ended) = agent.next_ended_command() => {
+                if ended.is_stopped {
+                    let mut on_event = |event| report(Update::Progress(event));
+                    match agent.receive_command(ended, &mut on_event) {
+                        Ok(()) => continue,
+                        Err(_) => return,
+                    }
+                }
+                Input::CommandEnded(ended)
+            }
         };
-        let mut handled = vec![unhandled];
+        let prompt = match &input {
+            Input::Message(prompt) => Some(prompt.clone()),
+            Input::CommandEnded(_) => None,
+        };
         report(Update::Started {
-            prompt: prompt.clone(),
+            prompt,
             at: SystemTime::now(),
         });
         let (queue, mut queued) = unbounded_channel();
         let mut unfinished_answer = String::new();
         let outcome = {
             let mut work = pin!(agent.send(
-                &prompt,
+                input,
                 |event| {
                     follow_answer(&mut unfinished_answer, &event);
                     report(Update::Progress(event));
@@ -132,18 +164,19 @@ async fn serve<M: Model>(
                             handled.push(unhandled);
                             let _ = queue.send(message);
                         }
+                        Some(Command::StopCommands) => stopper.stop_all(),
                         Some(Command::Cancel) | None => break Outcome::Cancelled,
                     }
                 }
             }
         };
-        agent.stop_subagents().await;
+        let stopped = agent.stop_work().await;
         while let Ok((session, event)) = from_subagents.try_recv() {
             report(Update::SubagentProgress { session, event });
         }
         let unread = drain(&mut queued);
-        let saved = agent
-            .keep_unfinished_answer(&unfinished_answer)
+        let saved = stopped
+            .and_then(|()| agent.keep_unfinished_answer(&unfinished_answer))
             .and_then(|()| agent.session().finish_run(&outcome));
         let outcome = match saved {
             Ok(()) => outcome,
@@ -191,6 +224,13 @@ fn events_of(message: &Message) -> Vec<Event> {
             content: content.clone(),
             is_error: false,
         })],
+        Message::CommandEnded { command, content } => vec![Event::CommandEnded {
+            command: *command,
+            output: ToolOutput {
+                content: content.clone(),
+                is_error: false,
+            },
+        }],
         Message::Report { session, content } => {
             let task = content.lines().next().unwrap_or_default();
             vec![Event::SubagentFinished {
@@ -209,7 +249,7 @@ mod tests {
     use crate::model::Turn;
     use std::time::Duration;
 
-    const WAIT: &str = r#"{"command":"sleep 30","timeout_seconds":60}"#;
+    const WAIT: &str = r#"{"command":"sleep 30","background":false}"#;
 
     fn start(fixture: &Fixture, turns: impl IntoIterator<Item = Turn>) -> Conversation {
         Conversation::start(fixture.agent(ScriptedModel::new(turns))).unwrap()
@@ -245,7 +285,7 @@ mod tests {
         conversation.send("hello");
         assert!(matches!(
             conversation.next().await.unwrap(),
-            Update::Started { prompt, .. } if prompt == "hello"
+            Update::Started { prompt: Some(prompt), .. } if prompt == "hello"
         ));
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
@@ -365,6 +405,89 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn background(command: &str) -> Turn {
+        calls(
+            "shell",
+            &format!(r#"{{"command":"{command}","background":true}}"#),
+        )
+    }
+
+    async fn wait_for_command(conversation: &mut Conversation) -> String {
+        loop {
+            if let Update::Progress(Event::CommandEnded { output, .. }) =
+                conversation.next().await.unwrap()
+            {
+                return output.content;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_background_command_wakes_an_idle_agent() {
+        let fixture = Fixture::new();
+        let turns = [
+            background("sleep 1; echo found"),
+            says("started"),
+            says("seen"),
+        ];
+        let mut conversation = start(&fixture, turns);
+        conversation.send("go");
+        wait_for_stop(&mut conversation).await;
+        assert!(!conversation.is_working());
+        assert!(matches!(
+            conversation.next().await.unwrap(),
+            Update::Started { prompt: None, .. }
+        ));
+        let output = wait_for_command(&mut conversation).await;
+        assert_eq!(output, "found\n[exit code 0]");
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Finished, &[]));
+    }
+
+    #[tokio::test]
+    async fn cancelling_keeps_background_commands_until_they_are_stopped() {
+        let fixture = Fixture::new();
+        let file = fixture.project().join("ticks");
+        let ticking = background("while sleep 0.1; do echo >> ticks; done");
+        let mut conversation = start(&fixture, [ticking, calls("shell", WAIT)]);
+        conversation.send("go");
+        wait_for_tool(&mut conversation).await;
+        wait_for_tool(&mut conversation).await;
+        conversation.cancel();
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
+        let ticks = || std::fs::read(&file).map_or(0, |text| text.len());
+        let before = ticks();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(ticks() > before);
+
+        conversation.stop_commands();
+        let output = wait_for_command(&mut conversation).await;
+        assert_eq!(output, "[stopped on request]");
+        let before = ticks();
+        let woken = tokio::time::timeout(Duration::from_secs(1), conversation.next());
+        assert!(woken.await.is_err());
+        assert_eq!(ticks(), before);
+    }
+
+    #[tokio::test]
+    async fn commands_lost_with_the_server_are_reported_once() {
+        let fixture = Fixture::new();
+        let mut conversation = start(&fixture, [background("sleep 60"), says("started")]);
+        conversation.send("go");
+        wait_for_stop(&mut conversation).await;
+        drop(conversation);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..2 {
+            let resumed = start(&fixture, []);
+            let lost = resumed.history().iter().filter(|event| {
+                matches!(event, Event::CommandEnded { command: 1, output }
+                    if output.content.contains("server stopped"))
+            });
+            assert_eq!(lost.count(), 1);
+        }
     }
 
     #[tokio::test]

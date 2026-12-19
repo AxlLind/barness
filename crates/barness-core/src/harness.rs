@@ -82,7 +82,7 @@ impl Harness {
     fn converse(&self, session: Session) -> Result<Conversation, HarnessError> {
         let agent = Agent::new(
             self.model.clone(),
-            self.tools.clone(),
+            self.tools.for_session(session.id()),
             session,
             self.system_prompt.clone(),
             self.tools.project_instructions(&self.start)?,

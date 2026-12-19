@@ -7,16 +7,26 @@ use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::commands::{Exit, RunningCommand};
 use crate::model::{FunctionCall, ToolSpec};
-use crate::sandbox::{Access, Exit, Sandbox};
+use crate::sandbox::{Access, OUTPUT_FOLDER, Sandbox};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const FOREGROUND_WAIT: Duration = Duration::from_secs(120);
+const WAIT_FOR_EVERYTHING_STARTED: &str = "trap wait EXIT; ";
+pub(crate) const STOP: &str = "stop";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+}
+
+pub enum Started {
+    Done(ToolOutput),
+    Foreground(RunningCommand),
+    Background(RunningCommand),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -27,8 +37,8 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
     Arguments(#[from] serde_json::Error),
-    #[error("cannot open the project directory: {0}")]
-    Project(io::Error),
+    #[error("cannot open the directory: {0}")]
+    Folder(io::Error),
     #[error("{path}: {source}")]
     File { path: String, source: io::Error },
     #[error("{0} is not a regular file")]
@@ -60,7 +70,13 @@ struct ReadArguments {
 #[serde(deny_unknown_fields)]
 struct ShellArguments {
     command: String,
-    timeout_seconds: u64,
+    background: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopArguments {
+    pub(crate) command: u64,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +95,10 @@ pub struct Tools {
 impl Tools {
     pub fn new(sandbox: Sandbox) -> Self {
         Self { sandbox }
+    }
+
+    pub fn for_session(&self, session: i64) -> Self {
+        Self::new(self.sandbox.for_session(session))
     }
 
     pub fn read_only(&self) -> Self {
@@ -131,16 +151,28 @@ impl Tools {
             spec(
                 "shell",
                 &format!(
-                    "Run a bash command in the project directory. It is stopped after \
-                     timeout_seconds, so allow enough time for slow commands such as builds \
-                     and little for quick ones. {persistence} \
+                    "Run a bash command in the project directory. Set background to true for \
+                     servers, listeners, fuzzers, and other work you do not need to wait for. \
+                     You get its number at once, and a message when it ends, even if you have \
+                     finished your turn by then, so do not poll. Any command still running after \
+                     {} seconds also continues in the background. A command ends when everything \
+                     it started has ended, so starting something with & does not free you from \
+                     waiting for it. Long output is cut in the middle and saved in full in \
+                     {OUTPUT_FOLDER}, which you can read and search. {persistence} \
                      Make independent tool calls in the same answer: they all run at the same \
-                     time. When a call depends on another, wait for that result first."
+                     time. When a call depends on another, wait for that result first.",
+                    FOREGROUND_WAIT.as_secs()
                 ),
                 json!({
                     "command": text(),
-                    "timeout_seconds": { "type": "integer", "minimum": 1 },
+                    "background": { "type": "boolean" },
                 }),
+            ),
+            spec(
+                STOP,
+                "Stop a command that runs in the background. Before you finish, stop those that \
+                 nobody needs any more.",
+                json!({ "command": { "type": "integer" } }),
             ),
         ];
         if access == Access::Full {
@@ -154,21 +186,24 @@ impl Tools {
         specs
     }
 
-    pub async fn run(&self, call: &FunctionCall, max_output_bytes: usize) -> ToolOutput {
+    pub fn start(&self, call: &FunctionCall, max_output_bytes: usize) -> Started {
         let arguments = &call.unvalidated_arguments;
         let result = match call.name.as_str() {
-            "read" => self.read(arguments, max_output_bytes),
-            "shell" => self.shell(arguments, max_output_bytes).await,
+            "shell" => self.shell(arguments, max_output_bytes),
+            "read" => self.read(arguments, max_output_bytes).map(Started::Done),
             "edit" if self.access() == Access::ReadOnly => Err(ToolError::ReadOnly),
-            "edit" => self.edit(arguments),
+            "edit" => self.edit(arguments).map(Started::Done),
             name => Err(ToolError::UnknownTool(name.into())),
         };
-        result.unwrap_or_else(failure)
+        result.unwrap_or_else(|error| Started::Done(failure(error)))
     }
 
     fn read(&self, arguments: &str, max_output_bytes: usize) -> Result<ToolOutput, ToolError> {
         let ReadArguments { path, start_line } = serde_json::from_str(arguments)?;
-        let text = self.read_text(&path)?;
+        let text = match Path::new(&path).strip_prefix(OUTPUT_FOLDER) {
+            Ok(file) => read_text_in(&open(self.sandbox.outputs())?, file, &path)?,
+            Err(_) => self.read_text(&path)?,
+        };
         let lines = text.split_inclusive('\n').count();
         let skipped = start_line.saturating_sub(1);
         if skipped > 0 && skipped >= lines {
@@ -199,34 +234,20 @@ impl Tools {
         Ok(success(content))
     }
 
-    async fn shell(
-        &self,
-        arguments: &str,
-        max_output_bytes: usize,
-    ) -> Result<ToolOutput, ToolError> {
+    fn shell(&self, arguments: &str, max_output_bytes: usize) -> Result<Started, ToolError> {
         let ShellArguments {
             command,
-            timeout_seconds,
+            background,
         } = serde_json::from_str(arguments)?;
-        let timeout = Duration::from_secs(timeout_seconds);
-        let result = self
+        let script = format!("{WAIT_FOR_EVERYTHING_STARTED}{command}");
+        let command = self
             .sandbox
-            .run(&command, timeout, max_output_bytes)
-            .await
+            .start(&script, max_output_bytes)
             .map_err(ToolError::Sandbox)?;
-        let status = match result.exit {
-            Exit::Code(code) => format!("[exit code {code}]"),
-            Exit::Signal(signal) => format!("[killed by signal {signal}]"),
-            Exit::TimedOut(limit) => format!("[stopped after {} seconds]", limit.as_secs()),
-        };
-        let mut content = result.output;
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(&status);
-        Ok(ToolOutput {
-            content,
-            is_error: result.exit != Exit::Code(0),
+        Ok(if background {
+            Started::Background(command)
+        } else {
+            Started::Foreground(command)
         })
     }
 
@@ -268,7 +289,7 @@ impl Tools {
     }
 
     fn open(&self) -> Result<Dir, ToolError> {
-        Dir::open_ambient_dir(self.project(), ambient_authority()).map_err(ToolError::Project)
+        open(self.project())
     }
 
     fn inside<'a>(&self, requested: &'a str) -> &'a Path {
@@ -277,22 +298,70 @@ impl Tools {
     }
 
     fn read_text(&self, path: &str) -> Result<String, ToolError> {
-        let failed = |source| ToolError::File {
-            path: path.into(),
-            source,
-        };
-        let project = self.open()?;
-        let file = self.inside(path);
-        let metadata = project.metadata(file).map_err(failed)?;
-        if !metadata.is_file() {
-            return Err(ToolError::NotAFile(path.into()));
-        }
-        if metadata.len() > MAX_FILE_BYTES {
-            return Err(ToolError::TooLarge(path.into()));
-        }
-        String::from_utf8(project.read(file).map_err(failed)?)
-            .map_err(|_| ToolError::Binary(path.into()))
+        read_text_in(&self.open()?, self.inside(path), path)
     }
+}
+
+fn open(folder: &Path) -> Result<Dir, ToolError> {
+    Dir::open_ambient_dir(folder, ambient_authority()).map_err(ToolError::Folder)
+}
+
+fn read_text_in(folder: &Dir, file: &Path, path: &str) -> Result<String, ToolError> {
+    let failed = |source| ToolError::File {
+        path: path.into(),
+        source,
+    };
+    let metadata = folder.metadata(file).map_err(failed)?;
+    if !metadata.is_file() {
+        return Err(ToolError::NotAFile(path.into()));
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(ToolError::TooLarge(path.into()));
+    }
+    String::from_utf8(folder.read(file).map_err(failed)?)
+        .map_err(|_| ToolError::Binary(path.into()))
+}
+
+pub(crate) async fn wait_in_foreground(
+    mut command: RunningCommand,
+) -> (ToolOutput, Option<RunningCommand>) {
+    match tokio::time::timeout(FOREGROUND_WAIT, command.wait()).await {
+        Ok(exit) => {
+            let output = command_result(&command, &exit);
+            command.remove_file_if_all_was_shown();
+            (output, None)
+        }
+        Err(_) => (still_running(&command), Some(command)),
+    }
+}
+
+pub(crate) fn still_running(command: &RunningCommand) -> ToolOutput {
+    let status = format!(
+        "[running as background command {}; its output goes to {}]",
+        command.number,
+        command.output_path()
+    );
+    success(with_status(command.shown_output(), &status))
+}
+
+pub(crate) fn command_result(command: &RunningCommand, exit: &io::Result<Exit>) -> ToolOutput {
+    let status = match exit {
+        Ok(Exit::Code(code)) => format!("[exit code {code}]"),
+        Ok(Exit::Signal(signal)) => format!("[killed by signal {signal}]"),
+        Ok(Exit::Stopped) => "[stopped on request]".into(),
+        Err(error) => format!("[lost track of the command: {error}]"),
+    };
+    ToolOutput {
+        content: with_status(command.shown_output(), &status),
+        is_error: !matches!(exit, Ok(Exit::Code(0) | Exit::Stopped)),
+    }
+}
+
+fn with_status(mut output: String, status: &str) -> String {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    output + status
 }
 
 pub(crate) fn spec(name: &str, description: &str, properties: Value) -> ToolSpec {
@@ -344,15 +413,15 @@ mod tests {
     }
 
     async fn call(tools: &Tools, name: &str, arguments: Value) -> ToolOutput {
-        tools
-            .run(
-                &FunctionCall {
-                    name: name.into(),
-                    unvalidated_arguments: arguments.to_string(),
-                },
-                12_000,
-            )
-            .await
+        let call = FunctionCall {
+            name: name.into(),
+            unvalidated_arguments: arguments.to_string(),
+        };
+        match tools.start(&call, 12_000) {
+            Started::Done(output) => output,
+            Started::Foreground(command) => wait_in_foreground(command).await.0,
+            Started::Background(command) => still_running(&command),
+        }
     }
 
     fn edit(path: &str, old_text: &str, new_text: &str) -> Value {
@@ -382,13 +451,13 @@ mod tests {
             .into_iter()
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(names, ["read", "shell"]);
+        assert_eq!(names, ["read", "shell", "stop"]);
 
         for arguments in [edit("a.txt", "x", "y"), edit("new.txt", "", "y")] {
             assert!(call(&tools, "edit", arguments).await.is_error);
         }
         let command = "cat a.txt; echo y > /tmp/b && cat /tmp/b; echo y > a.txt";
-        let arguments = json!({ "command": command, "timeout_seconds": 20 });
+        let arguments = json!({ "command": command, "background": false });
         let output = call(&tools, "shell", arguments).await;
         assert!(
             output.is_error && output.content.starts_with("xy\n"),
@@ -454,6 +523,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_output_can_be_read_but_not_changed_or_left() {
+        let (_root, tools) = fixture();
+        let arguments = json!({ "command": "seq 1 100000", "background": false });
+        let output = call(&tools, "shell", arguments).await;
+        assert!(output.content.contains("/output/1.txt"), "{output:?}");
+        let read = |path: &str| json!({ "path": path, "start_line": 50_000 });
+        let page = call(&tools, "read", read("/output/1.txt")).await;
+        assert!(page.content.starts_with("50000\n50001\n"), "{page:?}");
+        let outside = call(&tools, "read", read("/output/../../../../../secret")).await;
+        assert!(outside.is_error, "{outside:?}");
+        let changed = call(&tools, "edit", edit("/output/1.txt", "", "x")).await;
+        assert!(changed.is_error, "{changed:?}");
+
+        let arguments = json!({ "command": "echo short", "background": false });
+        call(&tools, "shell", arguments).await;
+        assert!(!tools.sandbox.outputs().join("2.txt").exists());
+    }
+
+    #[tokio::test]
     async fn long_files_are_read_in_pages() {
         let (_root, tools) = fixture();
         let text: String = (1..=5000).map(|line| format!("line {line}\n")).collect();
@@ -493,12 +581,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_ends_when_everything_it_started_has_ended() {
+        let (_root, tools) = fixture();
+        let command = "(sleep 0.5; echo second) & echo first; exit 3";
+        let arguments = json!({ "command": command, "background": false });
+        let output = call(&tools, "shell", arguments).await;
+        assert_eq!(output.content, "first\nsecond\n[exit code 3]");
+    }
+
+    #[tokio::test]
     async fn shell_reports_the_exit_code() {
         let (_root, tools) = fixture();
         let output = call(
             &tools,
             "shell",
-            json!({ "command": "printf hi; exit 2", "timeout_seconds": 20 }),
+            json!({ "command": "printf hi; exit 2", "background": false }),
         )
         .await;
         assert_eq!(output.content, "hi\n[exit code 2]");

@@ -151,6 +151,10 @@ impl Conversation {
         self.command(Command::Cancel).await
     }
 
+    pub async fn stop_commands(&mut self) -> Result<(), ClientError> {
+        self.command(Command::StopCommands).await
+    }
+
     async fn command(&mut self, command: Command) -> Result<(), ClientError> {
         Ok(write(&mut self.connection.writer, &command).await?)
     }

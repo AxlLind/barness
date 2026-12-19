@@ -7,11 +7,12 @@ use crate::transcript::{describe_state, prompt_preview};
 
 const MAX_FILES: usize = 50_000;
 const MAX_SUGGESTIONS: usize = 50;
-pub const COMMANDS: [(&str, &str); 4] = [
+pub const COMMANDS: [(&str, &str); 5] = [
     ("/copy", "copy the last answer"),
     ("/new", "start a new session"),
     ("/resume", "open an earlier session"),
     ("/sessions", "list the sessions of this project"),
+    ("/stop", "stop all background commands"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,13 +190,14 @@ mod tests {
         ] {
             assert_eq!(Query::parse(typed), expected, "{typed}");
         }
-        assert_eq!(texts(&matching_commands("/s")), ["/sessions"]);
+        assert_eq!(texts(&matching_commands("/se")), ["/sessions"]);
     }
 
     #[test]
     fn sessions_match_by_number_or_prompt() {
         let sessions =
             [(21, "Fix the parser"), (12, "explain\nthis")].map(|(id, prompt)| ListedSession {
+                has_commands: false,
                 summary: SessionSummary {
                     id,
                     last_outcome: None,

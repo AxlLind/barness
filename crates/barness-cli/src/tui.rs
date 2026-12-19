@@ -40,8 +40,9 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-c to leave";
 const STOP_HINT: &str = "press esc again to stop the agent";
+const NO_COMMANDS: &str = "no background commands are running";
 const OUTDATED_SERVER: &str = "the server is from an older build and will be replaced \
-                               once no agent is working";
+                               once no agent or background command is running";
 const INTERRUPTED: &str = "the last run was interrupted; tell the agent to continue";
 
 pub async fn converse(
@@ -115,6 +116,12 @@ pub async fn converse(
                     }
                     Some(SessionCommand::Copy) => screen.copy_answer()?,
                     Some(SessionCommand::List) => screen.list_sessions(client).await,
+                    Some(SessionCommand::Stop) => match &mut conversation {
+                        Some(conversation) if screen.commands > 0 => {
+                            let _ = conversation.stop_commands().await;
+                        }
+                        _ => screen.notify(NO_COMMANDS),
+                    },
                     Some(SessionCommand::New) => {
                         conversation = None;
                         screen.introduce(None);
@@ -143,9 +150,13 @@ pub async fn converse(
         }
     }
     let is_working = screen.run.is_some();
+    let commands = screen.commands;
     drop(screen);
     if is_working {
         println!("the agent keeps working");
+    }
+    if commands > 0 {
+        println!("{} still running", describe_commands(commands));
     }
     if let Some(conversation) = conversation {
         let session = conversation.joined.session;
@@ -181,6 +192,7 @@ enum SessionCommand {
     Copy,
     List,
     New,
+    Stop,
     Resume(i64),
 }
 
@@ -190,6 +202,7 @@ impl SessionCommand {
             ["/sessions" | "/resume"] => Some(Self::List),
             ["/copy"] => Some(Self::Copy),
             ["/new"] => Some(Self::New),
+            ["/stop"] => Some(Self::Stop),
             ["/resume", number] => Some(Self::Resume(number.parse().ok()?)),
             _ => None,
         }
@@ -203,7 +216,7 @@ struct Run {
 }
 
 impl Run {
-    fn status(&self, subagents: usize) -> String {
+    fn status(&self, subagents: usize, commands: usize) -> String {
         let elapsed = self.started.elapsed().unwrap_or_default();
         let seconds = elapsed.as_secs();
         let frame = elapsed.as_millis() / SPINNER_INTERVAL.as_millis();
@@ -214,11 +227,22 @@ impl Run {
             1 => format!("{working} · 1 subagent, tab to watch"),
             count => format!("{working} · {count} subagents, tab to watch"),
         };
+        let working = match commands {
+            0 => working,
+            _ => format!("{working} · {}", describe_commands(commands)),
+        };
         match &self.queued {
             Some(message) => format!("{working} · queued: {}", printable(message)),
             None => format!("{working} · enter to steer · esc esc to stop"),
         }
         .replace('\n', " ")
+    }
+}
+
+fn describe_commands(count: usize) -> String {
+    match count {
+        1 => "1 background command".into(),
+        _ => format!("{count} background commands"),
     }
 }
 
@@ -241,6 +265,7 @@ impl LastAnswer {
             }
             AgentEvent::Delta(Delta::Reasoning(_))
             | AgentEvent::ContextUsed(_)
+            | AgentEvent::CommandsRunning(_)
             | AgentEvent::SubagentStarted { .. } => {}
             _ => self.is_finished = true,
         }
@@ -277,6 +302,7 @@ struct Screen {
     notice: Option<(Instant, &'static str)>,
     run: Option<Run>,
     subagents: Subagents,
+    commands: usize,
 }
 
 impl Screen {
@@ -299,6 +325,7 @@ impl Screen {
             notice: None,
             run: None,
             subagents: Subagents::default(),
+            commands: 0,
         })
     }
 
@@ -308,6 +335,7 @@ impl Screen {
         self.last_answer = LastAnswer::default();
         self.run = None;
         self.subagents = Subagents::default();
+        self.commands = 0;
         let Some(conversation) = conversation else {
             return;
         };
@@ -442,17 +470,23 @@ impl Screen {
                     queued: None,
                 });
                 self.subagents = Subagents::default();
-                let shown_prompt = format!("\n> {}\n\n", printable(&prompt));
                 self.last_answer.is_finished = true;
-                self.page
-                    .print(vec![Piece::new(Tone::Prompt, shown_prompt)]);
+                let opening = match prompt {
+                    Some(prompt) => format!("\n> {}\n\n", printable(&prompt)),
+                    None => "\n".into(),
+                };
+                self.page.print(vec![Piece::new(Tone::Prompt, opening)]);
             }
             Update::Progress(event) => {
                 self.last_answer.follow(&event);
                 if let AgentEvent::ContextUsed(usage) = event {
                     self.usage = describe_usage(usage);
                 }
+                if let AgentEvent::CommandsRunning(count) = event {
+                    self.commands = count;
+                }
                 let Some(run) = &mut self.run else {
+                    self.page.print(replay(&[event]));
                     return;
                 };
                 if matches!(event, AgentEvent::UserMessage(_)) {
@@ -493,7 +527,11 @@ impl Screen {
         let status = match (self.notice, self.subagents.status(), &self.run) {
             (Some((_, notice)), _, _) => notice.into(),
             (None, Some(watching), _) => watching,
-            (None, None, Some(run)) => run.status(self.subagents.working()),
+            (None, None, Some(run)) => run.status(self.subagents.working(), self.commands),
+            (None, None, None) if self.commands > 0 => {
+                let commands = describe_commands(self.commands);
+                format!("{commands} running, /stop to end · enter to send · ctrl-c to leave")
+            }
             (None, None, None) => IDLE_STATUS.into(),
         };
         let Self {

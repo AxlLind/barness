@@ -279,6 +279,21 @@ impl Session {
         Ok(children)
     }
 
+    pub fn unended_commands(&self) -> Vec<u64> {
+        let mut running = Vec::new();
+        for message in &self.messages {
+            match message {
+                Message::Tool {
+                    background_command: Some(started),
+                    ..
+                } => running.push(*started),
+                Message::CommandEnded { command, .. } => running.retain(|id| id != command),
+                _ => {}
+            }
+        }
+        running
+    }
+
     pub fn unanswered_tool_calls(&self) -> Vec<ToolCall> {
         let mut answered = Vec::new();
         for message in self.messages.iter().rev() {

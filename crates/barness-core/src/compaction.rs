@@ -8,7 +8,8 @@ pub(crate) fn size(message: &Message) -> usize {
         Message::System { content }
         | Message::User { content }
         | Message::Tool { content, .. }
-        | Message::Report { content, .. } => content.len(),
+        | Message::Report { content, .. }
+        | Message::CommandEnded { content, .. } => content.len(),
         Message::Assistant {
             content,
             tool_calls,
@@ -70,6 +71,13 @@ fn transcript(messages: &[Message], limit: usize) -> String {
             Message::Tool { content, .. } => add("tool result", content, limit),
             Message::Report { session, content } => {
                 add(&format!("report from subagent {session}"), content, limit);
+            }
+            Message::CommandEnded { command, content } => {
+                add(
+                    &format!("background command {command} ended"),
+                    content,
+                    limit,
+                );
             }
             Message::Assistant {
                 content,

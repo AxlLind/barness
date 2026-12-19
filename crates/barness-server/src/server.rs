@@ -75,7 +75,7 @@ impl Server {
         let mut lines = BufReader::new(reader).lines();
         let greeting = Greeting {
             build: self.build,
-            is_working: self.open_sessions.is_any_working(),
+            is_working: self.open_sessions.is_any_busy(),
         };
         write(&mut writer, &greeting).await?;
         let Some(request) = lines.next_line().await? else {
@@ -84,7 +84,7 @@ impl Server {
         let (folder, action) = match serde_json::from_str(&request)? {
             Request::InProject { folder, action } => (folder, action),
             Request::QuitUnlessWorking => {
-                if !self.open_sessions.is_any_working() {
+                if !self.open_sessions.is_any_busy() {
                     self.quit.notify_one();
                 }
                 return Ok(());
@@ -137,6 +137,7 @@ impl Server {
             .into_iter()
             .map(|summary| ListedSession {
                 is_working: self.open_sessions.is_working(summary.id),
+                has_commands: self.open_sessions.has_commands(summary.id),
                 summary,
             })
             .collect())

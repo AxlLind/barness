@@ -1,16 +1,22 @@
+use std::io;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use futures_util::stream::FuturesOrdered;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use crate::commands::{CommandStopper, Commands, Exit, RunningCommand};
 use crate::compaction;
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
 use crate::subagent::{self, Finished, Kind, Subagents};
-use crate::tools::{ToolOutput, Tools, failure, success};
+use crate::tools::{
+    STOP, Started, StopArguments, ToolError, ToolOutput, Tools, command_result, failure,
+    still_running, success, wait_in_foreground,
+};
 
 const ASSUMED_WINDOW: u32 = 128_000;
 const MIN_BYTES_PER_TOKEN: usize = 3;
@@ -29,6 +35,7 @@ const EMPTY_ANSWER: &str = "Your last answer was empty. Continue with the work, 
 const CUT_OFF: &str = "length";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
 const UNFINISHED_ANSWER: &str = "[interrupted before this answer was finished]";
+const LOST: &str = "[killed, because the barness server stopped while it was running]";
 const NO_REPORT: &str = "The work was stopped before this report was delivered. \
                          Any changes the subagent made are still there.";
 
@@ -55,6 +62,11 @@ pub enum Event {
         arguments: String,
     },
     ToolFinished(ToolOutput),
+    CommandsRunning(usize),
+    CommandEnded {
+        command: u64,
+        output: ToolOutput,
+    },
     SubagentStarted {
         session: i64,
         description: String,
@@ -89,6 +101,23 @@ enum SubagentError {
     Session(#[from] SessionError),
 }
 
+pub struct EndedCommand {
+    number: u64,
+    output: ToolOutput,
+    pub is_stopped: bool,
+}
+
+pub enum Input {
+    Message(String),
+    CommandEnded(EndedCommand),
+}
+
+impl From<&str> for Input {
+    fn from(message: &str) -> Self {
+        Self::Message(message.into())
+    }
+}
+
 struct Measurement {
     tokens: usize,
     messages: usize,
@@ -100,8 +129,9 @@ pub struct Agent<M> {
     session: Session,
     system_prompt: String,
     project_instructions: Option<String>,
-    can_start_subagents: bool,
+    is_subagent: bool,
     subagents: Subagents,
+    commands: Commands,
     subagent_events: Option<UnboundedSender<(i64, Event)>>,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
@@ -121,8 +151,9 @@ impl<M: Model> Agent<M> {
             session,
             system_prompt,
             project_instructions,
-            can_start_subagents: true,
+            is_subagent: false,
             subagents: Subagents::default(),
+            commands: Commands::default(),
             subagent_events: None,
             context_window: None,
             measurement: None,
@@ -139,13 +170,16 @@ impl<M: Model> Agent<M> {
 
     pub async fn send(
         &mut self,
-        prompt: &str,
+        input: impl Into<Input>,
         mut on_event: impl FnMut(Event) + Send,
         inbox: &mut UnboundedReceiver<String>,
     ) -> Result<(), AgentError> {
         self.session.start_run()?;
         self.prepare_history()?;
-        self.session.append(Message::user(prompt))?;
+        match input.into() {
+            Input::Message(prompt) => self.session.append(Message::user(prompt))?,
+            Input::CommandEnded(ended) => self.receive_command(ended, &mut on_event)?,
+        }
 
         if self.context_window.is_none() {
             let mut backoff = Backoff::default();
@@ -164,18 +198,30 @@ impl<M: Model> Agent<M> {
                 self.receive_report(finished, &mut on_event)?;
                 is_finished = false;
             }
+            while self.commands.has_ended() {
+                if let Some(ended) = self.next_ended_command().await {
+                    is_finished &= ended.is_stopped;
+                    self.receive_command(ended, &mut on_event)?;
+                }
+            }
             let waiting = drain(inbox);
             if !waiting.is_empty() {
                 self.receive_message(waiting.join("\n\n"), &mut on_event)?;
                 is_finished = false;
             }
-            if is_finished && self.subagents.count() == 0 {
+            let has_subagents = self.subagents.count() > 0;
+            let has_commands = self.commands.count() > 0;
+            let must_wait = has_subagents || (self.is_subagent && has_commands);
+            if is_finished && !must_wait {
                 return Ok(());
             }
             if is_finished {
                 tokio::select! {
                     Some(finished) = self.subagents.next() => {
                         self.receive_report(finished, &mut on_event)?;
+                    }
+                    Some((command, exit)) = self.commands.next() => {
+                        self.receive_command(ended(&command, &exit), &mut on_event)?;
                     }
                     Some(message) = inbox.recv() => {
                         self.receive_message(message, &mut on_event)?;
@@ -213,7 +259,7 @@ impl<M: Model> Agent<M> {
                 continue;
             }
             let is_empty = turn.text.trim().is_empty() && turn.tool_calls.is_empty();
-            if is_empty && !is_cut_off && self.subagents.count() == 0 {
+            if is_empty && !is_cut_off && !has_subagents && !has_commands {
                 empty_answers += 1;
                 if empty_answers == MAX_EMPTY_ANSWERS {
                     return Err(AgentError::NoAnswer);
@@ -240,24 +286,44 @@ impl<M: Model> Agent<M> {
             }
             let mut running = FuturesOrdered::new();
             for call in &turn.tool_calls {
-                let mut started = None;
-                if call.function.name == subagent::TOOL && self.can_start_subagents {
-                    let result =
-                        self.start_subagent(&call.function.unvalidated_arguments, &mut on_event);
-                    started = Some(result.map_or_else(failure, success));
-                }
-                let tools = self.tools.clone();
+                let arguments = &call.function.unvalidated_arguments;
+                let started = match call.function.name.as_str() {
+                    subagent::TOOL if !self.is_subagent => {
+                        let result = self.start_subagent(arguments, &mut on_event);
+                        Started::Done(result.map_or_else(failure, success))
+                    }
+                    STOP => Started::Done(self.stop_command(arguments)),
+                    _ => self.tools.start(&call.function, max_output_bytes),
+                };
+                let step = match started {
+                    Started::Done(output) => Either::Left((output, None)),
+                    Started::Foreground(command) => Either::Right(command),
+                    Started::Background(command) => {
+                        let result = (still_running(&command), Some(command.number));
+                        self.keep_running(command, &mut on_event);
+                        Either::Left(result)
+                    }
+                };
                 running.push_back(async move {
-                    let output = match started {
-                        Some(output) => output,
-                        None => tools.run(&call.function, max_output_bytes).await,
-                    };
-                    (call, output)
+                    match step {
+                        Either::Left((output, background)) => (call, output, background, None),
+                        Either::Right(command) => {
+                            let (output, command) = wait_in_foreground(command).await;
+                            let background = command.as_ref().map(|command| command.number);
+                            (call, output, background, command)
+                        }
+                    }
                 });
             }
-            while let Some((call, output)) = running.next().await {
-                self.session
-                    .append(Message::tool_result(call, output.content.clone()))?;
+            while let Some((call, output, background_command, command)) = running.next().await {
+                if let Some(command) = command {
+                    self.keep_running(command, &mut on_event);
+                }
+                self.session.append(Message::Tool {
+                    tool_call_id: call.id.clone(),
+                    content: output.content.clone(),
+                    background_command,
+                })?;
                 on_event(Event::ToolFinished(output));
             }
         }
@@ -274,8 +340,72 @@ impl<M: Model> Agent<M> {
         })
     }
 
-    pub async fn stop_subagents(&mut self) {
+    pub async fn stop_work(&mut self) -> Result<(), SessionError> {
         self.subagents.stop().await;
+        self.answer_interrupted_calls()
+    }
+
+    pub fn recover(&mut self) -> Result<(), SessionError> {
+        self.answer_interrupted_calls()?;
+        for command in self.session.unended_commands() {
+            self.session.append(Message::CommandEnded {
+                command,
+                content: LOST.into(),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn command_stopper(&self) -> CommandStopper {
+        self.commands.stopper()
+    }
+
+    pub async fn next_ended_command(&mut self) -> Option<EndedCommand> {
+        let (command, exit) = self.commands.next().await?;
+        Some(ended(&command, &exit))
+    }
+
+    fn keep_running(&mut self, command: RunningCommand, on_event: &mut impl FnMut(Event)) {
+        self.commands.add(command);
+        on_event(Event::CommandsRunning(self.commands.count()));
+    }
+
+    fn stop_command(&self, arguments: &str) -> ToolOutput {
+        let number = match serde_json::from_str(arguments) {
+            Ok(StopArguments { command }) => command,
+            Err(error) => return failure(ToolError::Arguments(error)),
+        };
+        if self.commands.stop(number) {
+            success(format!("stopping background command {number}"))
+        } else {
+            failure(format!("background command {number} is not running"))
+        }
+    }
+
+    pub fn receive_command(
+        &mut self,
+        ended: EndedCommand,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        let EndedCommand { number, output, .. } = ended;
+        self.session.append(Message::CommandEnded {
+            command: number,
+            content: output.content.clone(),
+        })?;
+        on_event(Event::CommandsRunning(self.commands.count()));
+        on_event(Event::CommandEnded {
+            command: number,
+            output,
+        });
+        Ok(())
+    }
+
+    fn answer_interrupted_calls(&mut self) -> Result<(), SessionError> {
+        for call in self.session.unanswered_tool_calls() {
+            self.session
+                .append(Message::tool_result(&call, INTERRUPTED))?;
+        }
+        Ok(())
     }
 
     async fn complete(
@@ -290,7 +420,7 @@ impl<M: Model> Agent<M> {
             }
         };
         let (_, mut no_messages) = unbounded_channel();
-        let stop = self.send(&prompt, on_event, &mut no_messages).await;
+        let stop = self.send(prompt.as_str(), on_event, &mut no_messages).await;
         let answer = match self.session.messages().last() {
             Some(Message::Assistant { content, .. }) => content.trim(),
             _ => "",
@@ -325,7 +455,7 @@ impl<M: Model> Agent<M> {
             format!("{}\n\n{}\n", self.system_prompt, kind.instructions()),
             self.project_instructions.clone(),
         );
-        child.can_start_subagents = false;
+        child.is_subagent = true;
         child.context_window = self.context_window;
         on_event(Event::SubagentStarted {
             session: id,
@@ -341,7 +471,7 @@ impl<M: Model> Agent<M> {
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
         let mut specs = Tools::specs(self.tools.access());
-        if self.can_start_subagents {
+        if !self.is_subagent {
             specs.push(subagent::tool_spec());
         }
         specs
@@ -462,10 +592,7 @@ impl<M: Model> Agent<M> {
             }
             self.session.append(Message::system(prompt))?;
         }
-        for call in self.session.unanswered_tool_calls() {
-            self.session
-                .append(Message::tool_result(&call, INTERRUPTED))?;
-        }
+        self.answer_interrupted_calls()?;
         for session in self.session.unreported_children()? {
             self.session.append(Message::Report {
                 session,
@@ -473,6 +600,14 @@ impl<M: Model> Agent<M> {
             })?;
         }
         Ok(())
+    }
+}
+
+fn ended(command: &RunningCommand, exit: &io::Result<Exit>) -> EndedCommand {
+    EndedCommand {
+        number: command.number,
+        output: command_result(command, exit),
+        is_stopped: matches!(exit, Ok(Exit::Stopped)),
     }
 }
 
@@ -639,7 +774,7 @@ pub(crate) mod tests {
     pub(crate) fn shell(command: &str) -> Turn {
         calls(
             "shell",
-            &format!(r#"{{"command":"{command}","timeout_seconds":60}}"#),
+            &format!(r#"{{"command":"{command}","background":false}}"#),
         )
     }
 
@@ -724,13 +859,63 @@ pub(crate) mod tests {
         }
     }
 
+    fn background(command: &str) -> Turn {
+        calls(
+            "shell",
+            &format!(r#"{{"command":"{command}","background":true}}"#),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_subagent_waits_for_its_background_commands() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([
+            background("sleep 0.5; echo found; exit 3"),
+            says("waiting"),
+            says("done"),
+        ]);
+        let mut agent = fixture.agent(model);
+        agent.is_subagent = true;
+        agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
+        assert!(matches!(
+            model.last_history().as_slice(),
+            [.., Message::Tool { content: started, .. }, _, Message::CommandEnded { command: 1, content }]
+                if started.contains("background command 1") && content == "found\n[exit code 3]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_agent_can_stop_a_background_command() {
+        let fixture = Fixture::new();
+        let stop = |number| calls("stop", &format!(r#"{{"command":{number}}}"#));
+        let model = ScriptedModel::new([
+            background("echo output; sleep 2; touch late.txt"),
+            shell("sleep 0.5"),
+            stop(1),
+            stop(7),
+            shell("sleep 2"),
+            says("done"),
+        ]);
+        let mut agent = fixture.agent(model);
+        agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
+        let history = model.last_history();
+        let ended = Message::CommandEnded {
+            command: 1,
+            content: "output\n[stopped on request]".into(),
+        };
+        assert!(history.contains(&ended), "{history:?}");
+        assert!(history.iter().any(|message| matches!(message,
+            Message::Tool { content, .. } if content.contains("command 7 is not running"))));
+        assert!(!fixture.project().join("late.txt").exists());
+    }
+
     #[tokio::test]
     async fn runs_tools_until_the_model_is_finished() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([
             calls(
                 "shell",
-                r#"{"command":"echo made > made.txt","timeout_seconds":20}"#,
+                r#"{"command":"echo made > made.txt","background":false}"#,
             ),
             says("done"),
         ]);
@@ -800,11 +985,11 @@ pub(crate) mod tests {
         let model = ScriptedModel::new([
             calls(
                 "shell",
-                r#"{"command":"echo first-output","timeout_seconds":20}"#,
+                r#"{"command":"echo first-output","background":false}"#,
             ),
             nearly_full(calls(
                 "shell",
-                r#"{"command":"echo second-output","timeout_seconds":20}"#,
+                r#"{"command":"echo second-output","background":false}"#,
             )),
             says("the note"),
             says("done"),
@@ -813,7 +998,11 @@ pub(crate) mod tests {
         let mut events = Vec::new();
         fixture
             .agent(model)
-            .send(&long_prompt, |event| events.push(event), &mut no_messages())
+            .send(
+                long_prompt.as_str(),
+                |event| events.push(event),
+                &mut no_messages(),
+            )
             .await
             .unwrap();
 
@@ -959,7 +1148,7 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let full = Turn {
             prompt_tokens: WINDOW * 9 / 10,
-            ..calls("shell", r#"{"command":"echo output","timeout_seconds":20}"#)
+            ..calls("shell", r#"{"command":"echo output","background":false}"#)
         };
         let model = ScriptedModel::with_failures([
             Ok(full),
@@ -970,7 +1159,7 @@ pub(crate) mod tests {
         let long_prompt = "x".repeat(WINDOW as usize * 3);
         fixture
             .agent(model)
-            .send(&long_prompt, |_| {}, &mut no_messages())
+            .send(long_prompt.as_str(), |_| {}, &mut no_messages())
             .await
             .unwrap();
 
@@ -1023,11 +1212,11 @@ pub(crate) mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect();
             if is_from_subagent(request) {
-                assert_eq!(tools, ["read", "shell"]);
+                assert_eq!(tools, ["read", "shell", "stop"]);
                 assert!(matches!(&request.messages[1], Message::User { content }
                     if content == "find it"));
             } else {
-                assert_eq!(tools, ["read", "shell", "edit", "subagent"]);
+                assert_eq!(tools, ["read", "shell", "stop", "edit", "subagent"]);
             }
         }
     }
@@ -1188,7 +1377,7 @@ pub(crate) mod tests {
         let model = ScriptedModel::new([
             calls(
                 "shell",
-                r#"{"command":"sleep 2; touch late.txt","timeout_seconds":20}"#,
+                r#"{"command":"sleep 2; touch late.txt","background":false}"#,
             ),
             says("resumed"),
         ]);

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use barness_core::{Conversation, Harness, HarnessError, Update};
+use barness_core::{Conversation, Event, Harness, HarnessError, Update};
 use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
@@ -21,6 +21,13 @@ struct OpenSession {
     project: PathBuf,
     visits: UnboundedSender<Visit>,
     is_working: bool,
+    has_commands: bool,
+}
+
+impl OpenSession {
+    fn is_busy(&self) -> bool {
+        self.is_working || self.has_commands
+    }
 }
 
 #[derive(Clone, Default)]
@@ -37,8 +44,14 @@ impl OpenSessions {
             .is_some_and(|open| open.is_working)
     }
 
-    pub fn is_any_working(&self) -> bool {
-        self.lock().values().any(|open| open.is_working)
+    pub fn has_commands(&self, session: i64) -> bool {
+        self.lock()
+            .get(&session)
+            .is_some_and(|open| open.has_commands)
+    }
+
+    pub fn is_any_busy(&self) -> bool {
+        self.lock().values().any(OpenSession::is_busy)
     }
 
     pub fn join(
@@ -62,6 +75,7 @@ impl OpenSessions {
                     project: harness.project().into(),
                     visits: visits.clone(),
                     is_working: false,
+                    has_commands: false,
                 };
                 open_sessions.insert(conversation.session(), open);
                 let joined = joined(&conversation);
@@ -74,9 +88,9 @@ impl OpenSessions {
         Ok((visits, lines))
     }
 
-    fn set_working(&self, session: i64, is_working: bool) {
+    fn change(&self, session: i64, change: impl FnOnce(&mut OpenSession)) {
         if let Some(open) = self.lock().get_mut(&session) {
-            open.is_working = is_working;
+            change(open);
         }
     }
 
@@ -85,7 +99,7 @@ impl OpenSessions {
         let is_unused = visits.is_empty()
             && open_sessions
                 .get(&session)
-                .is_some_and(|open| !open.is_working);
+                .is_some_and(|open| !open.is_busy());
         if is_unused {
             open_sessions.remove(&session);
         }
@@ -122,9 +136,10 @@ async fn host(
                 }
                 Visit::Command(Command::Send(message)) => {
                     conversation.send(message);
-                    open_sessions.set_working(session, true);
+                    open_sessions.change(session, |open| open.is_working = true);
                 }
                 Visit::Command(Command::Cancel) => conversation.cancel(),
+                Visit::Command(Command::StopCommands) => conversation.stop_commands(),
                 Visit::Leave => clients.retain(|client| !client.is_closed()),
             },
             update = conversation.next() => {
@@ -135,9 +150,19 @@ async fn host(
                 if let Ok(line) = line(&update) {
                     clients.retain(|client| client.try_send(line.clone()).is_ok());
                 }
-                if let Update::Stopped { unread, .. } = &update {
-                    open_sessions.set_working(session, conversation.is_working());
-                    has_unseen_messages = clients.is_empty() && !unread.is_empty();
+                match &update {
+                    Update::Started { .. } => {
+                        open_sessions.change(session, |open| open.is_working = true);
+                    }
+                    Update::Stopped { unread, .. } => {
+                        let is_working = conversation.is_working();
+                        open_sessions.change(session, |open| open.is_working = is_working);
+                        has_unseen_messages = clients.is_empty() && !unread.is_empty();
+                    }
+                    Update::Progress(Event::CommandsRunning(count)) => {
+                        open_sessions.change(session, |open| open.has_commands = *count > 0);
+                    }
+                    _ => {}
                 }
                 joined.record(update);
             }

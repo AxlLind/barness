@@ -99,7 +99,17 @@ impl Transcript {
                 pieces.push(describe_output(output));
                 pieces
             }
-            Event::ContextUsed(_) | Event::SubagentStarted { .. } => Vec::new(),
+            Event::ContextUsed(_) | Event::SubagentStarted { .. } | Event::CommandsRunning(_) => {
+                Vec::new()
+            }
+            Event::CommandEnded { command, output } => vec![
+                self.enter(Section::Tool),
+                Piece::new(
+                    Tone::Call,
+                    format!("● background command {command} ended\n"),
+                ),
+                describe_output(output),
+            ],
             Event::SubagentFinished {
                 session,
                 description,
@@ -217,6 +227,7 @@ pub fn describe_sessions(sessions: &[ListedSession]) -> String {
 pub fn describe_state(session: &ListedSession) -> &'static str {
     match &session.summary.last_outcome {
         _ if session.is_working => "working",
+        _ if session.has_commands => "background",
         None => "interrupted",
         Some(Outcome::Finished) => "finished",
         Some(Outcome::Cancelled) => "stopped",
@@ -289,6 +300,7 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
             Some(line) if line > 1 => vec![call(format!("read {path} from line {line}"))],
             _ => vec![call(format!("read {path}"))],
         },
+        ("stop", _, _) => vec![call(format!("stop command {}", parsed["command"]))],
         ("subagent", _, _) => {
             let [kind, description] =
                 ["type", "description"].map(|key| field(key).unwrap_or_default());
@@ -513,6 +525,7 @@ mod tests {
     #[test]
     fn sessions_are_listed_on_one_line_each() {
         let session = |id, last_outcome, is_working| ListedSession {
+            has_commands: false,
             summary: SessionSummary {
                 id,
                 last_outcome,

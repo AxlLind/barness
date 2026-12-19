@@ -33,12 +33,14 @@ pub enum Action {
 pub enum Command {
     Send(String),
     Cancel,
+    StopCommands,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListedSession {
     pub summary: SessionSummary,
     pub is_working: bool,
+    pub has_commands: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

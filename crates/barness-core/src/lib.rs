@@ -1,4 +1,5 @@
 mod agent;
+mod commands;
 mod compaction;
 mod config;
 mod conversation;

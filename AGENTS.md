@@ -18,7 +18,7 @@ This includes doc comments, section headers, TODOs, explanatory notes, and comme
 
 ## Server
 - It runs as the systemd user unit `barness`. Use `journalctl --user --unit barness` for its output and `systemctl --user stop barness` to stop it. Close open interfaces first, since they start it again.
-- After a rebuild, the next `barness` replaces an older server once no agent is working.
+- After a rebuild, the next `barness` replaces an older server once no agent is working and no background command is running.
 - It must never listen on a network port. Agents share the network, so a port would let them out of their sandbox.
 
 ## Model independence

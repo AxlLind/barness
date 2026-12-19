@@ -29,9 +29,15 @@ pub enum Message {
     Tool {
         tool_call_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_command: Option<u64>,
     },
     Report {
         session: i64,
+        content: String,
+    },
+    CommandEnded {
+        command: u64,
         content: String,
     },
 }
@@ -53,6 +59,7 @@ impl Message {
         Self::Tool {
             tool_call_id: call.id.clone(),
             content: content.into(),
+            background_command: None,
         }
     }
 }
@@ -207,6 +214,14 @@ fn wire_message(message: &Message) -> Value {
         Message::Report { session, content } => json!(Message::user(format!(
             "Report from subagent {session}, not written by the user:\n\n{content}"
         ))),
+        Message::CommandEnded { command, content } => json!(Message::user(format!(
+            "Background command {command} ended. This was not written by the user:\n\n{content}"
+        ))),
+        Message::Tool {
+            tool_call_id,
+            content,
+            ..
+        } => json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content }),
         message => json!(message),
     }
 }

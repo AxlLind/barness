@@ -1,0 +1,241 @@
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use futures_util::future::select_all;
+use rustix::process::{Pid, Signal, kill_process_group};
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe::Receiver;
+use tokio::process::{Child, Command};
+use tokio::task::AbortHandle;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::sandbox::OUTPUT_FOLDER;
+
+const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+    Stopped,
+}
+
+#[derive(Debug)]
+pub struct RunningCommand {
+    pub number: u64,
+    file: PathBuf,
+    output: Arc<Mutex<Output>>,
+    exit: AbortOnDropHandle<io::Result<Exit>>,
+}
+
+impl RunningCommand {
+    pub fn start(mut command: Command, folder: &Path, max_shown_bytes: usize) -> io::Result<Self> {
+        let (number, path, file) = create_output_file(folder)?;
+        let (reader, writer) = io::pipe()?;
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
+            .kill_on_drop(true)
+            .spawn()?;
+        let reader = Receiver::from_owned_fd(reader.into())?;
+        let output = Arc::new(Mutex::new(Output::new(file, max_shown_bytes)));
+        let work = tokio::spawn(follow(ProcessGroup(child), reader, output.clone()));
+        Ok(Self {
+            number,
+            file: path,
+            output,
+            exit: AbortOnDropHandle::new(work),
+        })
+    }
+
+    pub async fn wait(&mut self) -> io::Result<Exit> {
+        match (&mut self.exit).await {
+            Ok(exit) => exit,
+            Err(error) if error.is_cancelled() => Ok(Exit::Stopped),
+            Err(error) => Err(io::Error::other(error)),
+        }
+    }
+
+    pub fn output_path(&self) -> String {
+        format!("{OUTPUT_FOLDER}/{}.txt", self.number)
+    }
+
+    pub fn shown_output(&self) -> String {
+        lock(&self.output).shown(&self.output_path())
+    }
+
+    pub fn remove_file_if_all_was_shown(&self) {
+        if lock(&self.output).omitted == 0 {
+            let _ = fs::remove_file(&self.file);
+        }
+    }
+}
+
+struct ProcessGroup(Child);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let leader = self.0.id().and_then(|id| Pid::from_raw(id as i32));
+        if let Some(leader) = leader {
+            let _ = kill_process_group(leader, Signal::KILL);
+        }
+    }
+}
+
+async fn follow(
+    mut group: ProcessGroup,
+    mut reader: Receiver,
+    output: Arc<Mutex<Output>>,
+) -> io::Result<Exit> {
+    let mut buffer = [0; 8192];
+    loop {
+        match reader.read(&mut buffer).await? {
+            0 => break,
+            count => lock(&output).push(&buffer[..count]),
+        }
+    }
+    let status = group.0.wait().await?;
+    Ok(status.code().map_or_else(
+        || Exit::Signal(status.signal().unwrap_or_default()),
+        Exit::Code,
+    ))
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn create_output_file(folder: &Path) -> io::Result<(u64, PathBuf, File)> {
+    let mut number = 1;
+    loop {
+        let path = folder.join(format!("{number}.txt"));
+        match File::create_new(&path) {
+            Ok(file) => return Ok((number, path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct CommandStopper(Arc<Mutex<Vec<AbortHandle>>>);
+
+impl CommandStopper {
+    fn add(&self, command: &RunningCommand) {
+        lock(&self.0).push(command.exit.abort_handle());
+    }
+
+    pub fn stop_all(&self) {
+        for command in lock(&self.0).drain(..) {
+            command.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Commands {
+    running: Vec<RunningCommand>,
+    stopper: CommandStopper,
+}
+
+impl Commands {
+    pub fn count(&self) -> usize {
+        self.running.len()
+    }
+
+    pub fn stopper(&self) -> CommandStopper {
+        self.stopper.clone()
+    }
+
+    pub fn add(&mut self, command: RunningCommand) {
+        self.stopper.add(&command);
+        self.running.push(command);
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.running
+            .iter()
+            .any(|command| command.exit.is_finished())
+    }
+
+    pub async fn next(&mut self) -> Option<(RunningCommand, io::Result<Exit>)> {
+        if self.running.is_empty() {
+            return None;
+        }
+        let waiting = self
+            .running
+            .iter_mut()
+            .map(|command| Box::pin(command.wait()));
+        let (exit, index, _) = select_all(waiting).await;
+        Some((self.running.swap_remove(index), exit))
+    }
+
+    pub fn stop(&self, number: u64) -> bool {
+        let command = self.running.iter().find(|command| command.number == number);
+        if let Some(command) = command {
+            command.exit.abort();
+        }
+        command.is_some()
+    }
+}
+
+#[derive(Debug)]
+struct Output {
+    file: File,
+    free_file_bytes: usize,
+    half: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    omitted: usize,
+}
+
+impl Output {
+    fn new(file: File, max_shown_bytes: usize) -> Self {
+        Self {
+            file,
+            free_file_bytes: MAX_FILE_BYTES,
+            half: max_shown_bytes / 2,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            omitted: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let saved = &bytes[..bytes.len().min(self.free_file_bytes)];
+        self.free_file_bytes = match self.file.write_all(saved) {
+            Ok(()) => self.free_file_bytes - saved.len(),
+            Err(_) => 0,
+        };
+        let (head, rest) = bytes.split_at(bytes.len().min(self.half - self.head.len()));
+        self.head.extend_from_slice(head);
+        self.tail.extend(rest);
+        let excess = self.tail.len().saturating_sub(self.half);
+        self.tail.drain(..excess);
+        self.omitted += excess;
+    }
+
+    fn shown(&self, path: &str) -> String {
+        let (front, back) = self.tail.as_slices();
+        let tail = [front, back].concat();
+        if self.omitted == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], &tail].concat()).into_owned();
+        }
+        let saved = match self.free_file_bytes {
+            0 => "the first part",
+            _ => "all output",
+        };
+        format!(
+            "{}\n[{} bytes omitted; {saved} is in {path}]\n{}",
+            String::from_utf8_lossy(&self.head),
+            self.omitted,
+            String::from_utf8_lossy(&tail)
+        )
+    }
+}

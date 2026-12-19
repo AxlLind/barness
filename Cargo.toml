@@ -22,7 +22,7 @@ rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio-util = { version = "0.7", features = ["join-map"] }
+tokio-util = { version = "0.7", features = ["join-map", "rt"] }
 toml = "1"
 tui-markdown = { version = "0.3.15", default-features = false }
 thiserror = "2"

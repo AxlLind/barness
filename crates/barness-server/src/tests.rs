@@ -15,6 +15,7 @@ use crate::{Client, ClientError, Conversation, Delta, Event, Outcome, ServerErro
 
 const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
 const BROKEN_WORD: &str = "\"";
+const BACKGROUND_COMMAND: &str = r#"{"tool_calls":[{"index":0,"id":"call","function":{"name":"shell","arguments":"{\"command\":\"sleep 60\",\"background\":true}"}}]}"#;
 const MODELS: &str = r#"{"data":[]}"#;
 
 struct Fixture {
@@ -126,7 +127,11 @@ async fn answer(
     }
     for word in words.iter() {
         allowed.acquire().await.unwrap().forget();
-        let delta = format!(r#"{{"choices":[{{"delta":{{"content":"{word}"}}}}]}}"#);
+        let delta = match word.as_str() {
+            BACKGROUND_COMMAND => word.clone(),
+            _ => format!(r#"{{"content":"{word}"}}"#),
+        };
+        let delta = format!(r#"{{"choices":[{{"delta":{delta}}}]}}"#);
         stream
             .write_all(format!("data: {delta}\n\n").as_bytes())
             .await?;
@@ -194,7 +199,7 @@ async fn joining_during_an_answer_misses_and_repeats_nothing() {
     let mut second = client.resume(first.joined.session).await.unwrap();
     assert!(matches!(
         second.joined.updates.as_slice(),
-        [Update::Started { prompt, .. }, Update::Progress(Event::Delta(Delta::Text(text)))]
+        [Update::Started { prompt: Some(prompt), .. }, Update::Progress(Event::Delta(Delta::Text(text)))]
             if prompt == "count" && text == "one two "
     ));
     fixture.allowed_words.add_permits(2);
@@ -388,4 +393,35 @@ async fn an_older_server_is_replaced_only_when_no_agent_is_working() {
     let server = fixture.server.take().unwrap();
     server.work.await.unwrap().unwrap();
     server.runtime.shutdown_background();
+}
+
+#[tokio::test]
+async fn a_background_command_keeps_its_session_and_the_server_running() {
+    let fixture = Fixture::with_words(vec![BACKGROUND_COMMAND.into()]).await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send("start it").await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    while !matches!(
+        conversation.next().await.unwrap(),
+        Update::Progress(Event::ToolFinished(_))
+    ) {}
+    conversation.cancel().await.unwrap();
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = client.sessions().await.unwrap();
+    assert!(listed[0].has_commands && !listed[0].is_working);
+
+    let mut newer = fixture.client();
+    newer.build += 1;
+    let mut again = newer.resume(session).await.unwrap();
+    assert!(again.is_server_outdated());
+    again.stop_commands().await.unwrap();
+    while !matches!(
+        again.next().await.unwrap(),
+        Update::Progress(Event::CommandEnded { .. })
+    ) {}
+    assert!(newer.try_connect().await.unwrap().is_none());
 }
