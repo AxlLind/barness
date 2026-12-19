@@ -22,6 +22,10 @@ pub enum Update {
         at: SystemTime,
     },
     Progress(Event),
+    SubagentProgress {
+        session: i64,
+        event: Event,
+    },
     Stopped {
         outcome: Outcome,
         unread: Vec<String>,
@@ -94,6 +98,8 @@ async fn serve<M: Model>(
     mut commands: UnboundedReceiver<Command>,
     report: impl Fn(Update) + Send + Sync,
 ) {
+    let (subagent_events, mut from_subagents) = unbounded_channel();
+    agent.report_subagents_to(subagent_events);
     while let Some(command) = commands.recv().await {
         let Command::Message(prompt, unhandled) = command else {
             continue;
@@ -116,6 +122,10 @@ async fn serve<M: Model>(
             ));
             loop {
                 tokio::select! {
+                    biased;
+                    Some((session, event)) = from_subagents.recv() => {
+                        report(Update::SubagentProgress { session, event });
+                    }
                     result = &mut work => break result.into(),
                     command = commands.recv() => match command {
                         Some(Command::Message(message, unhandled)) => {
@@ -128,6 +138,9 @@ async fn serve<M: Model>(
             }
         };
         agent.stop_subagents().await;
+        while let Ok((session, event)) = from_subagents.try_recv() {
+            report(Update::SubagentProgress { session, event });
+        }
         let unread = drain(&mut queued);
         let saved = agent
             .keep_unfinished_answer(&unfinished_answer)
@@ -293,6 +306,50 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(!fixture.project().join("too-late").exists());
+    }
+
+    #[tokio::test]
+    async fn the_work_of_a_subagent_can_be_followed_until_it_finishes() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_subagents(
+            [starts("general"), says("waiting"), says("done")],
+            [shell("echo hi"), says("found")],
+        );
+        let mut conversation = Conversation::start(fixture.agent(model)).unwrap();
+        conversation.send("go");
+        let mut steps = Vec::new();
+        loop {
+            match conversation.next().await.unwrap() {
+                Update::Progress(Event::SubagentStarted { session, .. }) => {
+                    steps.push((session, "started"));
+                }
+                Update::SubagentProgress { session, event } => match event {
+                    Event::ToolStarted { .. } => steps.push((session, "calls a tool")),
+                    Event::ToolFinished(_) => steps.push((session, "has the result")),
+                    Event::ContextUsed(_) => steps.push((session, "answered")),
+                    _ => {}
+                },
+                Update::Progress(Event::SubagentFinished { session, .. }) => {
+                    steps.push((session, "finished"));
+                }
+                Update::Stopped { .. } => break,
+                _ => {}
+            }
+        }
+        let child = steps[0].0;
+        assert_ne!(child, conversation.session());
+        assert_eq!(
+            steps,
+            [
+                "started",
+                "answered",
+                "calls a tool",
+                "has the result",
+                "answered",
+                "finished",
+            ]
+            .map(|step| (child, step))
+        );
     }
 
     #[tokio::test]

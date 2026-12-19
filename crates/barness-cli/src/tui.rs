@@ -26,6 +26,7 @@ use crate::completion::Completer;
 use crate::input::{Action, Input};
 use crate::is_exit_command;
 use crate::page::Page;
+use crate::subagents::Subagents;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
 };
@@ -88,6 +89,7 @@ pub async fn converse(
             let last_notice = screen.notice.take();
             let action = screen.input.handle(event);
             if matches!(action, Some(Action::Submit(_))) {
+                screen.subagents.stop_watching();
                 screen.page.scroll_to_end();
             }
             match action {
@@ -112,6 +114,8 @@ pub async fn converse(
                         }
                     }
                 },
+                Some(Action::WatchNext) => screen.subagents.watch_next(),
+                Some(Action::Stop) if screen.subagents.stop_watching() => {}
                 Some(Action::Stop) if screen.run.is_none() => {}
                 Some(Action::Stop) if last_notice.is_some_and(|(_, text)| text == STOP_HINT) => {
                     let _ = conversation.cancel().await;
@@ -164,19 +168,19 @@ struct Run {
     started: SystemTime,
     transcript: Transcript,
     queued: Option<String>,
-    subagents: usize,
 }
 
 impl Run {
-    fn status(&self) -> String {
+    fn status(&self, subagents: usize) -> String {
         let elapsed = self.started.elapsed().unwrap_or_default();
         let seconds = elapsed.as_secs();
         let frame = elapsed.as_millis() / SPINNER_INTERVAL.as_millis();
         let spinner = SPINNER[frame as usize % SPINNER.len()];
-        let working = match self.subagents {
-            0 => format!("{spinner} working {seconds}s"),
-            1 => format!("{spinner} working {seconds}s · 1 subagent"),
-            count => format!("{spinner} working {seconds}s · {count} subagents"),
+        let working = format!("{spinner} working {seconds}s");
+        let working = match subagents {
+            0 => working,
+            1 => format!("{working} · 1 subagent, tab to watch"),
+            count => format!("{working} · {count} subagents, tab to watch"),
         };
         match &self.queued {
             Some(message) => format!("{working} · queued: {}", printable(message)),
@@ -205,7 +209,7 @@ impl LastAnswer {
             }
             AgentEvent::Delta(Delta::Reasoning(_))
             | AgentEvent::ContextUsed(_)
-            | AgentEvent::SubagentsRunning(_) => {}
+            | AgentEvent::SubagentStarted { .. } => {}
             _ => self.is_finished = true,
         }
     }
@@ -240,6 +244,7 @@ struct Screen {
     usage: String,
     notice: Option<(Instant, &'static str)>,
     run: Option<Run>,
+    subagents: Subagents,
 }
 
 impl Screen {
@@ -261,6 +266,7 @@ impl Screen {
             usage: String::new(),
             notice: None,
             run: None,
+            subagents: Subagents::default(),
         })
     }
 
@@ -280,6 +286,7 @@ impl Screen {
         self.page = Page::default();
         self.last_answer = LastAnswer::default();
         self.run = None;
+        self.subagents = Subagents::default();
         for event in &joined.history {
             self.last_answer.follow(event);
         }
@@ -319,7 +326,10 @@ impl Screen {
             }
             _ => return false,
         };
-        self.page.scroll(rows);
+        self.subagents
+            .watched_page()
+            .unwrap_or(&mut self.page)
+            .scroll(rows);
         true
     }
 
@@ -408,8 +418,8 @@ impl Screen {
                     started: at,
                     transcript: Transcript::new(),
                     queued: None,
-                    subagents: 0,
                 });
+                self.subagents = Subagents::default();
                 let shown_prompt = format!("\n> {}\n\n", printable(&prompt));
                 self.last_answer.is_finished = true;
                 self.page
@@ -426,13 +436,23 @@ impl Screen {
                 if matches!(event, AgentEvent::UserMessage(_)) {
                     run.queued = None;
                 }
-                if let AgentEvent::SubagentsRunning(count) = event {
-                    run.subagents = count;
+                match &event {
+                    AgentEvent::SubagentStarted {
+                        session,
+                        description,
+                        prompt,
+                    } => self.subagents.start(*session, description, prompt),
+                    AgentEvent::SubagentFinished {
+                        session, problem, ..
+                    } => self.subagents.finish(*session, problem.as_deref()),
+                    _ => {}
                 }
                 let pieces = run.transcript.render(&event);
                 self.page.print(pieces);
             }
+            Update::SubagentProgress { session, event } => self.subagents.show(session, &event),
             Update::Stopped { outcome, unread } => {
+                self.subagents.finish_all("stopped");
                 if let Some(mut run) = self.run.take() {
                     self.page.print(run.transcript.finish());
                 }
@@ -448,18 +468,21 @@ impl Screen {
     }
 
     fn draw(&mut self) -> io::Result<()> {
-        let status = match (self.notice, &self.run) {
-            (Some((_, notice)), _) => notice.into(),
-            (None, Some(run)) => run.status(),
-            (None, None) => IDLE_STATUS.into(),
+        let status = match (self.notice, self.subagents.status(), &self.run) {
+            (Some((_, notice)), _, _) => notice.into(),
+            (None, Some(watching), _) => watching,
+            (None, None, Some(run)) => run.status(self.subagents.working()),
+            (None, None, None) => IDLE_STATUS.into(),
         };
         let Self {
             terminal,
             input,
             page,
             usage,
+            subagents,
             ..
         } = self;
+        let page = subagents.watched_page().unwrap_or(page);
         terminal.draw(|frame| draw(frame, page, input, &status, usage))?;
         Ok(())
     }

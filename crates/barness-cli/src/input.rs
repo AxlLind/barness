@@ -8,6 +8,7 @@ use crate::completion::{Suggestion, last_word};
 pub enum Action {
     Submit(String),
     Stop,
+    WatchNext,
     Leave,
 }
 
@@ -105,6 +106,7 @@ impl Input {
         let last_suggestion = self.suggestions.len().checked_sub(1);
         match key.code {
             KeyCode::Tab if last_suggestion.is_some() => self.accept_suggestion(),
+            KeyCode::Tab if self.is_empty() => return Some(Action::WatchNext),
             KeyCode::Esc if last_suggestion.is_some() => self.dismiss_suggestions(),
             KeyCode::Esc => return Some(Action::Stop),
             KeyCode::Up if last_suggestion.is_some() => {

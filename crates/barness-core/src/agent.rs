@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::compaction;
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
@@ -55,7 +55,11 @@ pub enum Event {
         arguments: String,
     },
     ToolFinished(ToolOutput),
-    SubagentsRunning(usize),
+    SubagentStarted {
+        session: i64,
+        description: String,
+        prompt: String,
+    },
     SubagentFinished {
         session: i64,
         description: String,
@@ -98,6 +102,7 @@ pub struct Agent<M> {
     project_instructions: Option<String>,
     can_start_subagents: bool,
     subagents: Subagents,
+    subagent_events: Option<UnboundedSender<(i64, Event)>>,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
 }
@@ -118,9 +123,14 @@ impl<M: Model> Agent<M> {
             project_instructions,
             can_start_subagents: true,
             subagents: Subagents::default(),
+            subagent_events: None,
             context_window: None,
             measurement: None,
         }
+    }
+
+    pub fn report_subagents_to(&mut self, events: UnboundedSender<(i64, Event)>) {
+        self.subagent_events = Some(events);
     }
 
     pub fn session(&self) -> &Session {
@@ -232,9 +242,9 @@ impl<M: Model> Agent<M> {
             for call in &turn.tool_calls {
                 let mut started = None;
                 if call.function.name == subagent::TOOL && self.can_start_subagents {
-                    let result = self.start_subagent(&call.function.unvalidated_arguments);
+                    let result =
+                        self.start_subagent(&call.function.unvalidated_arguments, &mut on_event);
                     started = Some(result.map_or_else(failure, success));
-                    on_event(Event::SubagentsRunning(self.subagents.count()));
                 }
                 let tools = self.tools.clone();
                 running.push_back(async move {
@@ -268,9 +278,19 @@ impl<M: Model> Agent<M> {
         self.subagents.stop().await;
     }
 
-    async fn complete(mut self, prompt: String) -> Result<String, String> {
+    async fn complete(
+        mut self,
+        prompt: String,
+        events: Option<UnboundedSender<(i64, Event)>>,
+    ) -> Result<String, String> {
+        let session = self.session.id();
+        let on_event = |event| {
+            if let Some(events) = &events {
+                let _ = events.send((session, event));
+            }
+        };
         let (_, mut no_messages) = unbounded_channel();
-        let stop = self.send(&prompt, |_| {}, &mut no_messages).await;
+        let stop = self.send(&prompt, on_event, &mut no_messages).await;
         let answer = match self.session.messages().last() {
             Some(Message::Assistant { content, .. }) => content.trim(),
             _ => "",
@@ -282,7 +302,11 @@ impl<M: Model> Agent<M> {
         }
     }
 
-    fn start_subagent(&mut self, arguments: &str) -> Result<String, SubagentError> {
+    fn start_subagent(
+        &mut self,
+        arguments: &str,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<String, SubagentError> {
         let subagent::Arguments {
             kind,
             description,
@@ -303,8 +327,13 @@ impl<M: Model> Agent<M> {
         );
         child.can_start_subagents = false;
         child.context_window = self.context_window;
-        self.subagents
-            .start(id, description, child.complete(prompt));
+        on_event(Event::SubagentStarted {
+            session: id,
+            description: description.clone(),
+            prompt: prompt.clone(),
+        });
+        let work = child.complete(prompt, self.subagent_events.clone());
+        self.subagents.start(id, description, work);
         Ok(format!(
             "started subagent {id}; its report will arrive as a message"
         ))
@@ -347,7 +376,6 @@ impl<M: Model> Agent<M> {
             session,
             content: format!("Task: {description}\n\n{content}"),
         })?;
-        on_event(Event::SubagentsRunning(self.subagents.count()));
         on_event(Event::SubagentFinished {
             session,
             description,

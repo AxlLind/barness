@@ -99,7 +99,7 @@ impl Transcript {
                 pieces.push(describe_output(output));
                 pieces
             }
-            Event::ContextUsed(_) | Event::SubagentsRunning(_) => Vec::new(),
+            Event::ContextUsed(_) | Event::SubagentStarted { .. } => Vec::new(),
             Event::SubagentFinished {
                 session,
                 description,

@@ -52,18 +52,49 @@ pub struct Joined {
 
 impl Joined {
     pub fn record(&mut self, update: Update) {
-        use Update::Progress;
-        match (self.updates.last_mut(), &update) {
-            (
-                Some(Progress(Event::Delta(Delta::Text(written)))),
-                Progress(Event::Delta(Delta::Text(new))),
-            )
-            | (
-                Some(Progress(Event::Delta(Delta::Reasoning(written)))),
-                Progress(Event::Delta(Delta::Reasoning(new))),
-            ) => written.push_str(new),
+        let Some((source, delta)) = delta_of(&update) else {
+            self.updates.push(update);
+            return;
+        };
+        let last = self
+            .updates
+            .iter_mut()
+            .rev()
+            .find(|earlier| source_of(earlier) == source);
+        match (last.and_then(text_of), delta) {
+            (Some(Delta::Text(written)), Delta::Text(new))
+            | (Some(Delta::Reasoning(written)), Delta::Reasoning(new)) => written.push_str(new),
             _ => self.updates.push(update),
         }
+    }
+}
+
+fn source_of(update: &Update) -> Option<i64> {
+    match update {
+        Update::SubagentProgress { session, .. } => Some(*session),
+        _ => None,
+    }
+}
+
+fn delta_of(update: &Update) -> Option<(Option<i64>, &Delta)> {
+    match update {
+        Update::Progress(Event::Delta(delta))
+        | Update::SubagentProgress {
+            event: Event::Delta(delta),
+            ..
+        } => Some((source_of(update), delta)),
+        _ => None,
+    }
+}
+
+fn text_of(update: &mut Update) -> Option<&mut Delta> {
+    match update {
+        Update::Progress(Event::Delta(delta))
+        | Update::SubagentProgress {
+            event: Event::Delta(delta),
+            ..
+        } => Some(delta),
+        _ => None,
     }
 }
 
@@ -83,4 +114,47 @@ pub fn own_build() -> io::Result<u64> {
     let modified = fs::metadata(env::current_exe()?)?.modified()?;
     let age = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
     Ok(age.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_text_is_joined_per_agent() {
+        let delta = |text: &str| Event::Delta(Delta::Text(text.into()));
+        let main = |text: &str| Update::Progress(delta(text));
+        let subagent = |session, text: &str| Update::SubagentProgress {
+            session,
+            event: delta(text),
+        };
+        let mut joined = Joined {
+            session: 1,
+            project: PathBuf::new(),
+            history: Vec::new(),
+            last_outcome: None,
+            updates: Vec::new(),
+        };
+        for update in [
+            main("a"),
+            subagent(2, "x"),
+            main("b"),
+            subagent(3, "y"),
+            subagent(2, "z"),
+            Update::Progress(Event::EmptyAnswer),
+            main("c"),
+        ] {
+            joined.record(update);
+        }
+        assert_eq!(
+            joined.updates,
+            [
+                main("ab"),
+                subagent(2, "xz"),
+                subagent(3, "y"),
+                Update::Progress(Event::EmptyAnswer),
+                main("c"),
+            ]
+        );
+    }
 }
