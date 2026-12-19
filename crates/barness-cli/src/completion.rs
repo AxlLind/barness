@@ -7,7 +7,8 @@ use crate::transcript::printable;
 
 const MAX_FILES: usize = 50_000;
 const MAX_SUGGESTIONS: usize = 50;
-pub const COMMANDS: [(&str, &str); 3] = [
+pub const COMMANDS: [(&str, &str); 4] = [
+    ("/copy", "copy the last answer"),
     ("/new", "start a new session"),
     ("/resume", "open an earlier session"),
     ("/sessions", "list the sessions of this project"),

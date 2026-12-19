@@ -4,12 +4,16 @@ use ratatui::text::{Line, Span};
 const FENCE: &str = "```";
 const MAX_HEADING_LEVEL: usize = 6;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Markdown {
     is_in_code: bool,
 }
 
 impl Markdown {
+    pub fn is_in_code(&self) -> bool {
+        self.is_in_code
+    }
+
     pub fn leave_code(&mut self) {
         self.is_in_code = false;
     }
@@ -43,7 +47,7 @@ impl Markdown {
     }
 }
 
-fn code() -> Style {
+pub fn code() -> Style {
     Style::default().fg(Color::Cyan)
 }
 

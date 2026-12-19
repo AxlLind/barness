@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use barness_core::{ContextUsage, Delta, Event, SessionSummary, ToolOutput};
+use ratatui::style::{Color, Style};
 use serde_json::Value;
 
 const SUCCESS: &str = "[exit code 0]";
@@ -20,6 +21,18 @@ pub enum Tone {
     Error,
     Added,
     Removed,
+}
+
+pub fn style(tone: Tone) -> Style {
+    let plain = Style::default();
+    match tone {
+        Tone::Prompt => plain.bold(),
+        Tone::Answer => plain,
+        Tone::Thinking | Tone::Output => plain.dim(),
+        Tone::Call => plain.fg(Color::Cyan),
+        Tone::Error | Tone::Removed => plain.fg(Color::Red),
+        Tone::Added => plain.fg(Color::Green),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

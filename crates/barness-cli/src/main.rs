@@ -1,6 +1,8 @@
 mod completion;
 mod input;
 mod markdown;
+mod page;
+mod table;
 mod transcript;
 mod tui;
 
@@ -13,8 +15,7 @@ use clap::{Parser, Subcommand};
 use ratatui::backend::IntoCrossterm;
 use tokio::signal::unix::{SignalKind, signal};
 
-use transcript::{Piece, Transcript, describe_sessions};
-use tui::style;
+use transcript::{Piece, Transcript, describe_sessions, style};
 
 const AGENT_GONE: &str = "the agent stopped unexpectedly";
 

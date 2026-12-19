@@ -1,46 +1,50 @@
 use std::error::Error;
 use std::io::{self, stdout};
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::{panic, thread};
 
-use barness_core::{Conversation, Event as AgentEvent, Harness, Update};
+use barness_core::{Conversation, Delta, Event as AgentEvent, Harness, Update};
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::cursor::{MoveTo, MoveToColumn, Show};
-use ratatui::crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use ratatui::crossterm::clipboard::CopyToClipboard;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
+use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget, Wrap};
-use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
+use ratatui::style::Stylize;
+use ratatui::text::Line;
+use ratatui::widgets::{Clear, Paragraph};
+use ratatui::{DefaultTerminal, Frame, Terminal};
 use tokio::time::MissedTickBehavior;
 
 use crate::completion::Completer;
 use crate::input::{Action, Input};
-use crate::markdown::Markdown;
+use crate::page::Page;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
 };
 use crate::{AGENT_GONE, is_exit_command, problem};
 
-const VIEWPORT_HEIGHT: u16 = 5;
-const MAX_INPUT_HEIGHT: u16 = 3;
+const MAX_INPUT_HEIGHT: u16 = 10;
+const MAX_SHOWN_SUGGESTIONS: usize = 10;
+const WHEEL_ROWS: isize = 3;
+const NOTICE_TIME: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(20);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-d to quit";
-const TAB: &str = "    ";
 
 pub async fn converse(
     harness: &Harness,
     mut conversation: Conversation,
 ) -> Result<(), Box<dyn Error>> {
     let prompts = harness.recent_prompts()?;
-    leave_raw_mode_before_panic_message();
     let mut screen = Screen::open(Input::new(prompts))?;
     let mut completer = Completer::new(harness);
-    screen.introduce(&conversation)?;
+    screen.introduce(&conversation);
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_quitting = false;
@@ -55,13 +59,21 @@ pub async fn converse(
                 _ = clock.tick() => break,
                 update = conversation.next() => {
                     is_changed = true;
-                    screen.show(update.ok_or(AGENT_GONE)?)?;
+                    screen.show(update.ok_or(AGENT_GONE)?);
                 }
             }
         }
 
+        is_changed |= screen.drop_old_notice();
         while let Some(event) = waiting_event()? {
+            if is_unused_mouse_event(&event) {
+                continue;
+            }
             is_changed = true;
+            if screen.scroll(&event) {
+                continue;
+            }
+            screen.notice = None;
             let is_working = screen.run.is_some();
             match screen.input.handle(event) {
                 Some(Action::Submit(text)) if is_exit_command(&text) => is_quitting = true,
@@ -70,16 +82,18 @@ pub async fn converse(
                         if let Some(run) = &mut screen.run {
                             run.queued = Some(text.clone());
                         }
+                        screen.page.scroll_to_end();
                         conversation.send(text);
                     }
+                    Some(SessionCommand::Copy) => screen.copy_answer()?,
                     Some(_) if is_working => {
                         screen.input.put_back(&text);
-                        screen.print_error("press ctrl-c to cancel the run first")?;
+                        screen.notify("press ctrl-c to cancel the run first");
                     }
                     Some(command) => {
-                        if let Some(opened) = screen.execute(command, harness, &conversation)? {
+                        if let Some(opened) = screen.execute(command, harness, &conversation) {
                             conversation = opened;
-                            screen.introduce(&conversation)?;
+                            screen.introduce(&conversation);
                         }
                     }
                 },
@@ -97,6 +111,9 @@ pub async fn converse(
             }
         }
         if is_quitting && screen.run.is_none() {
+            drop(screen);
+            let session = conversation.session();
+            println!("to continue this session: barness resume {session}");
             return Ok(());
         }
     }
@@ -110,8 +127,14 @@ fn waiting_event() -> io::Result<Option<Event>> {
     }
 }
 
+fn is_unused_mouse_event(event: &Event) -> bool {
+    matches!(event, Event::Mouse(mouse)
+        if !matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown))
+}
+
 #[derive(Debug, PartialEq)]
 enum SessionCommand {
+    Copy,
     List,
     New,
     Resume(i64),
@@ -121,6 +144,7 @@ impl SessionCommand {
     fn parse(text: &str) -> Option<Self> {
         match text.split_whitespace().collect::<Vec<_>>().as_slice() {
             ["/sessions" | "/resume"] => Some(Self::List),
+            ["/copy"] => Some(Self::Copy),
             ["/new"] => Some(Self::New),
             ["/resume", number] => Some(Self::Resume(number.parse().ok()?)),
             _ => None,
@@ -154,56 +178,130 @@ impl Run {
     }
 }
 
-fn leave_raw_mode_before_panic_message() {
+#[derive(Default)]
+struct LastAnswer {
+    text: String,
+    is_finished: bool,
+}
+
+impl LastAnswer {
+    fn follow(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::Delta(Delta::Text(text)) => {
+                if self.is_finished && !text.trim().is_empty() {
+                    *self = Self::default();
+                }
+                if !self.is_finished {
+                    self.text.push_str(text);
+                }
+            }
+            AgentEvent::Delta(Delta::Reasoning(_))
+            | AgentEvent::ContextUsed(_)
+            | AgentEvent::SubagentsRunning(_) => {}
+            _ => self.is_finished = true,
+        }
+    }
+}
+
+fn handle_crashes() -> Receiver<String> {
     let interface = thread::current().id();
+    let (sender, background_crashes) = mpsc::channel();
     let print_message = panic::take_hook();
     panic::set_hook(Box::new(move |details| {
         if thread::current().id() == interface {
-            let _ = disable_raw_mode();
-            let _ = execute!(stdout(), MoveToColumn(0), Clear(ClearType::FromCursorDown));
+            restore_terminal();
+            print_message(details);
+        } else {
+            let _ = sender.send(details.to_string());
         }
-        print_message(details);
     }));
+    background_crashes
+}
+
+fn restore_terminal() {
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
+    ratatui::restore();
 }
 
 struct Screen {
+    background_crashes: Receiver<String>,
     terminal: DefaultTerminal,
     input: Input,
-    unfinished_line: Line<'static>,
-    markdown: Markdown,
+    page: Page,
+    last_answer: LastAnswer,
     usage: String,
+    notice: Option<(Instant, &'static str)>,
     run: Option<Run>,
 }
 
 impl Screen {
     fn open(input: Input) -> io::Result<Self> {
+        let background_crashes = handle_crashes();
         enable_raw_mode()?;
-        let terminal = Terminal::with_options(
-            CrosstermBackend::new(stdout()),
-            TerminalOptions {
-                viewport: Viewport::Inline(VIEWPORT_HEIGHT),
-            },
-        )
-        .inspect_err(|_| {
-            let _ = disable_raw_mode();
-        })?;
-        let screen = Self {
-            terminal,
+        execute!(
+            stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
+        Ok(Self {
+            background_crashes,
+            terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
             input,
-            unfinished_line: Line::default(),
-            markdown: Markdown::default(),
+            page: Page::default(),
+            last_answer: LastAnswer::default(),
             usage: String::new(),
+            notice: None,
             run: None,
-        };
-        execute!(stdout(), EnableBracketedPaste)?;
-        Ok(screen)
+        })
     }
 
-    fn introduce(&mut self, conversation: &Conversation) -> io::Result<()> {
+    fn introduce(&mut self, conversation: &Conversation) {
         self.usage.clear();
+        self.page = Page::default();
+        self.last_answer = LastAnswer::default();
+        for event in conversation.history() {
+            self.last_answer.follow(event);
+        }
         let title = format!("session {}\n", conversation.session());
-        self.print(vec![Piece::new(Tone::Output, title)])?;
-        self.print(replay(conversation.history()))
+        self.page.print(vec![Piece::new(Tone::Output, title)]);
+        self.page.print(replay(conversation.history()));
+    }
+
+    fn scroll(&mut self, event: &Event) -> bool {
+        let page =
+            isize::try_from(self.terminal.get_frame().area().height / 2).unwrap_or(isize::MAX);
+        let rows = match event {
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => -WHEEL_ROWS,
+                MouseEventKind::ScrollDown => WHEEL_ROWS,
+                _ => return false,
+            },
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let control = key.modifiers.contains(KeyModifiers::CONTROL);
+                match key.code {
+                    KeyCode::PageUp => -page,
+                    KeyCode::PageDown => page,
+                    KeyCode::Home if control => isize::MIN,
+                    KeyCode::End if control => isize::MAX,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.page.scroll(rows);
+        true
+    }
+
+    fn copy_answer(&mut self) -> io::Result<()> {
+        let answer = self.last_answer.text.trim();
+        if answer.is_empty() {
+            self.notify("there is no answer to copy yet");
+            return Ok(());
+        }
+        execute!(stdout(), CopyToClipboard::to_clipboard_from(answer))?;
+        self.notify("copied the last answer");
+        Ok(())
     }
 
     fn execute(
@@ -211,39 +309,54 @@ impl Screen {
         command: SessionCommand,
         harness: &Harness,
         current: &Conversation,
-    ) -> io::Result<Option<Conversation>> {
+    ) -> Option<Conversation> {
         let opened = match command {
+            SessionCommand::Copy => return None,
             SessionCommand::List => {
                 match harness.sessions() {
-                    Ok(sessions) => {
-                        let list = describe_sessions(&sessions) + "\n/resume <number> opens one\n";
-                        self.print(vec![Piece::new(Tone::Output, list)])?;
-                    }
-                    Err(error) => self.print_error(&error.to_string())?,
+                    Ok(sessions) => self.print_note(&format!(
+                        "{}\n/resume <number> opens one",
+                        describe_sessions(&sessions)
+                    )),
+                    Err(error) => self.print_error(&error.to_string()),
                 }
-                return Ok(None);
+                return None;
             }
             SessionCommand::Resume(number) if number == current.session() => {
-                self.print_error("you are already in this session")?;
-                return Ok(None);
+                self.print_error("you are already in this session");
+                return None;
             }
             SessionCommand::Resume(number) => harness.resume(number),
             SessionCommand::New => harness.start(),
         };
-        match opened {
-            Ok(opened) => Ok(Some(opened)),
-            Err(error) => {
-                self.print_error(&error.to_string())?;
-                Ok(None)
-            }
-        }
+        opened
+            .inspect_err(|error| self.print_error(&error.to_string()))
+            .ok()
     }
 
-    fn print_error(&mut self, problem: &str) -> io::Result<()> {
-        self.print(vec![Piece::new(Tone::Error, format!("{problem}\n"))])
+    fn notify(&mut self, notice: &'static str) {
+        self.notice = Some((Instant::now(), notice));
     }
 
-    fn show(&mut self, update: Update) -> io::Result<()> {
+    fn drop_old_notice(&mut self) -> bool {
+        self.notice
+            .take_if(|(shown, _)| shown.elapsed() > NOTICE_TIME)
+            .is_some()
+    }
+
+    fn print_note(&mut self, note: &str) {
+        self.page
+            .print(vec![Piece::new(Tone::Output, format!("{note}\n"))]);
+        self.page.scroll_to_end();
+    }
+
+    fn print_error(&mut self, problem: &str) {
+        self.page
+            .print(vec![Piece::new(Tone::Error, format!("{problem}\n"))]);
+        self.page.scroll_to_end();
+    }
+
+    fn show(&mut self, update: Update) {
         match update {
             Update::Started(prompt) => {
                 self.run = Some(Run {
@@ -253,14 +366,17 @@ impl Screen {
                     subagents: 0,
                 });
                 let shown_prompt = format!("\n> {}\n\n", printable(&prompt));
-                self.print(vec![Piece::new(Tone::Prompt, shown_prompt)])
+                self.last_answer.is_finished = true;
+                self.page
+                    .print(vec![Piece::new(Tone::Prompt, shown_prompt)]);
             }
             Update::Progress(event) => {
+                self.last_answer.follow(&event);
                 if let AgentEvent::ContextUsed(usage) = event {
                     self.usage = describe_usage(usage);
                 }
                 let Some(run) = &mut self.run else {
-                    return Ok(());
+                    return;
                 };
                 if matches!(event, AgentEvent::UserMessage(_)) {
                     run.queued = None;
@@ -269,87 +385,55 @@ impl Screen {
                     run.subagents = count;
                 }
                 let pieces = run.transcript.render(&event);
-                self.print(pieces)
+                self.page.print(pieces);
             }
             Update::Stopped { outcome, unread } => {
                 if let Some(mut run) = self.run.take() {
-                    self.print(run.transcript.finish())?;
+                    self.page.print(run.transcript.finish());
                 }
                 if !unread.is_empty() {
                     self.input.put_back(&unread.join("\n"));
                 }
-                match problem(outcome) {
-                    Some(problem) => self.print(vec![Piece::new(Tone::Error, problem + "\n")]),
-                    None => Ok(()),
+                if let Some(problem) = problem(outcome) {
+                    let problem = Piece::new(Tone::Error, problem + "\n");
+                    self.page.print(vec![problem]);
                 }
             }
         }
-    }
-
-    fn print(&mut self, pieces: Vec<Piece>) -> io::Result<()> {
-        for Piece { tone, text } in pieces {
-            for (index, part) in text.replace('\t', TAB).split('\n').enumerate() {
-                if index > 0 {
-                    let line = std::mem::take(&mut self.unfinished_line);
-                    self.print_line(line)?;
-                }
-                append(&mut self.unfinished_line, part, style(tone));
-            }
-        }
-        Ok(())
-    }
-
-    fn print_line(&mut self, line: Line<'static>) -> io::Result<()> {
-        let line = match line.spans.as_slice() {
-            [] => line,
-            [answer] if answer.style == style(Tone::Answer) => self.markdown.style(&answer.content),
-            _ => {
-                self.markdown.leave_code();
-                line
-            }
-        };
-        let paragraph = wrapped(line);
-        let height = paragraph.line_count(self.terminal.size()?.width).max(1);
-        self.terminal
-            .insert_before(u16::try_from(height).unwrap_or(u16::MAX), |buffer| {
-                paragraph.render(buffer.area, buffer);
-            })
     }
 
     fn draw(&mut self) -> io::Result<()> {
-        let status = self.run.as_ref().map_or(IDLE_STATUS.into(), Run::status);
+        let status = match (self.notice, &self.run) {
+            (Some((_, notice)), _) => notice.into(),
+            (None, Some(run)) => run.status(),
+            (None, None) => IDLE_STATUS.into(),
+        };
         let Self {
             terminal,
             input,
-            unfinished_line,
+            page,
             usage,
             ..
         } = self;
-        terminal.draw(|frame| draw(frame, input, unfinished_line, &status, usage))?;
+        terminal.draw(|frame| draw(frame, page, input, &status, usage))?;
         Ok(())
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        let top = self.terminal.get_frame().area().y;
         if !thread::panicking() {
-            let _ = execute!(stdout(), MoveTo(0, top), Clear(ClearType::FromCursorDown));
+            restore_terminal();
         }
-        let _ = execute!(stdout(), DisableBracketedPaste, Show);
-        let _ = disable_raw_mode();
+        for crash in self.background_crashes.try_iter() {
+            eprintln!("{crash}");
+        }
     }
 }
 
-fn draw(
-    frame: &mut Frame,
-    input: &Input,
-    unfinished_line: &Line<'static>,
-    status: &str,
-    usage: &str,
-) {
+fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: &str, usage: &str) {
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
-    let [streaming, input_row, status_row] = Layout::vertical([
+    let [page_area, input_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(input_height),
         Constraint::Length(1),
@@ -357,31 +441,29 @@ fn draw(
     .areas(frame.area());
     let [marker, text] =
         Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)]).areas(input_row);
-
-    let paragraph = wrapped(unfinished_line.clone());
-    let hidden = paragraph
-        .line_count(streaming.width)
-        .saturating_sub(streaming.height.into());
-    let offset = (u16::try_from(hidden).unwrap_or(u16::MAX), 0);
-    if input.suggestions.is_empty() {
-        frame.render_widget(paragraph.scroll(offset), streaming);
-    } else {
-        draw_suggestions(frame, input, streaming);
-    }
     let [status_area, _, usage_area] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(Line::from(usage).width() as u16),
     ])
     .areas(status_row);
-    frame.render_widget(Line::from(status).dim(), status_area);
-    frame.render_widget(Line::from(usage).dim(), usage_area);
+
+    page.draw(frame, page_area);
+    if !input.suggestions.is_empty() {
+        draw_suggestions(frame, input, page_area);
+    }
     frame.render_widget(Line::from("> ").bold().cyan(), marker);
     frame.render_widget(&input.area, text);
+    frame.render_widget(Line::from(status).dim(), status_area);
+    frame.render_widget(Line::from(usage).dim(), usage_area);
 }
 
 fn draw_suggestions(frame: &mut Frame, input: &Input, area: Rect) {
-    let rows = usize::from(area.height).min(input.suggestions.len());
+    let rows = input
+        .suggestions
+        .len()
+        .min(MAX_SHOWN_SUGGESTIONS)
+        .min(area.height.into());
     let first = (input.highlighted + 1).saturating_sub(rows);
     let lines = input
         .suggestions
@@ -400,31 +482,8 @@ fn draw_suggestions(frame: &mut Frame, input: &Input, area: Rect) {
         .collect::<Vec<_>>();
     let [_, list] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(rows as u16)]).areas(area);
+    frame.render_widget(Clear, list);
     frame.render_widget(Paragraph::new(lines), list);
-}
-
-fn wrapped(line: Line<'static>) -> Paragraph<'static> {
-    Paragraph::new(line).wrap(Wrap { trim: false })
-}
-
-fn append(line: &mut Line<'static>, text: &str, style: Style) {
-    match line.spans.last_mut() {
-        _ if text.is_empty() => {}
-        Some(last) if last.style == style => last.content.to_mut().push_str(text),
-        _ => line.spans.push(Span::styled(text.to_owned(), style)),
-    }
-}
-
-pub fn style(tone: Tone) -> Style {
-    let plain = Style::default();
-    match tone {
-        Tone::Prompt => plain.bold(),
-        Tone::Answer => plain,
-        Tone::Thinking | Tone::Output => plain.dim(),
-        Tone::Call => plain.fg(Color::Cyan),
-        Tone::Error | Tone::Removed => plain.fg(Color::Red),
-        Tone::Added => plain.fg(Color::Green),
-    }
 }
 
 #[cfg(test)]
@@ -448,23 +507,24 @@ mod tests {
         }
     }
 
+    fn screen(page: &mut Page, input: &Input) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, page, input, "working a long time", "9k (3%)"))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..5)
+            .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
     #[test]
     fn the_end_of_a_long_streaming_line_stays_visible_above_the_input() {
-        let mut terminal = Terminal::new(TestBackend::new(20, VIEWPORT_HEIGHT)).unwrap();
-        let mut line = Line::default();
+        let mut page = Page::default();
         for word in 1..=60 {
-            append(&mut line, &format!("w{word} "), style(Tone::Answer));
+            page.print(vec![Piece::new(Tone::Answer, format!("w{word} "))]);
         }
-        assert_eq!(line.spans.len(), 1);
-        let input = Input::new(Vec::new());
-        terminal
-            .draw(|frame| draw(frame, &input, &line, "working a long time", "9k (3%)"))
-            .unwrap();
-
-        let buffer = terminal.backend().buffer();
-        let rows: Vec<String> = (0..VIEWPORT_HEIGHT)
-            .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect();
+        let rows = screen(&mut page, &Input::new(Vec::new()));
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
         assert!(rows[3].starts_with("> "));
         assert_eq!(rows[4], "working a lo 9k (3%)");
@@ -472,7 +532,6 @@ mod tests {
 
     #[test]
     fn the_highlighted_suggestion_stays_visible() {
-        let mut terminal = Terminal::new(TestBackend::new(20, VIEWPORT_HEIGHT)).unwrap();
         let mut input = Input::new(Vec::new());
         input.suggestions = (0..9)
             .map(|number| Suggestion {
@@ -481,14 +540,40 @@ mod tests {
             })
             .collect();
         input.highlighted = 7;
-        terminal
-            .draw(|frame| draw(frame, &input, &Line::default(), "", ""))
-            .unwrap();
-        let shown = terminal.backend().to_string();
+        let shown = screen(&mut Page::default(), &input).concat();
         assert!(
             shown.contains("file7") && shown.contains("file5"),
             "{shown}"
         );
         assert!(!shown.contains("file4") && !shown.contains("file8"));
+    }
+
+    #[test]
+    fn the_last_answer_starts_again_after_a_tool_call_retry_or_prompt() {
+        let text = |text: &str| AgentEvent::Delta(Delta::Text(text.into()));
+        let call = || AgentEvent::ToolStarted {
+            name: "shell".into(),
+            arguments: "{}".into(),
+        };
+        let mut answer = LastAnswer::default();
+        for event in [
+            text("Let me look."),
+            call(),
+            text("All go"),
+            AgentEvent::Retrying {
+                problem: "connection lost".into(),
+                delay: Duration::ZERO,
+            },
+            text("\n"),
+            text("All "),
+            text("good."),
+        ] {
+            answer.follow(&event);
+        }
+        assert_eq!(answer.text, "All good.");
+        answer.follow(&AgentEvent::UserMessage("more".into()));
+        answer.follow(&text("\n"));
+        answer.follow(&call());
+        assert_eq!(answer.text, "All good.");
     }
 }
