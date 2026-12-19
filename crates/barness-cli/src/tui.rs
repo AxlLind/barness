@@ -309,7 +309,6 @@ impl Screen {
         self.run = None;
         self.subagents = Subagents::default();
         let Some(conversation) = conversation else {
-            self.print_note("new session");
             return;
         };
         self.announce(conversation);
