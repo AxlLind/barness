@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use barness_core::{Conversation, Harness, HarnessError, Update};
@@ -64,7 +64,7 @@ impl OpenSessions {
                     is_working: false,
                 };
                 open_sessions.insert(conversation.session(), open);
-                let joined = joined(&conversation, harness.project());
+                let joined = joined(&conversation);
                 tokio::spawn(host(conversation, joined, received, self.clone()));
                 visits
             }
@@ -93,10 +93,9 @@ impl OpenSessions {
     }
 }
 
-fn joined(conversation: &Conversation, project: &Path) -> Joined {
+fn joined(conversation: &Conversation) -> Joined {
     Joined {
         session: conversation.session(),
-        project: project.into(),
         history: conversation.history().to_vec(),
         last_outcome: conversation.last_outcome().cloned(),
         updates: Vec::new(),

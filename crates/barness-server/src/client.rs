@@ -10,7 +10,8 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::protocol::{
-    Action, Command, Greeting, Joined, ListedSession, Reply, Request, own_build, socket, write,
+    Action, Command, Greeting, Joined, ListedSession, Project, Reply, Request, own_build, socket,
+    write,
 };
 
 const MAX_START_TIME: Duration = Duration::from_secs(10);
@@ -61,8 +62,8 @@ impl Client {
         Ok(self.ask(Action::ListSessions).await?.0)
     }
 
-    pub async fn recent_prompts(&self) -> Result<Vec<String>, ClientError> {
-        Ok(self.ask(Action::RecentPrompts).await?.0)
+    pub async fn project(&self) -> Result<Project, ClientError> {
+        Ok(self.ask(Action::DescribeProject).await?.0)
     }
 
     pub async fn start(&self) -> Result<Conversation, ClientError> {

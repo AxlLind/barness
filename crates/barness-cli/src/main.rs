@@ -66,8 +66,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Err("a conversation needs a terminal".into());
     }
     let conversation = match session {
-        Some(number) => client.resume(number).await?,
-        None => client.start().await?,
+        Some(number) => Some(client.resume(number).await?),
+        None => None,
     };
     tui::converse(&client, conversation).await
 }

@@ -24,7 +24,7 @@ pub enum Request {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Action {
     ListSessions,
-    RecentPrompts,
+    DescribeProject,
     Start,
     Resume(i64),
 }
@@ -42,9 +42,14 @@ pub struct ListedSession {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub folder: PathBuf,
+    pub recent_prompts: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Joined {
     pub session: i64,
-    pub project: PathBuf,
     pub history: Vec<Event>,
     pub last_outcome: Option<Outcome>,
     pub updates: Vec<Update>,
@@ -130,7 +135,6 @@ mod tests {
         };
         let mut joined = Joined {
             session: 1,
-            project: PathBuf::new(),
             history: Vec::new(),
             last_outcome: None,
             updates: Vec::new(),

@@ -10,7 +10,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::open_sessions::{OpenSessions, Visit};
-use crate::protocol::{Action, Greeting, ListedSession, Reply, Request, own_build, socket, write};
+use crate::protocol::{
+    Action, Greeting, ListedSession, Project, Reply, Request, own_build, socket, write,
+};
 
 const PAUSE_AFTER_FAILED_ACCEPT: Duration = Duration::from_millis(100);
 
@@ -96,9 +98,12 @@ impl Server {
             Action::ListSessions => {
                 return write(&mut writer, &self.sessions(&harness)).await;
             }
-            Action::RecentPrompts => {
-                let prompts = harness.recent_prompts().map_err(|error| error.to_string());
-                return write(&mut writer, &prompts).await;
+            Action::DescribeProject => {
+                let project = harness.recent_prompts().map(|recent_prompts| Project {
+                    folder: harness.project().into(),
+                    recent_prompts,
+                });
+                return write(&mut writer, &project.map_err(|error| error.to_string())).await;
             }
             Action::Start => None,
             Action::Resume(session) => Some(session),

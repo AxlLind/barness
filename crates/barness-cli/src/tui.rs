@@ -46,12 +46,12 @@ const INTERRUPTED: &str = "the last run was interrupted; tell the agent to conti
 
 pub async fn converse(
     client: &Client,
-    mut conversation: Conversation,
+    mut conversation: Option<Conversation>,
 ) -> Result<(), Box<dyn Error>> {
-    let prompts = client.recent_prompts().await?;
-    let mut completer = Completer::new(client, conversation.joined.project.clone());
-    let mut screen = Screen::open(Input::new(prompts))?;
-    screen.introduce(&conversation);
+    let project = client.project().await?;
+    let mut completer = Completer::new(client, project.folder);
+    let mut screen = Screen::open(Input::new(project.recent_prompts))?;
+    screen.introduce(conversation.as_ref());
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_changed = true;
@@ -63,13 +63,13 @@ pub async fn converse(
         loop {
             tokio::select! {
                 _ = clock.tick() => break,
-                update = conversation.next() => {
+                (current, update) = next_update(&mut conversation) => {
                     is_changed = true;
                     match update {
                         Ok(update) => screen.receive(update),
                         Err(ClientError::Closed | ClientError::Io(_)) => {
-                            conversation = client.resume(conversation.joined.session).await?;
-                            screen.introduce(&conversation);
+                            conversation = Some(client.resume(current).await?);
+                            screen.introduce(conversation.as_ref());
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -102,23 +102,38 @@ pub async fn converse(
                         if let Some(run) = &mut screen.run {
                             run.queued = Some(text.clone());
                         }
-                        if conversation.send(&text).await.is_err() {
+                        if conversation.is_none() {
+                            conversation = screen.start(client).await;
+                        }
+                        let is_sent = match &mut conversation {
+                            Some(conversation) => conversation.send(&text).await.is_ok(),
+                            None => false,
+                        };
+                        if !is_sent {
                             screen.input.put_back(&text);
                         }
                     }
                     Some(SessionCommand::Copy) => screen.copy_answer()?,
-                    Some(command) => {
-                        if let Some(opened) = screen.execute(command, client, &conversation).await {
-                            conversation = opened;
-                            screen.introduce(&conversation);
-                        }
+                    Some(SessionCommand::List) => screen.list_sessions(client).await,
+                    Some(SessionCommand::New) => {
+                        conversation = None;
+                        screen.introduce(None);
                     }
+                    Some(SessionCommand::Resume(number)) => match client.resume(number).await {
+                        Ok(opened) => {
+                            conversation = Some(opened);
+                            screen.introduce(conversation.as_ref());
+                        }
+                        Err(error) => screen.print_error(&error.to_string()),
+                    },
                 },
                 Some(Action::WatchNext) => screen.subagents.watch_next(),
                 Some(Action::Stop) if screen.subagents.stop_watching() => {}
                 Some(Action::Stop) if screen.run.is_none() => {}
                 Some(Action::Stop) if last_notice.is_some_and(|(_, text)| text == STOP_HINT) => {
-                    let _ = conversation.cancel().await;
+                    if let Some(conversation) = &mut conversation {
+                        let _ = conversation.cancel().await;
+                    }
                 }
                 Some(Action::Stop) => screen.notify(STOP_HINT),
                 None => {}
@@ -127,8 +142,25 @@ pub async fn converse(
             screen.input.offer(completer.suggest(&typed).await);
         }
     }
-    screen.leave(&conversation);
+    let is_working = screen.run.is_some();
+    drop(screen);
+    if is_working {
+        println!("the agent keeps working");
+    }
+    if let Some(conversation) = conversation {
+        let session = conversation.joined.session;
+        println!("to return to this session: barness resume {session}");
+    }
     Ok(())
+}
+
+async fn next_update(
+    conversation: &mut Option<Conversation>,
+) -> (i64, Result<Update, ClientError>) {
+    match conversation {
+        Some(conversation) => (conversation.joined.session, conversation.next().await),
+        None => std::future::pending().await,
+    }
 }
 
 fn waiting_event() -> io::Result<Option<Event>> {
@@ -270,30 +302,21 @@ impl Screen {
         })
     }
 
-    fn leave(self, conversation: &Conversation) {
-        let is_working = self.run.is_some();
-        drop(self);
-        if is_working {
-            println!("the agent keeps working");
-        }
-        let session = conversation.joined.session;
-        println!("to return to this session: barness resume {session}");
-    }
-
-    fn introduce(&mut self, conversation: &Conversation) {
-        let joined = &conversation.joined;
+    fn introduce(&mut self, conversation: Option<&Conversation>) {
         self.usage.clear();
         self.page = Page::default();
         self.last_answer = LastAnswer::default();
         self.run = None;
         self.subagents = Subagents::default();
+        let Some(conversation) = conversation else {
+            self.print_note("new session");
+            return;
+        };
+        self.announce(conversation);
+        let joined = &conversation.joined;
         for event in &joined.history {
             self.last_answer.follow(event);
         }
-        if conversation.is_server_outdated() {
-            self.print_note(OUTDATED_SERVER);
-        }
-        self.print_note(&format!("session {}", joined.session));
         self.page.print(replay(&joined.history));
         match &joined.last_outcome {
             None if joined.history.is_empty() => {}
@@ -302,6 +325,26 @@ impl Screen {
         }
         for update in &joined.updates {
             self.show(update.clone());
+        }
+    }
+
+    fn announce(&mut self, conversation: &Conversation) {
+        if conversation.is_server_outdated() {
+            self.print_note(OUTDATED_SERVER);
+        }
+        self.print_note(&format!("session {}", conversation.joined.session));
+    }
+
+    async fn start(&mut self, client: &Client) -> Option<Conversation> {
+        match client.start().await {
+            Ok(conversation) => {
+                self.announce(&conversation);
+                Some(conversation)
+            }
+            Err(error) => {
+                self.print_error(&error.to_string());
+                None
+            }
         }
     }
 
@@ -344,34 +387,14 @@ impl Screen {
         Ok(())
     }
 
-    async fn execute(
-        &mut self,
-        command: SessionCommand,
-        client: &Client,
-        current: &Conversation,
-    ) -> Option<Conversation> {
-        let opened = match command {
-            SessionCommand::Copy => return None,
-            SessionCommand::List => {
-                match client.sessions().await {
-                    Ok(sessions) => self.print_note(&format!(
-                        "{}\n/resume <number> opens one",
-                        describe_sessions(&sessions)
-                    )),
-                    Err(error) => self.print_error(&error.to_string()),
-                }
-                return None;
-            }
-            SessionCommand::Resume(number) if number == current.joined.session => {
-                self.print_error("you are already in this session");
-                return None;
-            }
-            SessionCommand::Resume(number) => client.resume(number).await,
-            SessionCommand::New => client.start().await,
-        };
-        opened
-            .inspect_err(|error| self.print_error(&error.to_string()))
-            .ok()
+    async fn list_sessions(&mut self, client: &Client) {
+        match client.sessions().await {
+            Ok(sessions) => self.print_note(&format!(
+                "{}\n/resume <number> opens one",
+                describe_sessions(&sessions)
+            )),
+            Err(error) => self.print_error(&error.to_string()),
+        }
     }
 
     fn notify(&mut self, notice: &'static str) {
