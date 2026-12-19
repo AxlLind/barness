@@ -8,6 +8,7 @@ cap-std.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

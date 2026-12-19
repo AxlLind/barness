@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 use crate::config::SandboxConfig;
 
@@ -101,13 +102,14 @@ impl Sandbox {
     ) -> io::Result<ShellResult> {
         let timeout = requested_timeout.min(Duration::from_secs(self.config.max_command_seconds));
         let (reader, writer) = io::pipe()?;
-        let mut child = self
+        let child = self
             .command(script)
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer)
             .kill_on_drop(true)
             .spawn()?;
+        let mut group = ProcessGroup(child);
         let mut reader = Receiver::from_owned_fd(reader.into())?;
         let mut output = BoundedOutput::new(max_output_bytes);
 
@@ -115,7 +117,7 @@ impl Sandbox {
             let mut buffer = [0; 8192];
             loop {
                 match reader.read(&mut buffer).await? {
-                    0 => break child.wait().await,
+                    0 => break group.0.wait().await,
                     count => output.push(&buffer[..count]),
                 }
             }
@@ -131,7 +133,8 @@ impl Sandbox {
                 )
             }
             Err(_) => {
-                child.kill().await?;
+                group.kill();
+                group.0.wait().await?;
                 Exit::TimedOut(timeout)
             }
         };
@@ -142,8 +145,8 @@ impl Sandbox {
     }
 
     fn command(&self, script: &str) -> Command {
-        let mut command = Command::new("systemd-run");
-        command.args(["--user", "--scope", "--quiet", "--collect"]);
+        let mut command = Command::new("setsid");
+        command.args(["systemd-run", "--user", "--scope", "--quiet", "--collect"]);
         command.arg(format!("--property=MemoryMax={}", self.config.memory));
         command.args(["--property=MemorySwapMax=0", "--property=TasksMax=512"]);
         command.args(["--", "bwrap", "--ro-bind", "/usr", "/usr"]);
@@ -176,7 +179,6 @@ impl Sandbox {
             "--unshare-uts",
             "--unshare-cgroup-try",
             "--die-with-parent",
-            "--new-session",
             "--clearenv",
         ]);
         command.arg("--setenv").arg("HOME").arg(&self.home);
@@ -190,6 +192,23 @@ impl Sandbox {
         command.arg("--setenv").arg("PATH").arg(path);
         command.args(["--", "bash", "-c", script]);
         command
+    }
+}
+
+struct ProcessGroup(Child);
+
+impl ProcessGroup {
+    fn kill(&self) {
+        let leader = self.0.id().and_then(|id| Pid::from_raw(id as i32));
+        if let Some(leader) = leader {
+            let _ = kill_process_group(leader, Signal::KILL);
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -308,6 +327,26 @@ mod tests {
         sandbox.config.max_command_seconds = 1;
         let result = sandbox.run("sleep 5", TIMEOUT, MAX_OUTPUT_BYTES).await;
         assert_eq!(result.unwrap().exit, Exit::TimedOut(Duration::from_secs(1)));
+    }
+
+    #[tokio::test]
+    async fn a_command_stopped_while_it_starts_does_not_escape() {
+        let (_root, sandbox) = fixture();
+        for delay in (0..50_000).step_by(400) {
+            let mut work = Box::pin(sandbox.run("sleep 1; touch escaped", TIMEOUT, 100));
+            assert!(futures_util::poll!(&mut work).is_pending());
+            std::thread::sleep(Duration::from_micros(delay));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!sandbox.project().join("escaped").exists());
+    }
+
+    #[tokio::test]
+    async fn commands_have_no_terminal() {
+        let (_root, sandbox) = fixture();
+        let script = "(: < /dev/tty) 2>/dev/null || echo none";
+        let result = sandbox.run(script, TIMEOUT, MAX_OUTPUT_BYTES).await;
+        assert_eq!(result.unwrap().output, "none\n");
     }
 
     #[tokio::test]
