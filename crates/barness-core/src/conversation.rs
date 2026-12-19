@@ -104,10 +104,14 @@ async fn serve<M: Model>(
             at: SystemTime::now(),
         });
         let (queue, mut queued) = unbounded_channel();
+        let mut unfinished_answer = String::new();
         let outcome = {
             let mut work = pin!(agent.send(
                 &prompt,
-                |event| report(Update::Progress(event)),
+                |event| {
+                    follow_answer(&mut unfinished_answer, &event);
+                    report(Update::Progress(event));
+                },
                 &mut queued,
             ));
             loop {
@@ -125,12 +129,23 @@ async fn serve<M: Model>(
         };
         agent.stop_subagents().await;
         let unread = drain(&mut queued);
-        let outcome = match agent.session().finish_run(&outcome) {
+        let saved = agent
+            .keep_unfinished_answer(&unfinished_answer)
+            .and_then(|()| agent.session().finish_run(&outcome));
+        let outcome = match saved {
             Ok(()) => outcome,
             Err(error) => Outcome::Failed(error.to_string()),
         };
         drop(handled);
         report(Update::Stopped { outcome, unread });
+    }
+}
+
+fn follow_answer(unfinished: &mut String, event: &Event) {
+    match event {
+        Event::Delta(Delta::Text(text)) => unfinished.push_str(text),
+        Event::ContextUsed(_) | Event::Retrying { .. } => unfinished.clear(),
+        _ => {}
     }
 }
 
@@ -340,6 +355,30 @@ mod tests {
                     && output.content.starts_with("hi")
                     && *answer == text("done")
         ));
+    }
+
+    #[test]
+    fn an_answer_is_unfinished_until_it_is_complete_or_started_again() {
+        let text = |text: &str| Event::Delta(Delta::Text(text.into()));
+        let usage = crate::agent::ContextUsage {
+            tokens: 1,
+            window: None,
+        };
+        let retry = Event::Retrying {
+            problem: "connection lost".into(),
+            delay: Duration::ZERO,
+        };
+        for (events, expected) in [
+            (vec![text("one "), text("two")], "one two"),
+            (vec![text("one"), Event::ContextUsed(usage)], ""),
+            (vec![text("one "), retry, text("again")], "again"),
+        ] {
+            let mut unfinished = String::new();
+            for event in &events {
+                follow_answer(&mut unfinished, event);
+            }
+            assert_eq!(unfinished, expected);
+        }
     }
 
     #[test]

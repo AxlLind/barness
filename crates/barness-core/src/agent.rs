@@ -28,6 +28,7 @@ const EMPTY_ANSWER: &str = "Your last answer was empty. Continue with the work, 
                             or if it is done, answer with the result.";
 const CUT_OFF: &str = "length";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
+const UNFINISHED_ANSWER: &str = "[interrupted before this answer was finished]";
 const NO_REPORT: &str = "The work was stopped before this report was delivered. \
                          Any changes the subagent made are still there.";
 
@@ -250,6 +251,17 @@ impl<M: Model> Agent<M> {
                 on_event(Event::ToolFinished(output));
             }
         }
+    }
+
+    pub fn keep_unfinished_answer(&mut self, text: &str) -> Result<(), SessionError> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.session.append(Message::Assistant {
+            content: format!("{}\n\n{UNFINISHED_ANSWER}", text.trim_end()),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        })
     }
 
     pub async fn stop_subagents(&mut self) {

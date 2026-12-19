@@ -165,6 +165,17 @@ async fn read_to_stop(conversation: &mut Conversation) -> (String, Outcome) {
     }
 }
 
+async fn reopened(client: &Client, session: i64) -> Conversation {
+    loop {
+        let conversation = client.resume(session).await.unwrap();
+        if conversation.joined.updates.is_empty() {
+            return conversation;
+        }
+        drop(conversation);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn wait_until_idle(client: &Client) {
     while client.sessions().await.unwrap()[0].is_working {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -236,6 +247,31 @@ async fn any_client_can_stop_the_agent_and_everyone_hears_it() {
 }
 
 #[tokio::test]
+async fn a_stopped_answer_is_remembered() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send("count").await.unwrap();
+    fixture.allowed_words.add_permits(2);
+    read_text(&mut conversation, "one two ").await;
+    conversation.cancel().await.unwrap();
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    fixture.allowed_words.add_permits(100);
+
+    let mut again = reopened(&client, session).await;
+    let remembered = "one two\n\n[interrupted before this answer was finished]";
+    let expected = [
+        Event::UserMessage("count".into()),
+        Event::Delta(Delta::Text(remembered.into())),
+    ];
+    assert_eq!(again.joined.history, expected);
+    again.send("continue").await.unwrap();
+    assert_eq!(read_to_stop(&mut again).await.1, Outcome::Finished);
+}
+
+#[tokio::test]
 async fn a_client_that_stops_reading_is_dropped_without_hurting_others() {
     let (bursts, burst) = (40, 1_000);
     let fixture = Fixture::with_words(vec!["word ".into(); bursts * burst]).await;
@@ -299,9 +335,7 @@ async fn a_failure_and_unread_messages_are_kept_for_whoever_returns() {
         Some(Update::Stopped { outcome: Outcome::Failed(_), unread }) if unread == &["faster"]
     ));
     drop(again);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let later = client.resume(session).await.unwrap();
-    assert!(later.joined.updates.is_empty());
+    let later = reopened(&client, session).await;
     assert!(matches!(
         later.joined.last_outcome,
         Some(Outcome::Failed(_))
