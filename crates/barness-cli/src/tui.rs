@@ -1,10 +1,12 @@
 use std::error::Error;
 use std::io::{self, stdout};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
-use barness_core::{Conversation, Delta, Event as AgentEvent, Harness, Update};
+use barness_server::{
+    Client, ClientError, Conversation, Delta, Event as AgentEvent, Outcome, Update,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
 use ratatui::crossterm::event::{
@@ -22,11 +24,11 @@ use tokio::time::MissedTickBehavior;
 
 use crate::completion::Completer;
 use crate::input::{Action, Input};
+use crate::is_exit_command;
 use crate::page::Page;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
 };
-use crate::{AGENT_GONE, is_exit_command, problem};
 
 const MAX_INPUT_HEIGHT: u16 = 10;
 const MAX_SHOWN_SUGGESTIONS: usize = 10;
@@ -35,21 +37,24 @@ const NOTICE_TIME: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(20);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
-const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-d to quit";
+const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-c to leave";
+const STOP_HINT: &str = "press esc again to stop the agent";
+const OUTDATED_SERVER: &str = "the server is from an older build and will be replaced \
+                               once no agent is working";
+const INTERRUPTED: &str = "the last run was interrupted; tell the agent to continue";
 
 pub async fn converse(
-    harness: &Harness,
+    client: &Client,
     mut conversation: Conversation,
 ) -> Result<(), Box<dyn Error>> {
-    let prompts = harness.recent_prompts()?;
+    let prompts = client.recent_prompts().await?;
+    let mut completer = Completer::new(client, conversation.joined.project.clone());
     let mut screen = Screen::open(Input::new(prompts))?;
-    let mut completer = Completer::new(harness);
     screen.introduce(&conversation);
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut is_quitting = false;
     let mut is_changed = true;
-    loop {
+    'open: loop {
         if is_changed || screen.run.is_some() {
             screen.draw()?;
         }
@@ -59,7 +64,14 @@ pub async fn converse(
                 _ = clock.tick() => break,
                 update = conversation.next() => {
                     is_changed = true;
-                    screen.show(update.ok_or(AGENT_GONE)?);
+                    match update {
+                        Ok(update) => screen.receive(update),
+                        Err(ClientError::Closed | ClientError::Io(_)) => {
+                            conversation = client.resume(conversation.joined.session).await?;
+                            screen.introduce(&conversation);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
         }
@@ -73,50 +85,46 @@ pub async fn converse(
             if screen.scroll(&event) {
                 continue;
             }
-            screen.notice = None;
-            let is_working = screen.run.is_some();
-            match screen.input.handle(event) {
-                Some(Action::Submit(text)) if is_exit_command(&text) => is_quitting = true,
+            let last_notice = screen.notice.take();
+            let action = screen.input.handle(event);
+            if matches!(action, Some(Action::Submit(_))) {
+                screen.page.scroll_to_end();
+            }
+            match action {
+                Some(Action::Submit(text)) if is_exit_command(&text) => {
+                    break 'open;
+                }
+                Some(Action::Leave) => break 'open,
                 Some(Action::Submit(text)) => match SessionCommand::parse(&text) {
                     None => {
                         if let Some(run) = &mut screen.run {
                             run.queued = Some(text.clone());
                         }
-                        screen.page.scroll_to_end();
-                        conversation.send(text);
+                        if conversation.send(&text).await.is_err() {
+                            screen.input.put_back(&text);
+                        }
                     }
                     Some(SessionCommand::Copy) => screen.copy_answer()?,
-                    Some(_) if is_working => {
-                        screen.input.put_back(&text);
-                        screen.notify("press ctrl-c to cancel the run first");
-                    }
                     Some(command) => {
-                        if let Some(opened) = screen.execute(command, harness, &conversation) {
+                        if let Some(opened) = screen.execute(command, client, &conversation).await {
                             conversation = opened;
                             screen.introduce(&conversation);
                         }
                     }
                 },
-                Some(Action::Interrupt) if is_working => conversation.cancel(),
-                Some(Action::Interrupt) if !screen.input.is_empty() => screen.input.clear(),
-                Some(Action::Interrupt) => is_quitting = true,
-                Some(Action::Quit) => is_quitting |= !is_working,
+                Some(Action::Stop) if screen.run.is_none() => {}
+                Some(Action::Stop) if last_notice.is_some_and(|(_, text)| text == STOP_HINT) => {
+                    let _ = conversation.cancel().await;
+                }
+                Some(Action::Stop) => screen.notify(STOP_HINT),
                 None => {}
             }
             let typed = screen.input.typed();
-            screen.input.offer(completer.suggest(&typed));
-            if is_quitting {
-                conversation.cancel();
-                break;
-            }
-        }
-        if is_quitting && screen.run.is_none() {
-            drop(screen);
-            let session = conversation.session();
-            println!("to continue this session: barness resume {session}");
-            return Ok(());
+            screen.input.offer(completer.suggest(&typed).await);
         }
     }
+    screen.leave(&conversation);
+    Ok(())
 }
 
 fn waiting_event() -> io::Result<Option<Event>> {
@@ -153,7 +161,7 @@ impl SessionCommand {
 }
 
 struct Run {
-    started: Instant,
+    started: SystemTime,
     transcript: Transcript,
     queued: Option<String>,
     subagents: usize,
@@ -161,7 +169,7 @@ struct Run {
 
 impl Run {
     fn status(&self) -> String {
-        let elapsed = self.started.elapsed();
+        let elapsed = self.started.elapsed().unwrap_or_default();
         let seconds = elapsed.as_secs();
         let frame = elapsed.as_millis() / SPINNER_INTERVAL.as_millis();
         let spinner = SPINNER[frame as usize % SPINNER.len()];
@@ -172,7 +180,7 @@ impl Run {
         };
         match &self.queued {
             Some(message) => format!("{working} · queued: {}", printable(message)),
-            None => format!("{working} · enter to steer · ctrl-c to cancel"),
+            None => format!("{working} · enter to steer · esc esc to stop"),
         }
         .replace('\n', " ")
     }
@@ -256,16 +264,38 @@ impl Screen {
         })
     }
 
+    fn leave(self, conversation: &Conversation) {
+        let is_working = self.run.is_some();
+        drop(self);
+        if is_working {
+            println!("the agent keeps working");
+        }
+        let session = conversation.joined.session;
+        println!("to return to this session: barness resume {session}");
+    }
+
     fn introduce(&mut self, conversation: &Conversation) {
+        let joined = &conversation.joined;
         self.usage.clear();
         self.page = Page::default();
         self.last_answer = LastAnswer::default();
-        for event in conversation.history() {
+        self.run = None;
+        for event in &joined.history {
             self.last_answer.follow(event);
         }
-        let title = format!("session {}\n", conversation.session());
-        self.page.print(vec![Piece::new(Tone::Output, title)]);
-        self.page.print(replay(conversation.history()));
+        if conversation.is_server_outdated() {
+            self.print_note(OUTDATED_SERVER);
+        }
+        self.print_note(&format!("session {}", joined.session));
+        self.page.print(replay(&joined.history));
+        match &joined.last_outcome {
+            None if joined.history.is_empty() => {}
+            None => self.print_error(INTERRUPTED),
+            Some(outcome) => self.print_outcome(outcome),
+        }
+        for update in &joined.updates {
+            self.show(update.clone());
+        }
     }
 
     fn scroll(&mut self, event: &Event) -> bool {
@@ -304,16 +334,16 @@ impl Screen {
         Ok(())
     }
 
-    fn execute(
+    async fn execute(
         &mut self,
         command: SessionCommand,
-        harness: &Harness,
+        client: &Client,
         current: &Conversation,
     ) -> Option<Conversation> {
         let opened = match command {
             SessionCommand::Copy => return None,
             SessionCommand::List => {
-                match harness.sessions() {
+                match client.sessions().await {
                     Ok(sessions) => self.print_note(&format!(
                         "{}\n/resume <number> opens one",
                         describe_sessions(&sessions)
@@ -322,12 +352,12 @@ impl Screen {
                 }
                 return None;
             }
-            SessionCommand::Resume(number) if number == current.session() => {
+            SessionCommand::Resume(number) if number == current.joined.session => {
                 self.print_error("you are already in this session");
                 return None;
             }
-            SessionCommand::Resume(number) => harness.resume(number),
-            SessionCommand::New => harness.start(),
+            SessionCommand::Resume(number) => client.resume(number).await,
+            SessionCommand::New => client.start().await,
         };
         opened
             .inspect_err(|error| self.print_error(&error.to_string()))
@@ -345,22 +375,37 @@ impl Screen {
     }
 
     fn print_note(&mut self, note: &str) {
-        self.page
-            .print(vec![Piece::new(Tone::Output, format!("{note}\n"))]);
-        self.page.scroll_to_end();
+        let note = Piece::new(Tone::Output, format!("{note}\n"));
+        self.page.print_above_unfinished(note);
     }
 
     fn print_error(&mut self, problem: &str) {
-        self.page
-            .print(vec![Piece::new(Tone::Error, format!("{problem}\n"))]);
-        self.page.scroll_to_end();
+        let problem = Piece::new(Tone::Error, format!("{problem}\n"));
+        self.page.print_above_unfinished(problem);
+    }
+
+    fn print_outcome(&mut self, outcome: &Outcome) {
+        match outcome {
+            Outcome::Finished => {}
+            Outcome::Cancelled => self.print_error("stopped"),
+            Outcome::Failed(problem) => self.print_error(&format!("error: {problem}")),
+        }
+    }
+
+    fn receive(&mut self, mut update: Update) {
+        if let Update::Stopped { unread, .. } = &mut update
+            && !unread.is_empty()
+        {
+            self.input.put_back(&std::mem::take(unread).join("\n"));
+        }
+        self.show(update);
     }
 
     fn show(&mut self, update: Update) {
         match update {
-            Update::Started(prompt) => {
+            Update::Started { prompt, at } => {
                 self.run = Some(Run {
-                    started: Instant::now(),
+                    started: at,
                     transcript: Transcript::new(),
                     queued: None,
                     subagents: 0,
@@ -392,12 +437,12 @@ impl Screen {
                     self.page.print(run.transcript.finish());
                 }
                 if !unread.is_empty() {
-                    self.input.put_back(&unread.join("\n"));
+                    self.print_error(&format!(
+                        "the agent did not read: {}",
+                        printable(&unread.join("\n"))
+                    ));
                 }
-                if let Some(problem) = problem(outcome) {
-                    let problem = Piece::new(Tone::Error, problem + "\n");
-                    self.page.print(vec![problem]);
-                }
+                self.print_outcome(&outcome);
             }
         }
     }

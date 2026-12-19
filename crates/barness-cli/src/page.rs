@@ -54,6 +54,14 @@ impl Page {
         }
     }
 
+    pub fn print_above_unfinished(&mut self, piece: Piece) {
+        let unfinished = std::mem::take(&mut self.unfinished);
+        let markdown = self.markdown.clone();
+        self.print(vec![piece]);
+        self.unfinished = unfinished;
+        self.markdown = markdown;
+    }
+
     pub fn scroll(&mut self, rows: isize) {
         let from = self.scrolled_to.unwrap_or(self.last_top);
         let to = from.saturating_add_signed(rows);
@@ -300,6 +308,18 @@ mod tests {
         assert_eq!(rows[3], "after");
         page.scroll(isize::MIN);
         assert!(shown(&mut page, 20, 4)[0].starts_with('┌'));
+    }
+
+    #[test]
+    fn notes_do_not_break_the_line_being_written() {
+        let mut page = Page::default();
+        print(&mut page, "```\n- one");
+        page.print_above_unfinished(Piece::new(Tone::Output, "note\n"));
+        print(&mut page, " two\n- three");
+        assert_eq!(
+            shown(&mut page, 20, 4),
+            ["```", "note", "- one two", "- three"]
+        );
     }
 
     #[test]

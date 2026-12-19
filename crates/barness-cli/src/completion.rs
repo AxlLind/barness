@@ -1,9 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use barness_core::{Harness, SessionSummary};
+use barness_server::{Client, ListedSession};
 use ignore::WalkBuilder;
 
-use crate::transcript::printable;
+use crate::transcript::{describe_state, prompt_preview};
 
 const MAX_FILES: usize = 50_000;
 const MAX_SUGGESTIONS: usize = 50;
@@ -45,32 +45,41 @@ pub fn last_word(typed: &str) -> &str {
 }
 
 pub struct Completer<'a> {
-    harness: &'a Harness,
+    client: &'a Client,
+    project: PathBuf,
     files: Option<Vec<String>>,
+    sessions: Option<Vec<ListedSession>>,
 }
 
 impl<'a> Completer<'a> {
-    pub fn new(harness: &'a Harness) -> Self {
+    pub fn new(client: &'a Client, project: PathBuf) -> Self {
         Self {
-            harness,
+            client,
+            project,
             files: None,
+            sessions: None,
         }
     }
 
-    pub fn suggest(&mut self, typed: &str) -> Vec<Suggestion> {
+    pub async fn suggest(&mut self, typed: &str) -> Vec<Suggestion> {
         let query = Query::parse(typed);
         if !matches!(query, Some(Query::File(_))) {
             self.files = None;
+        }
+        if !matches!(query, Some(Query::Session(_))) {
+            self.sessions = None;
         }
         match query {
             None => Vec::new(),
             Some(Query::Command(typed)) => matching_commands(typed),
             Some(Query::Session(typed)) => {
-                matching_sessions(&self.harness.sessions().unwrap_or_default(), typed)
+                if self.sessions.is_none() {
+                    self.sessions = self.client.sessions().await.ok();
+                }
+                matching_sessions(self.sessions.as_deref().unwrap_or_default(), typed)
             }
             Some(Query::File(typed)) => {
-                let project = self.harness.project();
-                let files = self.files.get_or_insert_with(|| list_files(project));
+                let files = self.files.get_or_insert_with(|| list_files(&self.project));
                 matching_files(files, typed)
             }
         }
@@ -88,18 +97,22 @@ fn matching_commands(typed: &str) -> Vec<Suggestion> {
         .collect()
 }
 
-fn matching_sessions(sessions: &[SessionSummary], typed: &str) -> Vec<Suggestion> {
+fn matching_sessions(sessions: &[ListedSession], typed: &str) -> Vec<Suggestion> {
     let typed = typed.to_lowercase();
     sessions
         .iter()
         .filter(|session| {
-            session.id.to_string().starts_with(&typed)
-                || session.first_prompt.to_lowercase().contains(&typed)
+            session.summary.id.to_string().starts_with(&typed)
+                || session.summary.first_prompt.to_lowercase().contains(&typed)
         })
         .take(MAX_SUGGESTIONS)
         .map(|session| Suggestion {
-            text: session.id.to_string(),
-            note: printable(&session.first_prompt).replace(['\n', '\t'], " "),
+            text: session.summary.id.to_string(),
+            note: format!(
+                "{:<11}  {}",
+                describe_state(session),
+                prompt_preview(&session.summary.first_prompt)
+            ),
         })
         .collect()
 }
@@ -150,6 +163,7 @@ fn matching_files(files: &[String], typed: &str) -> Vec<Suggestion> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barness_server::SessionSummary;
     use std::fs;
     use std::time::SystemTime;
 
@@ -181,15 +195,22 @@ mod tests {
     #[test]
     fn sessions_match_by_number_or_prompt() {
         let sessions =
-            [(21, "Fix the parser"), (12, "explain\nthis")].map(|(id, prompt)| SessionSummary {
-                id,
-                last_used: SystemTime::UNIX_EPOCH,
-                first_prompt: prompt.into(),
+            [(21, "Fix the parser"), (12, "explain\nthis")].map(|(id, prompt)| ListedSession {
+                summary: SessionSummary {
+                    id,
+                    last_outcome: None,
+                    last_used: SystemTime::UNIX_EPOCH,
+                    first_prompt: prompt.into(),
+                },
+                is_working: true,
             });
         assert_eq!(texts(&matching_sessions(&sessions, "")), ["21", "12"]);
         assert_eq!(texts(&matching_sessions(&sessions, "1")), ["12"]);
         assert_eq!(texts(&matching_sessions(&sessions, "PARSER")), ["21"]);
-        assert_eq!(matching_sessions(&sessions, "12")[0].note, "explain this");
+        assert_eq!(
+            matching_sessions(&sessions, "12")[0].note,
+            "working      explain this"
+        );
     }
 
     #[test]

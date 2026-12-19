@@ -144,7 +144,7 @@ dependencies = [
 name = "barness-cli"
 version = "0.1.0"
 dependencies = [
- "barness-core",
+ "barness-server",
  "clap",
  "crossterm",
  "ignore",
@@ -171,6 +171,18 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+]
+
+[[package]]
+name = "barness-server"
+version = "0.1.0"
+dependencies = [
+ "barness-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
-use barness_core::{ContextUsage, Delta, Event, SessionSummary, ToolOutput};
+use barness_server::{ContextUsage, Delta, Event, ListedSession, Outcome, ToolOutput};
 use ratatui::style::{Color, Style};
 use serde_json::Value;
 
@@ -191,7 +191,7 @@ pub fn describe_usage(usage: ContextUsage) -> String {
     }
 }
 
-pub fn describe_sessions(sessions: &[SessionSummary]) -> String {
+pub fn describe_sessions(sessions: &[ListedSession]) -> String {
     if sessions.is_empty() {
         return "no sessions in this project yet".into();
     }
@@ -199,14 +199,37 @@ pub fn describe_sessions(sessions: &[SessionSummary]) -> String {
     sessions
         .iter()
         .take(MAX_LISTED_SESSIONS)
-        .map(|session| {
+        .map(|listed| {
+            let session = &listed.summary;
             let age = now.duration_since(session.last_used).unwrap_or_default();
-            let prompt = printable(&session.first_prompt).replace(['\n', '\t'], " ");
-            let prompt: String = prompt.chars().take(MAX_PROMPT_PREVIEW).collect();
-            format!("{:>5}  {:>8}  {prompt}", session.id, describe_age(age))
+            format!(
+                "{:>5}  {:<11}  {:>8}  {}",
+                session.id,
+                describe_state(listed),
+                describe_age(age),
+                prompt_preview(&session.first_prompt)
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn describe_state(session: &ListedSession) -> &'static str {
+    match &session.summary.last_outcome {
+        _ if session.is_working => "working",
+        None => "interrupted",
+        Some(Outcome::Finished) => "finished",
+        Some(Outcome::Cancelled) => "stopped",
+        Some(Outcome::Failed(_)) => "failed",
+    }
+}
+
+pub fn prompt_preview(prompt: &str) -> String {
+    printable(prompt)
+        .replace(['\n', '\t'], " ")
+        .chars()
+        .take(MAX_PROMPT_PREVIEW)
+        .collect()
 }
 
 fn describe_age(age: Duration) -> String {
@@ -334,6 +357,7 @@ fn shortened(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use barness_server::SessionSummary;
 
     fn joined(pieces: &[Piece]) -> String {
         pieces.iter().map(|piece| piece.text.as_str()).collect()
@@ -488,11 +512,25 @@ mod tests {
 
     #[test]
     fn sessions_are_listed_on_one_line_each() {
-        let session = SessionSummary {
-            id: 12,
-            last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
-            first_prompt: "fix\nthis".into(),
+        let session = |id, last_outcome, is_working| ListedSession {
+            summary: SessionSummary {
+                id,
+                last_outcome,
+                last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
+                first_prompt: "fix\nthis".into(),
+            },
+            is_working,
         };
-        assert_eq!(describe_sessions(&[session]), "   12    2h ago  fix this");
+        let sessions = [
+            session(12, Some(Outcome::Finished), false),
+            session(11, None, true),
+            session(9, None, false),
+        ];
+        assert_eq!(
+            describe_sessions(&sessions),
+            "   12  finished       2h ago  fix this\n   \
+             11  working        2h ago  fix this\n    \
+             9  interrupted    2h ago  fix this"
+        );
     }
 }

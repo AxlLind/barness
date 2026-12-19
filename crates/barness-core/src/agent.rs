@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -30,13 +31,13 @@ const INTERRUPTED: &str = "error: interrupted before this tool finished; its eff
 const NO_REPORT: &str = "The work was stopped before this report was delivered. \
                          Any changes the subagent made are still there.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
     pub tokens: u32,
     pub window: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     Delta(Delta),
     ContextUsed(ContextUsage),
@@ -121,12 +122,8 @@ impl<M: Model> Agent<M> {
         }
     }
 
-    pub fn session_id(&self) -> i64 {
-        self.session.id()
-    }
-
-    pub fn history(&self) -> &[Message] {
-        self.session.messages()
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     pub async fn send(
@@ -135,6 +132,7 @@ impl<M: Model> Agent<M> {
         mut on_event: impl FnMut(Event) + Send,
         inbox: &mut UnboundedReceiver<String>,
     ) -> Result<(), AgentError> {
+        self.session.start_run()?;
         self.prepare_history()?;
         self.session.append(Message::user(prompt))?;
 

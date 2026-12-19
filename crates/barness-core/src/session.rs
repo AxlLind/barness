@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -6,10 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -25,15 +27,21 @@ pub enum SessionError {
     ProjectPath,
     #[error("{0} was made by a different version of barness; delete it to start fresh")]
     DifferentSchema(PathBuf),
-    #[error("session {0} is in use by another barness")]
-    InUse(i64),
     #[error("there is no session {0} in this project")]
     NotFound(i64),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Outcome {
+    Finished,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: i64,
+    pub last_outcome: Option<Outcome>,
     pub last_used: SystemTime,
     pub first_prompt: String,
 }
@@ -51,7 +59,6 @@ pub struct Session {
     id: i64,
     messages: Vec<Message>,
     summary: Option<Summary>,
-    _lock: File,
 }
 
 impl Session {
@@ -63,7 +70,6 @@ impl Session {
         )?;
         let id = database.last_insert_rowid();
         Ok(Self {
-            _lock: lock(path, id)?,
             path: path.into(),
             id,
             database,
@@ -83,7 +89,8 @@ impl Session {
                         (SELECT json_extract(message, '$.content') FROM messages
                          WHERE session_id = sessions.id
                          AND json_extract(message, '$.role') = 'user'
-                         ORDER BY position LIMIT 1)
+                         ORDER BY position LIMIT 1),
+                        sessions.outcome
                  FROM sessions JOIN messages ON messages.session_id = sessions.id
                  WHERE sessions.project = ?1 AND sessions.parent_id IS NULL
                  GROUP BY sessions.id
@@ -91,13 +98,22 @@ impl Session {
             )?
             .query_map([text(project)?], |row| {
                 let last_used = Duration::from_millis(row.get::<_, i64>(1)?.unsigned_abs());
-                Ok(SessionSummary {
+                let summary = SessionSummary {
                     id: row.get(0)?,
+                    last_outcome: None,
                     last_used: UNIX_EPOCH + last_used,
                     first_prompt: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                })
+                };
+                Ok((summary, row.get(3)?))
             })?
-            .collect::<Result<_, _>>()?;
+            .map(|row| {
+                let (summary, outcome) = row?;
+                Ok(SessionSummary {
+                    last_outcome: decoded(outcome)?,
+                    ..summary
+                })
+            })
+            .collect::<Result<_, SessionError>>()?;
         Ok(summaries)
     }
 
@@ -112,7 +128,6 @@ impl Session {
         if !exists {
             return Err(SessionError::NotFound(id));
         }
-        let lock = lock(path, id)?;
         let messages = database
             .prepare("SELECT message FROM messages WHERE session_id = ?1 ORDER BY position")?
             .query_map([id], |row| row.get::<_, String>(0))?
@@ -137,8 +152,31 @@ impl Session {
             id,
             messages,
             summary,
-            _lock: lock,
         })
+    }
+
+    pub fn start_run(&self) -> Result<(), SessionError> {
+        self.set_outcome(None)
+    }
+
+    pub fn finish_run(&self, outcome: &Outcome) -> Result<(), SessionError> {
+        self.set_outcome(Some(serde_json::to_string(outcome)?))
+    }
+
+    fn set_outcome(&self, outcome: Option<String>) -> Result<(), SessionError> {
+        self.database.execute(
+            "UPDATE sessions SET outcome = ?1 WHERE id = ?2",
+            params![outcome, self.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_outcome(&self) -> Result<Option<Outcome>, SessionError> {
+        decoded(self.database.query_row(
+            "SELECT outcome FROM sessions WHERE id = ?1",
+            [self.id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn append(&mut self, message: Message) -> Result<(), SessionError> {
@@ -290,18 +328,10 @@ fn open(path: &Path) -> Result<Connection, SessionError> {
     Ok(database)
 }
 
-fn lock(database: &Path, session: i64) -> Result<File, SessionError> {
-    let directory = database.with_file_name("locks");
-    fs::create_dir_all(&directory)?;
-    let file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(directory.join(session.to_string()))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(SessionError::InUse(session)),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
+fn decoded(outcome: Option<String>) -> Result<Option<Outcome>, SessionError> {
+    Ok(outcome
+        .map(|outcome| serde_json::from_str(&outcome))
+        .transpose()?)
 }
 
 fn text(path: &Path) -> Result<&str, SessionError> {
@@ -393,16 +423,23 @@ mod tests {
     }
 
     #[test]
-    fn a_session_in_use_cannot_be_resumed() {
+    fn the_last_outcome_is_forgotten_when_a_new_run_starts() {
         let fixture = Fixture::new();
         let mut session = fixture.create();
         session.append(Message::user("one")).unwrap();
-        assert!(matches!(
-            Session::resume(&fixture.database, Path::new(PROJECT), session.id()),
-            Err(SessionError::InUse(id)) if id == session.id()
-        ));
-        drop(session);
-        assert!(fixture.resume().is_some());
+        for outcome in [
+            Outcome::Finished,
+            Outcome::Cancelled,
+            Outcome::Failed("no model".into()),
+        ] {
+            session.start_run().unwrap();
+            assert_eq!(fixture.resume().unwrap().last_outcome().unwrap(), None);
+            session.finish_run(&outcome).unwrap();
+            let listed = Session::list(&fixture.database, Path::new(PROJECT)).unwrap();
+            assert_eq!(listed[0].last_outcome, Some(outcome.clone()));
+            let resumed = fixture.resume().unwrap();
+            assert_eq!(resumed.last_outcome().unwrap(), Some(outcome));
+        }
     }
 
     #[test]

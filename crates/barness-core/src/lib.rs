@@ -13,8 +13,8 @@ mod subagent;
 mod tools;
 
 pub use agent::{ContextUsage, Event};
-pub use conversation::{Conversation, Outcome, Update};
+pub use conversation::{Conversation, Update};
 pub use harness::{Harness, HarnessError};
 pub use model::Delta;
-pub use session::SessionSummary;
+pub use session::{Outcome, SessionSummary};
 pub use tools::ToolOutput;

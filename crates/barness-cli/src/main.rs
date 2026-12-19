@@ -10,14 +10,10 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
-use barness_core::{Conversation, Harness, Outcome, Update};
+use barness_server::Client;
 use clap::{Parser, Subcommand};
-use ratatui::backend::IntoCrossterm;
-use tokio::signal::unix::{SignalKind, signal};
 
-use transcript::{Piece, Transcript, describe_sessions, style};
-
-const AGENT_GONE: &str = "the agent stopped unexpectedly";
+use transcript::describe_sessions;
 
 #[derive(Parser)]
 #[command(
@@ -32,115 +28,60 @@ struct Arguments {
 
 #[derive(Debug, PartialEq, Subcommand)]
 enum Action {
-    #[command(about = "Answer one prompt and exit")]
-    Run {
-        #[arg(required = true, trailing_var_arg = true)]
-        prompt: Vec<String>,
-    },
-    #[command(about = "Open an earlier session, or answer one prompt in it and exit")]
+    #[command(about = "Open an earlier session")]
     Resume {
         #[arg(help = "The session to open [default: the latest]")]
         number: Option<i64>,
-        #[arg(trailing_var_arg = true)]
-        prompt: Vec<String>,
     },
     #[command(about = "List the sessions of this project")]
     Sessions,
+    #[command(about = "Run the server that the agents work in; started automatically")]
+    Serve,
 }
 
 fn is_exit_command(line: &str) -> bool {
     matches!(line.trim(), "quit" | "exit")
 }
 
-fn problem(outcome: Outcome) -> Option<String> {
-    match outcome {
-        Outcome::Finished => None,
-        Outcome::Cancelled => Some("cancelled".into()),
-        Outcome::Failed(error) => Some(format!("error: {error}")),
-    }
-}
-
-fn print_plain(pieces: Vec<Piece>, with_colors: bool) -> io::Result<()> {
-    let mut output = stdout().lock();
-    for Piece { tone, text } in pieces {
-        if with_colors {
-            write!(output, "{}", style(tone).into_crossterm().apply(text))?;
-        } else {
-            write!(output, "{text}")?;
-        }
-    }
-    output.flush()
-}
-
-async fn run_once(mut conversation: Conversation, prompt: String) -> Result<bool, Box<dyn Error>> {
-    let with_colors = stdout().is_terminal();
-    let mut transcript = Transcript::new();
-    let mut interrupts = signal(SignalKind::interrupt())?;
-    conversation.send(prompt);
-    loop {
-        let update = tokio::select! {
-            update = conversation.next() => update.ok_or(AGENT_GONE)?,
-            _ = interrupts.recv() => {
-                conversation.cancel();
-                continue;
-            }
-        };
-        match update {
-            Update::Started(_) => {}
-            Update::Progress(event) => print_plain(transcript.render(&event), with_colors)?,
-            Update::Stopped { outcome, .. } => {
-                print_plain(transcript.finish(), with_colors)?;
-                let problem = problem(outcome);
-                if let Some(problem) = &problem {
-                    eprintln!("{problem}");
-                }
-                return Ok(problem.is_none());
-            }
-        }
-    }
-}
-
-async fn run() -> Result<bool, Box<dyn Error>> {
+async fn run() -> Result<(), Box<dyn Error>> {
     let arguments = Arguments::parse();
-    let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
-    let harness = Harness::open(&home, &std::env::current_dir()?)?;
-
-    let (session, prompt) = match arguments.action {
-        None => (None, Vec::new()),
-        Some(Action::Run { prompt }) => (None, prompt),
-        Some(Action::Resume { number, prompt }) => {
-            let number = number.map_or_else(|| latest_session(&harness), Ok)?;
-            (Some(number), prompt)
-        }
+    let runtime = variable("XDG_RUNTIME_DIR")?;
+    if arguments.action == Some(Action::Serve) {
+        return Ok(barness_server::serve(&variable("HOME")?, &runtime).await?);
+    }
+    let client = Client::new(runtime, std::env::current_dir()?)?;
+    let session = match arguments.action {
         Some(Action::Sessions) => {
-            writeln!(stdout(), "{}", describe_sessions(&harness.sessions()?))?;
-            return Ok(true);
+            let sessions = describe_sessions(&client.sessions().await?);
+            return Ok(writeln!(stdout(), "{sessions}")?);
         }
+        Some(Action::Resume { number }) => Some(match number {
+            Some(number) => number,
+            None => latest_session(&client).await?,
+        }),
+        _ => None,
     };
-    let interactive = prompt.is_empty();
-    if interactive && !(stdin().is_terminal() && stdout().is_terminal()) {
-        return Err(
-            "a conversation needs a terminal; to answer one prompt, use barness run".into(),
-        );
+    if !(stdin().is_terminal() && stdout().is_terminal()) {
+        return Err("a conversation needs a terminal".into());
     }
     let conversation = match session {
-        Some(number) => harness.resume(number)?,
-        None => harness.start()?,
+        Some(number) => client.resume(number).await?,
+        None => client.start().await?,
     };
-    if interactive {
-        tui::converse(&harness, conversation).await?;
-        Ok(true)
-    } else {
-        eprintln!("session {}", conversation.session());
-        run_once(conversation, prompt.join(" ")).await
-    }
+    tui::converse(&client, conversation).await
 }
 
-fn latest_session(harness: &Harness) -> Result<i64, Box<dyn Error>> {
-    let sessions = harness.sessions()?;
+fn variable(name: &str) -> Result<PathBuf, String> {
+    let value = std::env::var_os(name).ok_or(format!("{name} is not set"))?;
+    Ok(value.into())
+}
+
+async fn latest_session(client: &Client) -> Result<i64, Box<dyn Error>> {
+    let sessions = client.sessions().await?;
     let latest = sessions.first();
     Ok(latest
         .ok_or("there is no session to continue in this project")?
+        .summary
         .id)
 }
 
@@ -152,13 +93,13 @@ fn is_closed_pipe(error: &(dyn Error + 'static)) -> bool {
 
 #[tokio::main]
 async fn main() {
-    let succeeded = run().await.unwrap_or_else(|error| {
-        if !is_closed_pipe(error.as_ref()) {
-            eprintln!("{error}");
-        }
-        false
-    });
-    std::process::exit(i32::from(!succeeded))
+    let Err(error) = run().await else {
+        return;
+    };
+    if !is_closed_pipe(error.as_ref()) {
+        eprintln!("{error}");
+    }
+    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -171,30 +112,16 @@ mod tests {
     }
 
     #[test]
-    fn subcommands_choose_the_session_and_prompt() {
-        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect();
-        let resume = |number, prompt| {
-            Some(Action::Resume {
-                number,
-                prompt: words(prompt),
-            })
-        };
+    fn subcommands_choose_the_session() {
         for (line, expected) in [
             ("", None),
             ("sessions", Some(Action::Sessions)),
-            (
-                "run explain ls -la",
-                Some(Action::Run {
-                    prompt: words("explain ls -la"),
-                }),
-            ),
-            ("resume", resume(None, "")),
-            ("resume 12", resume(Some(12), "")),
-            ("resume 12 fix --this", resume(Some(12), "fix --this")),
+            ("resume", Some(Action::Resume { number: None })),
+            ("resume 12", Some(Action::Resume { number: Some(12) })),
         ] {
             assert_eq!(parsed(line).unwrap(), expected, "{line}");
         }
-        for line in ["fix it", "run", "resume the work", "sessions 3"] {
+        for line in ["fix it", "resume the work", "resume 12 more", "sessions 3"] {
             assert!(parsed(line).is_err(), "{line}");
         }
     }

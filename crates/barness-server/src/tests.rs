@@ -1,0 +1,357 @@
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use std::{fs, io};
+
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+
+use crate::{Client, ClientError, Conversation, Delta, Event, Outcome, ServerError, Update, serve};
+
+const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
+const BROKEN_WORD: &str = "\"";
+const MODELS: &str = r#"{"data":[]}"#;
+
+struct Fixture {
+    root: TempDir,
+    allowed_words: Arc<Semaphore>,
+    server: Option<Server>,
+}
+
+struct Server {
+    runtime: Runtime,
+    work: JoinHandle<Result<(), ServerError>>,
+}
+
+impl Server {
+    async fn kill(self) {
+        let stop = move || self.runtime.shutdown_timeout(Duration::from_secs(5));
+        tokio::task::spawn_blocking(stop).await.unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.runtime.shutdown_background();
+        }
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_words(WORDS.iter().map(|&word| word.to_owned()).collect()).await
+    }
+
+    async fn with_words(words: Vec<String>) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = model.local_addr().unwrap();
+        let allowed_words = Arc::new(Semaphore::new(0));
+        tokio::spawn(answer_requests(model, words.into(), allowed_words.clone()));
+        for folder in ["run", "project/.git", "other/.git", ".config/barness"] {
+            fs::create_dir_all(root.path().join(folder)).unwrap();
+        }
+        fs::write(
+            root.path().join(".config/barness/config.toml"),
+            format!("[model]\nbase_url = \"http://{address}\"\n"),
+        )
+        .unwrap();
+        let server = Some(start_server(&root).await);
+        Self {
+            root,
+            allowed_words,
+            server,
+        }
+    }
+
+    fn client_in(&self, folder: &str) -> Client {
+        let root = self.root.path();
+        Client::new(root.join("run"), root.join(folder)).unwrap()
+    }
+
+    fn client(&self) -> Client {
+        self.client_in("project")
+    }
+
+    async fn restart_server(&mut self) {
+        self.server.take().unwrap().kill().await;
+        self.server = Some(start_server(&self.root).await);
+    }
+}
+
+async fn start_server(root: &TempDir) -> Server {
+    let home = root.path().to_owned();
+    let runtime = home.join("run");
+    let socket = runtime.join("barness.sock");
+    let _ = fs::remove_file(&socket);
+    let own_runtime = Runtime::new().unwrap();
+    let work = own_runtime.spawn(async move { serve(&home, &runtime).await });
+    wait_until(|| UnixStream::connect(&socket).is_ok()).await;
+    Server {
+        runtime: own_runtime,
+        work,
+    }
+}
+
+async fn wait_until(mut is_done: impl FnMut() -> bool) {
+    while !is_done() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn answer_requests(listener: TcpListener, words: Arc<[String]>, allowed: Arc<Semaphore>) {
+    while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(answer(stream, words.clone(), allowed.clone()));
+    }
+}
+
+async fn answer(
+    mut stream: TcpStream,
+    words: Arc<[String]>,
+    allowed: Arc<Semaphore>,
+) -> io::Result<()> {
+    let mut request = vec![0; 4096];
+    let length = stream.read(&mut request).await?;
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+        .await?;
+    if request[..length].starts_with(b"GET") {
+        return stream.write_all(MODELS.as_bytes()).await;
+    }
+    for word in words.iter() {
+        allowed.acquire().await.unwrap().forget();
+        let delta = format!(r#"{{"choices":[{{"delta":{{"content":"{word}"}}}}]}}"#);
+        stream
+            .write_all(format!("data: {delta}\n\n").as_bytes())
+            .await?;
+    }
+    let end = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+    stream
+        .write_all(format!("data: {end}\n\ndata: [DONE]\n\n").as_bytes())
+        .await
+}
+
+fn text_in(updates: &[Update]) -> String {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::Progress(Event::Delta(Delta::Text(text))) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn read_text(conversation: &mut Conversation, expected: &str) {
+    let mut text = String::new();
+    while text != expected {
+        text.push_str(&text_in(&[conversation.next().await.unwrap()]));
+    }
+}
+
+async fn read_to_stop(conversation: &mut Conversation) -> (String, Outcome) {
+    let mut updates = Vec::new();
+    loop {
+        let update = conversation.next().await.unwrap();
+        if let Update::Stopped { outcome, .. } = update {
+            return (text_in(&updates), outcome);
+        }
+        updates.push(update);
+    }
+}
+
+async fn wait_until_idle(client: &Client) {
+    while client.sessions().await.unwrap()[0].is_working {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn joining_during_an_answer_misses_and_repeats_nothing() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut first = client.start().await.unwrap();
+    first.send("count").await.unwrap();
+    fixture.allowed_words.add_permits(2);
+    read_text(&mut first, "one two ").await;
+
+    let mut second = client.resume(first.joined.session).await.unwrap();
+    assert!(matches!(
+        second.joined.updates.as_slice(),
+        [Update::Started { prompt, .. }, Update::Progress(Event::Delta(Delta::Text(text)))]
+            if prompt == "count" && text == "one two "
+    ));
+    fixture.allowed_words.add_permits(2);
+    let expected = ("three four".to_owned(), Outcome::Finished);
+    assert_eq!(read_to_stop(&mut second).await, expected);
+    assert_eq!(read_to_stop(&mut first).await, expected);
+}
+
+#[tokio::test]
+async fn leaving_right_after_sending_keeps_the_agent_working() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send("count").await.unwrap();
+    drop(conversation);
+    while client.sessions().await.unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client.sessions().await.unwrap()[0].is_working);
+
+    fixture.allowed_words.add_permits(WORDS.len());
+    wait_until_idle(&client).await;
+    let listed = client.sessions().await.unwrap();
+    assert_eq!(listed[0].summary.last_outcome, Some(Outcome::Finished));
+    let again = client.resume(session).await.unwrap();
+    assert!(again.joined.updates.is_empty());
+    assert_eq!(again.joined.last_outcome, Some(Outcome::Finished));
+    assert_eq!(
+        again.joined.history,
+        [
+            Event::UserMessage("count".into()),
+            Event::Delta(Delta::Text(WORDS.concat())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn any_client_can_stop_the_agent_and_everyone_hears_it() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut first = client.start().await.unwrap();
+    first.send("count").await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    read_text(&mut first, "one ").await;
+    let mut second = client.resume(first.joined.session).await.unwrap();
+    second.cancel().await.unwrap();
+    assert_eq!(read_to_stop(&mut first).await.1, Outcome::Cancelled);
+    assert_eq!(read_to_stop(&mut second).await.1, Outcome::Cancelled);
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_dropped_without_hurting_others() {
+    let (bursts, burst) = (40, 1_000);
+    let fixture = Fixture::with_words(vec!["word ".into(); bursts * burst]).await;
+    let client = fixture.client();
+    let mut reading = client.start().await.unwrap();
+    let mut stuck = client.resume(reading.joined.session).await.unwrap();
+    reading.send("count").await.unwrap();
+    for _ in 0..bursts {
+        fixture.allowed_words.add_permits(burst);
+        read_text(&mut reading, &"word ".repeat(burst)).await;
+    }
+    assert_eq!(read_to_stop(&mut reading).await.1, Outcome::Finished);
+
+    let problem = loop {
+        if let Err(problem) = stuck.next().await {
+            break problem;
+        }
+    };
+    assert!(matches!(problem, ClientError::Closed));
+}
+
+#[tokio::test]
+async fn a_restart_leaves_the_session_interrupted_until_it_is_continued() {
+    let mut fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send("count").await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    read_text(&mut conversation, "one ").await;
+    fixture.restart_server().await;
+
+    let listed = client.sessions().await.unwrap();
+    assert!(!listed[0].is_working && listed[0].summary.last_outcome.is_none());
+    let mut again = client.resume(session).await.unwrap();
+    assert_eq!(again.joined.last_outcome, None);
+    fixture.allowed_words.add_permits(100);
+    again.send("continue").await.unwrap();
+    let (text, outcome) = read_to_stop(&mut again).await;
+    assert_eq!((text, outcome), (WORDS.concat(), Outcome::Finished));
+}
+
+#[tokio::test]
+async fn a_failure_and_unread_messages_are_kept_for_whoever_returns() {
+    let fixture = Fixture::with_words(vec!["one ".into(), BROKEN_WORD.into()]).await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send("count").await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    read_text(&mut conversation, "one ").await;
+    conversation.send("faster").await.unwrap();
+    drop(conversation);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.allowed_words.add_permits(1);
+    wait_until_idle(&client).await;
+
+    let again = client.resume(session).await.unwrap();
+    assert!(matches!(
+        again.joined.updates.last(),
+        Some(Update::Stopped { outcome: Outcome::Failed(_), unread }) if unread == &["faster"]
+    ));
+    drop(again);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let later = client.resume(session).await.unwrap();
+    assert!(later.joined.updates.is_empty());
+    assert!(matches!(
+        later.joined.last_outcome,
+        Some(Outcome::Failed(_))
+    ));
+}
+
+#[tokio::test]
+async fn sessions_of_other_projects_cannot_be_joined_even_while_open() {
+    let fixture = Fixture::new().await;
+    let conversation = fixture.client().start().await.unwrap();
+    let elsewhere = fixture.client_in("other");
+    assert!(matches!(
+        elsewhere.resume(conversation.joined.session).await,
+        Err(ClientError::Refused(_))
+    ));
+}
+
+#[tokio::test]
+async fn only_one_server_runs_at_a_time() {
+    let fixture = Fixture::new().await;
+    let home = fixture.root.path();
+    assert!(matches!(
+        serve(home, &PathBuf::from(home).join("run")).await,
+        Err(ServerError::AlreadyRunning)
+    ));
+}
+
+#[tokio::test]
+async fn an_older_server_is_replaced_only_when_no_agent_is_working() {
+    let mut fixture = Fixture::new().await;
+    let mut client = fixture.client();
+    client.build += 1;
+    let mut conversation = fixture.client().start().await.unwrap();
+    conversation.send("count").await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    read_text(&mut conversation, "one ").await;
+    assert!(
+        client
+            .resume(conversation.joined.session)
+            .await
+            .unwrap()
+            .is_server_outdated()
+    );
+
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    let config = fixture.root.path().join(".config/barness/config.toml");
+    fs::write(config, "from_a_newer_build = true").unwrap();
+    assert!(client.try_connect().await.unwrap().is_none());
+    let server = fixture.server.take().unwrap();
+    server.work.await.unwrap().unwrap();
+    server.runtime.shutdown_background();
+}

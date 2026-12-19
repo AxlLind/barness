@@ -8,7 +8,7 @@ name = "barness"
 path = "src/main.rs"
 
 [dependencies]
-barness-core.workspace = true
+barness-server.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 ignore.workspace = true

@@ -14,10 +14,17 @@ This is the most important rule in this repository. Never write code comments in
 
 ## Layout
 
-- `crates/barness-core`: agent loop, subagents, model client, tools, sandbox, and SQLite session store. It must not depend on any user interface. Interfaces use only what `lib.rs` exports: `Harness` finds, starts, and resumes sessions in one project, and `Conversation` is one running agent.
-- `crates/barness-cli`: the `barness` command, a thin frontend over the core.
+- `crates/barness-core`: agent loop, subagents, model client, tools, sandbox, and SQLite session store. It knows nothing about sockets or interfaces. Only the server uses it, through `Harness`, which finds, starts, and resumes sessions in one project, and `Conversation`, which is one running agent.
+- `crates/barness-server`: keeps the open sessions running and lets interfaces join and leave them over a Unix socket, one JSON object per line. `serve` runs the server. `Client` connects to it and starts it when needed.
+- `crates/barness-cli`: the `barness` command, which is the interface and also contains the server as `barness serve`. Interfaces use only `Client` and the types that `barness-server` exports.
 - `~/.config/barness/`: `config.toml` is the only configuration, defined in `config.rs`, and `AGENTS.md` holds the user's instructions for every project. Nothing specific to one language or toolchain belongs in the code.
 - `scripts/vllm.sh`: starts and stops the local test model.
+
+## Server
+
+- It runs as the systemd user unit `barness`. Use `journalctl --user --unit barness` for its output and `systemctl --user stop barness` to stop it. Close open interfaces first, since they start it again.
+- After a rebuild, the next `barness` replaces an older server once no agent is working.
+- It must never listen on a network port. Agents share the network, so a port would let them out of their sandbox.
 
 ## Model independence
 

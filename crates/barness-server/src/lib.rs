@@ -1,0 +1,11 @@
+mod client;
+mod open_sessions;
+mod protocol;
+mod server;
+#[cfg(test)]
+mod tests;
+
+pub use barness_core::{ContextUsage, Delta, Event, Outcome, SessionSummary, ToolOutput, Update};
+pub use client::{Client, ClientError, Conversation};
+pub use protocol::{Joined, ListedSession};
+pub use server::{ServerError, serve};

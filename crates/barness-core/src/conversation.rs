@@ -1,26 +1,26 @@
 use std::pin::pin;
+use std::sync::Arc;
+use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::agent::{Agent, AgentError, Event, drain};
 use crate::model::{Delta, Message, Model};
+use crate::session::{Outcome, SessionError};
 use crate::tools::ToolOutput;
 
 enum Command {
-    Message(String),
+    Message(String, Arc<()>),
     Cancel,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Outcome {
-    Finished,
-    Cancelled,
-    Failed(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Update {
-    Started(String),
+    Started {
+        prompt: String,
+        at: SystemTime,
+    },
     Progress(Event),
     Stopped {
         outcome: Outcome,
@@ -32,25 +32,31 @@ pub enum Update {
 pub struct Conversation {
     session: i64,
     history: Vec<Event>,
+    last_outcome: Option<Outcome>,
+    unhandled: Arc<()>,
     commands: UnboundedSender<Command>,
     updates: UnboundedReceiver<Update>,
 }
 
 impl Conversation {
-    pub(crate) fn start<M: Model>(agent: Agent<M>) -> Self {
-        let session = agent.session_id();
-        let history = agent.history().iter().flat_map(events_of).collect();
+    pub(crate) fn start<M: Model>(agent: Agent<M>) -> Result<Self, SessionError> {
+        let session = agent.session().id();
+        let history = agent.session().messages();
+        let history = history.iter().flat_map(events_of).collect();
+        let last_outcome = agent.session().last_outcome()?;
         let (commands, received) = unbounded_channel();
         let (reported, updates) = unbounded_channel();
         tokio::spawn(serve(agent, received, move |update| {
             let _ = reported.send(update);
         }));
-        Self {
+        Ok(Self {
             session,
             history,
+            last_outcome,
+            unhandled: Arc::new(()),
             commands,
             updates,
-        }
+        })
     }
 
     pub fn session(&self) -> i64 {
@@ -61,8 +67,17 @@ impl Conversation {
         &self.history
     }
 
+    pub fn last_outcome(&self) -> Option<&Outcome> {
+        self.last_outcome.as_ref()
+    }
+
+    pub fn is_working(&self) -> bool {
+        Arc::strong_count(&self.unhandled) > 1
+    }
+
     pub fn send(&self, message: impl Into<String>) {
-        let _ = self.commands.send(Command::Message(message.into()));
+        let command = Command::Message(message.into(), self.unhandled.clone());
+        let _ = self.commands.send(command);
     }
 
     pub fn cancel(&self) {
@@ -80,10 +95,14 @@ async fn serve<M: Model>(
     report: impl Fn(Update) + Send + Sync,
 ) {
     while let Some(command) = commands.recv().await {
-        let Command::Message(prompt) = command else {
+        let Command::Message(prompt, unhandled) = command else {
             continue;
         };
-        report(Update::Started(prompt.clone()));
+        let mut handled = vec![unhandled];
+        report(Update::Started {
+            prompt: prompt.clone(),
+            at: SystemTime::now(),
+        });
         let (queue, mut queued) = unbounded_channel();
         let outcome = {
             let mut work = pin!(agent.send(
@@ -95,7 +114,8 @@ async fn serve<M: Model>(
                 tokio::select! {
                     result = &mut work => break result.into(),
                     command = commands.recv() => match command {
-                        Some(Command::Message(message)) => {
+                        Some(Command::Message(message, unhandled)) => {
+                            handled.push(unhandled);
                             let _ = queue.send(message);
                         }
                         Some(Command::Cancel) | None => break Outcome::Cancelled,
@@ -105,6 +125,11 @@ async fn serve<M: Model>(
         };
         agent.stop_subagents().await;
         let unread = drain(&mut queued);
+        let outcome = match agent.session().finish_run(&outcome) {
+            Ok(()) => outcome,
+            Err(error) => Outcome::Failed(error.to_string()),
+        };
+        drop(handled);
         report(Update::Stopped { outcome, unread });
     }
 }
@@ -154,13 +179,12 @@ mod tests {
     use super::*;
     use crate::agent::tests::{Fixture, ScriptedModel, calls, says, shell, starts};
     use crate::model::Turn;
-    use crate::session::{Session, SessionError};
     use std::time::Duration;
 
     const WAIT: &str = r#"{"command":"sleep 30","timeout_seconds":60}"#;
 
     fn start(fixture: &Fixture, turns: impl IntoIterator<Item = Turn>) -> Conversation {
-        Conversation::start(fixture.agent(ScriptedModel::new(turns)))
+        Conversation::start(fixture.agent(ScriptedModel::new(turns))).unwrap()
     }
 
     async fn wait_for_tool(conversation: &mut Conversation) {
@@ -191,10 +215,10 @@ mod tests {
         let fixture = Fixture::new();
         let mut conversation = start(&fixture, [says("hi")]);
         conversation.send("hello");
-        assert_eq!(
+        assert!(matches!(
             conversation.next().await.unwrap(),
-            Update::Started("hello".into())
-        );
+            Update::Started { prompt, .. } if prompt == "hello"
+        ));
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
     }
@@ -210,6 +234,7 @@ mod tests {
         conversation.cancel();
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Cancelled, &["first", "second"]));
+        assert!(!conversation.is_working());
 
         conversation.send("again");
         let update = wait_for_stop(&mut conversation).await;
@@ -228,7 +253,7 @@ mod tests {
             ],
             [shell("echo started > started; sleep 5; touch too-late")],
         );
-        let mut conversation = Conversation::start(fixture.agent(model));
+        let mut conversation = Conversation::start(fixture.agent(model)).unwrap();
         conversation.send("go");
         wait_for_tool(&mut conversation).await;
         let started = fixture.project().join("started");
@@ -282,21 +307,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_sent_as_a_run_ends_counts_as_work() {
+        let fixture = Fixture::new();
+        let mut conversation = start(&fixture, [says("one"), says("two")]);
+        conversation.send("first");
+        while conversation.is_working() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        conversation.send("second");
+        wait_for_stop(&mut conversation).await;
+        assert!(conversation.is_working());
+        wait_for_stop(&mut conversation).await;
+        assert!(!conversation.is_working());
+    }
+
+    #[tokio::test]
     async fn history_is_told_in_events() {
         let fixture = Fixture::new();
         let mut first = start(&fixture, [shell("echo hi"), says("done")]);
         assert!(first.history().is_empty());
         first.send("go");
         wait_for_stop(&mut first).await;
-        let database = fixture.database();
-        let id = first.session();
         drop(first);
-        while matches!(
-            Session::resume(&database, fixture.project(), id),
-            Err(SessionError::InUse(_))
-        ) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
 
         let again = start(&fixture, []);
         let text = |text: &str| Event::Delta(Delta::Text(text.into()));

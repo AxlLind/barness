@@ -1,0 +1,143 @@
+use std::fs::{self, File, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use barness_core::{Harness, HarnessError};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+
+use crate::open_sessions::{OpenSessions, Visit};
+use crate::protocol::{Action, Greeting, ListedSession, Reply, Request, own_build, socket, write};
+
+const PAUSE_AFTER_FAILED_ACCEPT: Duration = Duration::from_millis(100);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error("another barness server is already running")]
+    AlreadyRunning,
+    #[error("cannot open the server's socket: {0}")]
+    Socket(#[from] io::Error),
+}
+
+struct Server {
+    home: PathBuf,
+    build: u64,
+    open_sessions: OpenSessions,
+    quit: Notify,
+}
+
+pub async fn serve(home: &Path, runtime: &Path) -> Result<(), ServerError> {
+    let _lock = lock(&runtime.join("barness.lock"))?;
+    let socket = socket(runtime);
+    if socket.exists() {
+        fs::remove_file(&socket)?;
+    }
+    let listener = UnixListener::bind(&socket)?;
+    let server = Arc::new(Server {
+        home: home.into(),
+        build: own_build()?,
+        open_sessions: OpenSessions::default(),
+        quit: Notify::new(),
+    });
+    loop {
+        tokio::select! {
+            () = server.quit.notified() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    let server = server.clone();
+                    tokio::spawn(async move { server.receive(stream).await });
+                }
+                Err(_) => tokio::time::sleep(PAUSE_AFTER_FAILED_ACCEPT).await,
+            }
+        }
+    }
+    fs::remove_file(&socket)?;
+    Ok(())
+}
+
+fn lock(path: &Path) -> Result<File, ServerError> {
+    let file = File::create(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(ServerError::AlreadyRunning),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+impl Server {
+    async fn receive(&self, stream: UnixStream) -> io::Result<()> {
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let greeting = Greeting {
+            build: self.build,
+            is_working: self.open_sessions.is_any_working(),
+        };
+        write(&mut writer, &greeting).await?;
+        let Some(request) = lines.next_line().await? else {
+            return Ok(());
+        };
+        let (folder, action) = match serde_json::from_str(&request)? {
+            Request::InProject { folder, action } => (folder, action),
+            Request::QuitUnlessWorking => {
+                if !self.open_sessions.is_any_working() {
+                    self.quit.notify_one();
+                }
+                return Ok(());
+            }
+        };
+        let harness = match Harness::open(&self.home, &folder) {
+            Ok(harness) => harness,
+            Err(error) => return write(&mut writer, &refused(&error)).await,
+        };
+        let session = match action {
+            Action::ListSessions => {
+                return write(&mut writer, &self.sessions(&harness)).await;
+            }
+            Action::RecentPrompts => {
+                let prompts = harness.recent_prompts().map_err(|error| error.to_string());
+                return write(&mut writer, &prompts).await;
+            }
+            Action::Start => None,
+            Action::Resume(session) => Some(session),
+        };
+        let (visits, mut unread) = match self.open_sessions.join(&harness, session) {
+            Ok(joined) => joined,
+            Err(error) => return write(&mut writer, &refused(&error)).await,
+        };
+        let writing = tokio::spawn(async move {
+            while let Some(line) = unread.recv().await {
+                if writer.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(command) = serde_json::from_str(&line) else {
+                break;
+            };
+            let _ = visits.send(Visit::Command(command));
+        }
+        writing.abort();
+        let _ = writing.await;
+        let _ = visits.send(Visit::Leave);
+        Ok(())
+    }
+
+    fn sessions(&self, harness: &Harness) -> Reply<Vec<ListedSession>> {
+        let sessions = harness.sessions().map_err(|error| error.to_string())?;
+        Ok(sessions
+            .into_iter()
+            .map(|summary| ListedSession {
+                is_working: self.open_sessions.is_working(summary.id),
+                summary,
+            })
+            .collect())
+    }
+}
+
+fn refused(error: &HarnessError) -> Reply<()> {
+    Err(error.to_string())
+}

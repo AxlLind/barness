@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::model::{FunctionCall, ToolSpec};
@@ -13,7 +13,7 @@ use crate::sandbox::{Access, Exit, Sandbox};
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,

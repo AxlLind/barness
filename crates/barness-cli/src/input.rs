@@ -7,8 +7,8 @@ use crate::completion::{Suggestion, last_word};
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Submit(String),
-    Interrupt,
-    Quit,
+    Stop,
+    Leave,
 }
 
 pub struct Input {
@@ -105,15 +105,16 @@ impl Input {
         let last_suggestion = self.suggestions.len().checked_sub(1);
         match key.code {
             KeyCode::Tab if last_suggestion.is_some() => self.accept_suggestion(),
-            KeyCode::Esc => self.dismiss_suggestions(),
+            KeyCode::Esc if last_suggestion.is_some() => self.dismiss_suggestions(),
+            KeyCode::Esc => return Some(Action::Stop),
             KeyCode::Up if last_suggestion.is_some() => {
                 self.highlighted = self.highlighted.saturating_sub(1);
             }
             KeyCode::Down if let Some(last) = last_suggestion => {
                 self.highlighted = (self.highlighted + 1).min(last);
             }
-            KeyCode::Char('c') if control => return Some(Action::Interrupt),
-            KeyCode::Char('d') if control && self.is_empty() => return Some(Action::Quit),
+            KeyCode::Char('c') if control && !self.is_empty() => self.clear(),
+            KeyCode::Char('c' | 'd') if control && self.is_empty() => return Some(Action::Leave),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.area.insert_newline();
             }
@@ -255,11 +256,28 @@ mod tests {
     }
 
     #[test]
-    fn control_d_only_quits_an_empty_input() {
+    fn control_c_and_d_leave_only_when_the_input_is_empty() {
         let mut input = Input::new(Vec::new());
-        let control_d = |input: &mut Input| press(input, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(control_d(&mut input), Some(Action::Quit));
+        for key in ['c', 'd'] {
+            let pressed = press(&mut input, KeyCode::Char(key), KeyModifiers::CONTROL);
+            assert_eq!(pressed, Some(Action::Leave));
+        }
         type_text(&mut input, "x");
-        assert_eq!(control_d(&mut input), None);
+        let control_d = press(&mut input, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!((control_d, input.is_empty()), (None, false));
+        let control_c = press(&mut input, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!((control_c, input.is_empty()), (None, true));
+    }
+
+    #[test]
+    fn escape_closes_suggestions_before_it_asks_to_stop() {
+        let mut input = Input::new(Vec::new());
+        type_text(&mut input, "/");
+        input.offer(vec![Suggestion {
+            text: "/new".into(),
+            note: String::new(),
+        }]);
+        let mut escape = || press(&mut input, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!([escape(), escape()], [None, Some(Action::Stop)]);
     }
 }
