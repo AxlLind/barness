@@ -18,7 +18,7 @@ use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::Line;
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use tokio::time::MissedTickBehavior;
 
@@ -561,8 +561,9 @@ impl Drop for Screen {
 
 fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: &str, usage: &str) {
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
-    let [page_area, input_row, status_row] = Layout::vertical([
+    let [page_area, line, input_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
+        Constraint::Length(1),
         Constraint::Length(input_height),
         Constraint::Length(1),
     ])
@@ -580,6 +581,7 @@ fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: &str, usage: 
     if !input.suggestions.is_empty() {
         draw_suggestions(frame, input, page_area);
     }
+    frame.render_widget(Block::new().borders(Borders::TOP).dim(), line);
     frame.render_widget(Line::from("> ").bold().cyan(), marker);
     frame.render_widget(&input.area, text);
     frame.render_widget(Line::from(status).dim(), status_area);
@@ -636,12 +638,12 @@ mod tests {
     }
 
     fn screen(page: &mut Page, input: &Input) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
         terminal
             .draw(|frame| draw(frame, page, input, "working a long time", "9k (3%)"))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..5)
+        (0..6)
             .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
     }
@@ -654,8 +656,9 @@ mod tests {
         }
         let rows = screen(&mut page, &Input::new(Vec::new()));
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
-        assert!(rows[3].starts_with("> "));
-        assert_eq!(rows[4], "working a lo 9k (3%)");
+        assert_eq!(rows[3], "─".repeat(20));
+        assert!(rows[4].starts_with("> "));
+        assert_eq!(rows[5], "working a lo 9k (3%)");
     }
 
     #[test]
