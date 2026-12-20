@@ -102,6 +102,7 @@ impl Server {
                 let project = harness.recent_prompts().map(|recent_prompts| Project {
                     folder: harness.project().into(),
                     recent_prompts,
+                    found: harness.skills(),
                 });
                 return write(&mut writer, &project.map_err(|error| error.to_string())).await;
             }

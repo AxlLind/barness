@@ -11,6 +11,7 @@ pub(crate) fn size(message: &Message) -> usize {
         | Message::Report { content, .. }
         | Message::CommandEnded { content, .. } => content.len(),
         Message::ModeChanged { mode } => mode.note().len(),
+        Message::SkillChosen { name, file } => name.len() + file.as_ref().map_or(0, String::len),
         Message::Assistant {
             content,
             tool_calls,
@@ -69,6 +70,10 @@ fn transcript(messages: &[Message], limit: usize) -> String {
         match message {
             Message::System { .. } | Message::ModeChanged { .. } => {}
             Message::User { content } => add("user", content, usize::MAX),
+            Message::SkillChosen { name, file } => {
+                let file = file.as_deref().unwrap_or("not found");
+                add(&format!("the user chose the skill {name}"), file, limit);
+            }
             Message::Tool { content, .. } => add("tool result", content, limit),
             Message::Report { session, content } => {
                 add(&format!("report from subagent {session}"), content, limit);

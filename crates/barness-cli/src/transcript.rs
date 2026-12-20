@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
-use barness_server::{ContextUsage, Delta, Event, ListedSession, Outcome, ToolOutput};
+use barness_server::{ContextUsage, Delta, Event, FoundSkills, ListedSession, Outcome, ToolOutput};
 use ratatui::style::{Color, Style};
 use serde_json::Value;
 
@@ -133,6 +133,26 @@ impl Transcript {
                 self.enter(Section::Tool),
                 Piece::new(Tone::Call, format!("● now in {} mode\n", mode.name())),
             ],
+            Event::SkillChosen {
+                name,
+                is_found: false,
+            } => vec![
+                self.enter(Section::Tool),
+                Piece::new(
+                    Tone::Error,
+                    format!("the skill {} was not found\n", printable(name)),
+                ),
+            ],
+            Event::SkillChosen {
+                name,
+                is_found: true,
+            } => vec![
+                self.enter(Section::Tool),
+                Piece::new(
+                    Tone::Call,
+                    format!("● using the skill {}\n", printable(name)),
+                ),
+            ],
             Event::Retrying { problem, delay } => {
                 let seconds = delay.as_secs();
                 let text = format!("{}, retrying in {seconds}s\n", printable(problem));
@@ -226,6 +246,24 @@ pub fn describe_sessions(sessions: &[ListedSession]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn describe_skills(found: &FoundSkills) -> String {
+    if found.skills.is_empty() {
+        return "there are no skills; add them in .agents/skills, \
+                ~/.config/barness/skills, or ~/.agents/skills"
+            .into();
+    }
+    let mut described = String::new();
+    for skill in &found.skills {
+        let description = prompt_preview(&skill.description);
+        let file = skill.file.display();
+        described.push_str(&printable(&format!(
+            "{}: {description}\n  {file}\n",
+            skill.name
+        )));
+    }
+    described + "/skill <name> uses one"
 }
 
 pub fn describe_state(session: &ListedSession) -> &'static str {
@@ -373,7 +411,7 @@ fn shortened(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barness_server::SessionSummary;
+    use barness_server::{SessionSummary, Skill};
 
     fn joined(pieces: &[Piece]) -> String {
         pieces.iter().map(|piece| piece.text.as_str()).collect()
@@ -524,6 +562,22 @@ mod tests {
         for (count, expected) in [(6, 6), (5, 2), (4, 2), (3, 2), (2, 2), (1, 0)] {
             assert_eq!(last_events(&events, count).len(), expected, "{count}");
         }
+    }
+
+    #[test]
+    fn skills_are_listed_with_their_files() {
+        let mut found = FoundSkills::default();
+        assert!(describe_skills(&found).contains(".agents/skills"));
+        found.skills.push(Skill {
+            name: "review".into(),
+            description: "reviews code".into(),
+            file: "/p/.agents/skills/review/SKILL.md".into(),
+            is_manual: false,
+        });
+        assert_eq!(
+            describe_skills(&found),
+            "review: reviews code\n  /p/.agents/skills/review/SKILL.md\n/skill <name> uses one"
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::compaction;
 use crate::mode::{Mode, Prompt};
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
+use crate::skills::SkillFinder;
 use crate::subagent::{Finished, Subagents};
 use crate::tools::shell::{command_result, still_running, wait_in_foreground};
 use crate::tools::subagent::Kind;
@@ -51,6 +52,10 @@ pub enum Event {
     ContextUsed(ContextUsage),
     UserMessage(String),
     ModeChanged(Mode),
+    SkillChosen {
+        name: String,
+        is_found: bool,
+    },
     EmptyAnswer,
     Summarizing,
     Summarized(String),
@@ -127,6 +132,7 @@ pub struct Agent<M> {
     model: M,
     tools: Tools,
     session: Session,
+    skills: SkillFinder,
     system_prompt: String,
     project_instructions: Option<String>,
     is_subagent: bool,
@@ -142,6 +148,7 @@ impl<M: Model> Agent<M> {
         model: M,
         tools: Tools,
         session: Session,
+        skills: SkillFinder,
         system_prompt: String,
         project_instructions: Option<String>,
     ) -> Self {
@@ -149,6 +156,7 @@ impl<M: Model> Agent<M> {
             model,
             tools,
             session,
+            skills,
             system_prompt,
             project_instructions,
             is_subagent: false,
@@ -177,8 +185,9 @@ impl<M: Model> Agent<M> {
         self.session.start_run()?;
         self.prepare_history()?;
         match input.into() {
-            Input::Message(Prompt { text, mode }) => {
+            Input::Message(Prompt { text, mode, skill }) => {
                 self.enter(mode, &mut on_event)?;
+                self.choose(skill, &mut on_event)?;
                 self.session.append(Message::user(text))?;
             }
             Input::CommandEnded(ended) => self.receive_command(ended, &mut on_event)?,
@@ -209,9 +218,11 @@ impl<M: Model> Agent<M> {
             }
             let waiting = drain(inbox);
             if let Some(last) = waiting.last() {
-                let mode = last.mode;
-                let text = texts(waiting).join("\n\n");
-                self.receive_message(Prompt { text, mode }, &mut on_event)?;
+                self.enter(last.mode, &mut on_event)?;
+                for prompt in &waiting {
+                    self.choose(prompt.skill.clone(), &mut on_event)?;
+                }
+                self.receive_message(texts(waiting).join("\n\n"), &mut on_event)?;
                 is_finished = false;
             }
             let has_subagents = self.subagents.count() > 0;
@@ -228,8 +239,10 @@ impl<M: Model> Agent<M> {
                     Some((command, exit)) = self.commands.next() => {
                         self.receive_command(ended(&command, &exit), &mut on_event)?;
                     }
-                    Some(message) = inbox.recv() => {
-                        self.receive_message(message, &mut on_event)?;
+                    Some(Prompt { text, mode, skill }) = inbox.recv() => {
+                        self.enter(mode, &mut on_event)?;
+                        self.choose(skill, &mut on_event)?;
+                        self.receive_message(text, &mut on_event)?;
                     }
                 }
                 is_finished = false;
@@ -427,6 +440,7 @@ impl<M: Model> Agent<M> {
         let prompt = Prompt {
             text: prompt,
             mode: Mode::Build,
+            skill: None,
         };
         let stop = self.send(prompt, on_event, &mut no_messages).await;
         let answer = match self.session.messages().last() {
@@ -464,6 +478,7 @@ impl<M: Model> Agent<M> {
             self.model.clone(),
             tools,
             session,
+            self.skills.clone(),
             format!("{}\n\n{}\n", self.system_prompt, kind.instructions()),
             self.project_instructions.clone(),
         );
@@ -496,18 +511,39 @@ impl<M: Model> Agent<M> {
         Ok(())
     }
 
+    fn choose(
+        &mut self,
+        skill: Option<String>,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        let Some(name) = skill else {
+            return Ok(());
+        };
+        let found = self.skills.find().skills;
+        let file = found
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .map(|skill| skill.file.display().to_string());
+        let is_found = file.is_some();
+        self.session.append(Message::SkillChosen {
+            name: name.clone(),
+            file,
+        })?;
+        on_event(Event::SkillChosen { name, is_found });
+        Ok(())
+    }
+
     fn tool_specs(&self) -> Vec<ToolSpec> {
         tools::specs(self.tools.access(), self.is_subagent)
     }
 
     fn receive_message(
         &mut self,
-        prompt: Prompt,
+        message: String,
         on_event: &mut impl FnMut(Event),
     ) -> Result<(), SessionError> {
-        self.enter(prompt.mode, on_event)?;
-        self.session.append(Message::user(&prompt.text))?;
-        on_event(Event::UserMessage(prompt.text));
+        self.session.append(Message::user(&message))?;
+        on_event(Event::UserMessage(message));
         Ok(())
     }
 
@@ -613,6 +649,9 @@ impl<M: Model> Agent<M> {
                     "\n\n<project_instructions>\nThese are the project's own rules, from its AGENTS.md. \
                      Follow them.\n\n{instructions}\n</project_instructions>\n"
                 ));
+            }
+            if let Some(catalog) = self.skills.find().catalog() {
+                prompt.push_str(&format!("\n\n{catalog}\n"));
             }
             self.session.append(Message::system(prompt))?;
         }
@@ -877,6 +916,15 @@ pub(crate) mod tests {
             }
         }
 
+        fn skills(&self) -> SkillFinder {
+            let project = self.tools.project();
+            SkillFinder {
+                home: project.parent().unwrap().into(),
+                project: project.into(),
+                start: project.into(),
+            }
+        }
+
         pub(crate) fn project(&self) -> &std::path::Path {
             self.tools.project()
         }
@@ -897,6 +945,7 @@ pub(crate) mod tests {
                 model,
                 self.tools.clone(),
                 session,
+                self.skills(),
                 "in {project}".into(),
                 instructions,
             )
@@ -914,7 +963,63 @@ pub(crate) mod tests {
         Prompt {
             text: text.into(),
             mode: Mode::Plan,
+            skill: None,
         }
+    }
+
+    #[tokio::test]
+    async fn skills_are_listed_and_a_chosen_one_is_pointed_out() {
+        let fixture = Fixture::new();
+        let folder = fixture.project().join(".agents/skills/review");
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("SKILL.md");
+        fs::write(&file, "---\ndescription: reviews code\n---\n").unwrap();
+        let model = ScriptedModel::new([says("done")]);
+        let prompt = Prompt {
+            skill: Some("review".into()),
+            ..Prompt::from("/skill review it")
+        };
+        let mut events = Vec::new();
+        fixture
+            .agent(model)
+            .send(prompt, |event| events.push(event), &mut no_messages())
+            .await
+            .unwrap();
+        let chosen = |name: &str, is_found| Event::SkillChosen {
+            name: name.into(),
+            is_found,
+        };
+        assert!(events.contains(&chosen("review", true)));
+        let history = model.last_history();
+        let [
+            Message::System { content: system },
+            Message::SkillChosen { name, file: shown },
+            Message::User { content },
+        ] = history.as_slice()
+        else {
+            panic!("unexpected history {history:?}");
+        };
+        assert!(system.contains("reviews code"));
+        assert_eq!(
+            (name.as_str(), content.as_str()),
+            ("review", "/skill review it")
+        );
+        assert_eq!(*shown, Some(file.display().to_string()));
+
+        let prompt = Prompt {
+            skill: Some("gone".into()),
+            ..Prompt::from("/skill gone")
+        };
+        let mut events = Vec::new();
+        let _ = fixture
+            .agent(model)
+            .send(prompt, |event| events.push(event), &mut no_messages())
+            .await;
+        assert!(events.contains(&chosen("gone", false)));
+        assert!(model.last_history().contains(&Message::SkillChosen {
+            name: "gone".into(),
+            file: None
+        }));
     }
 
     #[tokio::test]

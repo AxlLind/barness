@@ -1,3 +1,4 @@
+use std::io::{self, Read};
 use std::path::Path;
 
 use cap_std::ambient_authority;
@@ -18,6 +19,15 @@ pub fn read_text(project: &Path, path: &str) -> Result<String, ToolError> {
 
 pub fn open(folder: &Path) -> Result<Dir, ToolError> {
     Dir::open_ambient_dir(folder, ambient_authority()).map_err(ToolError::Folder)
+}
+
+pub fn read_start(folder: &Dir, file: &Path, max_bytes: u64) -> io::Result<String> {
+    if !folder.metadata(file)?.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    let mut start = Vec::new();
+    folder.open(file)?.take(max_bytes).read_to_end(&mut start)?;
+    Ok(String::from_utf8_lossy(&start).into_owned())
 }
 
 pub fn read_text_in(folder: &Dir, file: &Path, path: &str) -> Result<String, ToolError> {

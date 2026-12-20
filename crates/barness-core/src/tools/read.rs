@@ -32,7 +32,10 @@ impl Arguments {
         let Self { path, start_line } = self;
         let text = match Path::new(&path).strip_prefix(OUTPUT_FOLDER) {
             Ok(file) => files::read_text_in(&files::open(tools.sandbox.outputs())?, file, &path)?,
-            Err(_) => files::read_text(tools.project(), &path)?,
+            Err(_) => match tools.sandbox.personal_skill(Path::new(&path)) {
+                Some((skill, file)) => files::read_text_in(&skill, &file, &path)?,
+                None => files::read_text(tools.project(), &path)?,
+            },
         };
         let lines = text.split_inclusive('\n').count();
         let skipped = start_line.saturating_sub(1);
@@ -67,9 +70,40 @@ impl Arguments {
 
 #[cfg(test)]
 mod tests {
-    use crate::tools::tests::{call, fixture};
+    use crate::tools::tests::{call, edit, fixture};
     use serde_json::json;
     use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn personal_skills_can_be_read_and_run_but_not_changed() {
+        let (_root, tools) = fixture();
+        let home = tools.project().parent().unwrap();
+        let skill = home.join(".agents/skills/pdf");
+        let source = home.join("elsewhere");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        symlink(&source, &skill).unwrap();
+        symlink(home.join("secret"), source.join("leak")).unwrap();
+        fs::write(source.join("SKILL.md"), "instructions").unwrap();
+        fs::write(source.join("run.sh"), "echo ran").unwrap();
+        let read = |file: &str| json!({ "path": skill.join(file), "start_line": 1 });
+        let shown = call(&tools, "read", read("SKILL.md")).await;
+        assert_eq!(shown.content, "instructions");
+        for file in ["leak", "../../../secret"] {
+            assert!(call(&tools, "read", read(file)).await.is_error, "{file}");
+        }
+
+        let folder = skill.display();
+        let command = format!("bash {folder}/run.sh; touch {folder}/new; cat {folder}/leak");
+        let arguments = json!({ "command": command, "background": false });
+        let output = call(&tools, "shell", arguments).await;
+        assert!(output.content.starts_with("ran\n"), "{output:?}");
+        assert!(output.is_error && !source.join("new").exists());
+        let path = skill.join("SKILL.md").display().to_string();
+        let changed = call(&tools, "edit", edit(&path, "instructions", "x")).await;
+        assert!(changed.is_error, "{changed:?}");
+    }
 
     #[tokio::test]
     async fn long_files_are_read_in_pages() {

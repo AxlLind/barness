@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
 use barness_server::{
-    Client, ClientError, Conversation, Delta, Event as AgentEvent, Mode, Outcome, Update,
+    Client, ClientError, Conversation, Delta, Event as AgentEvent, Mode, Outcome, Prompt, Update,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
@@ -29,7 +29,7 @@ use crate::page::Page;
 use crate::spinner;
 use crate::subagents::Subagents;
 use crate::transcript::{
-    Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
+    Piece, Tone, Transcript, describe_sessions, describe_skills, describe_usage, printable, replay,
 };
 
 const MAX_INPUT_HEIGHT: u16 = 10;
@@ -54,6 +54,9 @@ pub async fn converse(
     let mut completer = Completer::new(client, project.folder);
     let mut screen = Screen::open(Input::new(project.recent_prompts))?;
     screen.introduce(conversation.as_ref());
+    for problem in &project.found.problems {
+        screen.print_error(&printable(problem));
+    }
     let mut clock = tokio::time::interval(TICK);
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_changed = true;
@@ -102,17 +105,30 @@ pub async fn converse(
                 }
                 Some(Action::Leave) => break 'open,
                 Some(Action::Submit(text)) => match SessionCommand::parse(&text) {
-                    None => {
+                    command @ (None | Some(SessionCommand::UseSkill(_))) => {
+                        let skill = match command {
+                            Some(SessionCommand::UseSkill(name)) => Some(name),
+                            _ => None,
+                        };
+                        if let Some(name) = &skill
+                            && !screen.can_use(client, name).await
+                        {
+                            screen.input.put_back(&text);
+                            continue;
+                        }
                         if let Some(run) = &mut screen.run {
                             run.queued = Some(text.clone());
                         }
                         if conversation.is_none() {
                             conversation = screen.start(client).await;
                         }
+                        let prompt = Prompt {
+                            text: text.clone(),
+                            mode: screen.mode,
+                            skill,
+                        };
                         let is_sent = match &mut conversation {
-                            Some(conversation) => {
-                                conversation.send(&text, screen.mode).await.is_ok()
-                            }
+                            Some(conversation) => conversation.send(prompt).await.is_ok(),
                             None => false,
                         };
                         if !is_sent {
@@ -121,6 +137,7 @@ pub async fn converse(
                     }
                     Some(SessionCommand::Copy) => screen.copy_answer()?,
                     Some(SessionCommand::List) => screen.list_sessions(client).await,
+                    Some(SessionCommand::ListSkills) => screen.list_skills(client).await,
                     Some(SessionCommand::Stop) => match &mut conversation {
                         Some(conversation) if screen.commands > 0 => {
                             let _ = conversation.stop_commands().await;
@@ -200,6 +217,8 @@ enum SessionCommand {
     New,
     Stop,
     Resume(i64),
+    ListSkills,
+    UseSkill(String),
 }
 
 impl SessionCommand {
@@ -208,6 +227,8 @@ impl SessionCommand {
             ["/sessions" | "/resume"] => Some(Self::List),
             ["/copy"] => Some(Self::Copy),
             ["/new"] => Some(Self::New),
+            ["/skill"] => Some(Self::ListSkills),
+            ["/skill", name, ..] => Some(Self::UseSkill((*name).into())),
             ["/stop"] => Some(Self::Stop),
             ["/resume", number] => Some(Self::Resume(number.parse().ok()?)),
             _ => None,
@@ -431,6 +452,29 @@ impl Screen {
             )),
             Err(error) => self.print_error(&error.to_string()),
         }
+    }
+
+    async fn list_skills(&mut self, client: &Client) {
+        match client.project().await {
+            Ok(project) => {
+                self.print_note(&describe_skills(&project.found));
+                for problem in &project.found.problems {
+                    self.print_error(&printable(problem));
+                }
+            }
+            Err(error) => self.print_error(&error.to_string()),
+        }
+    }
+
+    async fn can_use(&mut self, client: &Client, name: &str) -> bool {
+        match client.project().await {
+            Ok(project) if project.found.skills.iter().any(|skill| skill.name == name) => {
+                return true;
+            }
+            Ok(_) => self.print_error(&format!("there is no skill {name}; /skill lists them")),
+            Err(error) => self.print_error(&error.to_string()),
+        }
+        false
     }
 
     fn switch_mode(&mut self) {
@@ -660,6 +704,14 @@ mod tests {
         assert_eq!(
             SessionCommand::parse("/resume 12"),
             Some(SessionCommand::Resume(12))
+        );
+        assert_eq!(
+            SessionCommand::parse("/skill review the parser"),
+            Some(SessionCommand::UseSkill("review".into()))
+        );
+        assert_eq!(
+            SessionCommand::parse("/skill"),
+            Some(SessionCommand::ListSkills)
         );
         for prompt in ["/etc/passwd", "/new idea: use threads", "/resume it", "new"] {
             assert_eq!(SessionCommand::parse(prompt), None);

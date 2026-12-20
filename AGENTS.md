@@ -13,7 +13,7 @@ This includes doc comments, section headers, TODOs, explanatory notes, and comme
 - `crates/barness-core`: agent loop, subagents, model client, tools, sandbox, and SQLite session store. It knows nothing about sockets or interfaces. Only the server uses it, through `Harness`, which finds, starts, and resumes sessions in one project, and `Conversation`, which is one running agent.
 - `crates/barness-server`: keeps the open sessions running and lets interfaces join and leave them over a Unix socket, one JSON object per line. `serve` runs the server. `Client` connects to it and starts it when needed.
 - `crates/barness-cli`: the `barness` command, which is the interface and also contains the server as `barness serve`. Interfaces use only `Client` and the types that `barness-server` exports.
-- `~/.config/barness/`: `config.toml` is the only configuration, defined in `config.rs`, and `AGENTS.md` holds the user's instructions for every project. Nothing specific to one language or toolchain belongs in the code.
+- `~/.config/barness/`: `config.toml` is the only configuration, defined in `config.rs`, `AGENTS.md` holds the user's instructions for every project, and `skills/` holds skills for Barness only. Skills also come from `.agents/skills` in the project and in the home folder. Nothing specific to one language or toolchain belongs in the code.
 - `scripts/vllm.sh`: starts and stops the local test model.
 
 ## Server

@@ -12,7 +12,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::{
-    Client, ClientError, Conversation, Delta, Event, Mode, Outcome, ServerError, Update, serve,
+    Client, ClientError, Conversation, Delta, Event, Mode, Outcome, Prompt, ServerError, Update,
+    serve,
 };
 
 const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
@@ -118,6 +119,14 @@ async fn wait_until(mut is_done: impl FnMut() -> bool) {
     within_limit(waiting).await;
 }
 
+fn prompt(text: &str, mode: Mode) -> Prompt {
+    Prompt {
+        text: text.into(),
+        mode,
+        skill: None,
+    }
+}
+
 async fn next(conversation: &mut Conversation) -> Update {
     within_limit(conversation.next()).await.unwrap()
 }
@@ -214,7 +223,7 @@ async fn joining_during_an_answer_misses_and_repeats_nothing() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
     let mut first = client.start().await.unwrap();
-    first.send("count", Mode::Build).await.unwrap();
+    first.send(prompt("count", Mode::Build)).await.unwrap();
     fixture.allowed_words.add_permits(2);
     read_text(&mut first, "one two ").await;
 
@@ -236,7 +245,10 @@ async fn leaving_right_after_sending_keeps_the_agent_working() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation.send("count", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("count", Mode::Build))
+        .await
+        .unwrap();
     drop(conversation);
     let listing = async {
         while client.sessions().await.unwrap().is_empty() {
@@ -267,7 +279,7 @@ async fn any_client_can_stop_the_agent_and_everyone_hears_it() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
     let mut first = client.start().await.unwrap();
-    first.send("count", Mode::Build).await.unwrap();
+    first.send(prompt("count", Mode::Build)).await.unwrap();
     fixture.allowed_words.add_permits(1);
     read_text(&mut first, "one ").await;
     let mut second = client.resume(first.joined.session).await.unwrap();
@@ -282,7 +294,10 @@ async fn a_stopped_answer_is_remembered() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation.send("count", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("count", Mode::Build))
+        .await
+        .unwrap();
     fixture.allowed_words.add_permits(2);
     read_text(&mut conversation, "one two ").await;
     conversation.cancel().await.unwrap();
@@ -297,7 +312,7 @@ async fn a_stopped_answer_is_remembered() {
         Event::Delta(Delta::Text(remembered.into())),
     ];
     assert_eq!(again.joined.history, expected);
-    again.send("continue", Mode::Build).await.unwrap();
+    again.send(prompt("continue", Mode::Build)).await.unwrap();
     assert_eq!(read_to_stop(&mut again).await.1, Outcome::Finished);
 }
 
@@ -308,7 +323,7 @@ async fn a_client_that_stops_reading_is_dropped_without_hurting_others() {
     let client = fixture.client();
     let mut reading = client.start().await.unwrap();
     let mut stuck = client.resume(reading.joined.session).await.unwrap();
-    reading.send("count", Mode::Build).await.unwrap();
+    reading.send(prompt("count", Mode::Build)).await.unwrap();
     for _ in 0..bursts {
         fixture.allowed_words.add_permits(burst);
         read_text(&mut reading, &"word ".repeat(burst)).await;
@@ -332,7 +347,10 @@ async fn a_restart_leaves_the_session_interrupted_until_it_is_continued() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation.send("count", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("count", Mode::Build))
+        .await
+        .unwrap();
     fixture.allowed_words.add_permits(1);
     read_text(&mut conversation, "one ").await;
     fixture.restart_server().await;
@@ -342,7 +360,7 @@ async fn a_restart_leaves_the_session_interrupted_until_it_is_continued() {
     let mut again = client.resume(session).await.unwrap();
     assert_eq!(again.joined.last_outcome, None);
     fixture.allowed_words.add_permits(100);
-    again.send("continue", Mode::Build).await.unwrap();
+    again.send(prompt("continue", Mode::Build)).await.unwrap();
     let (text, outcome) = read_to_stop(&mut again).await;
     assert_eq!((text, outcome), (WORDS.concat(), Outcome::Finished));
 }
@@ -353,10 +371,16 @@ async fn a_failure_and_unread_messages_are_kept_for_whoever_returns() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation.send("count", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("count", Mode::Build))
+        .await
+        .unwrap();
     fixture.allowed_words.add_permits(1);
     read_text(&mut conversation, "one ").await;
-    conversation.send("faster", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("faster", Mode::Build))
+        .await
+        .unwrap();
     drop(conversation);
     tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.allowed_words.add_permits(1);
@@ -402,7 +426,10 @@ async fn an_older_server_is_replaced_only_when_no_agent_is_working() {
     let mut client = fixture.client();
     client.build += 1;
     let mut conversation = fixture.client().start().await.unwrap();
-    conversation.send("count", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("count", Mode::Build))
+        .await
+        .unwrap();
     fixture.allowed_words.add_permits(1);
     read_text(&mut conversation, "one ").await;
     assert!(
@@ -429,7 +456,10 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation.send("start it", Mode::Build).await.unwrap();
+    conversation
+        .send(prompt("start it", Mode::Build))
+        .await
+        .unwrap();
     fixture.allowed_words.add_permits(1);
     while !matches!(
         next(&mut conversation).await,
@@ -461,7 +491,7 @@ async fn the_mode_of_a_session_is_known_to_whoever_joins() {
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
     assert_eq!(conversation.joined.mode(), Mode::Build);
-    conversation.send("look", Mode::Plan).await.unwrap();
+    conversation.send(prompt("look", Mode::Plan)).await.unwrap();
     fixture.allowed_words.add_permits(WORDS.len());
     read_to_stop(&mut conversation).await;
     let during = client.resume(session).await.unwrap();
@@ -470,4 +500,25 @@ async fn the_mode_of_a_session_is_known_to_whoever_joins() {
     drop((conversation, during));
     let later = reopened(&client, session).await;
     assert_eq!(later.joined.mode(), Mode::Plan);
+}
+
+#[tokio::test]
+async fn skills_of_the_project_and_the_user_are_described() {
+    let fixture = Fixture::new().await;
+    for (folder, text) in [
+        (
+            "project/.agents/skills/review",
+            "---\ndescription: a\n---\n",
+        ),
+        (".config/barness/skills/pdf", "---\ndescription: b\n---\n"),
+        (".agents/skills/broken", "nothing"),
+    ] {
+        let folder = fixture.root.path().join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SKILL.md"), text).unwrap();
+    }
+    let found = fixture.client().project().await.unwrap().found;
+    let names: Vec<&str> = found.skills.iter().map(|skill| &*skill.name).collect();
+    assert_eq!(names, ["review", "pdf"]);
+    assert!(found.problems[0].contains("broken/SKILL.md"));
 }

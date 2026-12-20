@@ -44,6 +44,10 @@ pub enum Message {
     ModeChanged {
         mode: Mode,
     },
+    SkillChosen {
+        name: String,
+        file: Option<String>,
+    },
 }
 
 impl Message {
@@ -222,6 +226,17 @@ fn wire_message(message: &Message) -> Value {
             "Background command {command} ended. This was not written by the user:\n\n{content}"
         ))),
         Message::ModeChanged { mode } => json!(Message::user(mode.note())),
+        Message::SkillChosen { name, file: None } => json!(Message::user(format!(
+            "The user chose the skill {name} for their next message, but it was not found. \
+             Tell them, and do not guess what it says."
+        ))),
+        Message::SkillChosen {
+            name,
+            file: Some(file),
+        } => json!(Message::user(format!(
+            "The user chose the skill {name} for their next message. Read {file} and follow it. \
+             Relative paths in it start at the folder of that file, not at the project."
+        ))),
         Message::Tool {
             tool_call_id,
             content,

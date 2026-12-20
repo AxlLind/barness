@@ -1,17 +1,18 @@
 use std::path::{Path, PathBuf};
 
-use barness_server::{Client, ListedSession};
+use barness_server::{Client, ListedSession, Skill};
 use ignore::WalkBuilder;
 
-use crate::transcript::{describe_state, prompt_preview};
+use crate::transcript::{describe_state, printable, prompt_preview};
 
 const MAX_FILES: usize = 50_000;
 const MAX_SUGGESTIONS: usize = 50;
-pub const COMMANDS: [(&str, &str); 5] = [
+pub const COMMANDS: [(&str, &str); 6] = [
     ("/copy", "copy the last answer"),
     ("/new", "start a new session"),
     ("/resume", "open an earlier session"),
     ("/sessions", "list the sessions of this project"),
+    ("/skill", "use a skill, or list them"),
     ("/stop", "stop all background commands"),
 ];
 
@@ -25,6 +26,7 @@ pub struct Suggestion {
 enum Query<'a> {
     Command(&'a str),
     Session(&'a str),
+    Skill(&'a str),
     File(&'a str),
 }
 
@@ -32,6 +34,11 @@ impl<'a> Query<'a> {
     fn parse(typed: &'a str) -> Option<Self> {
         if let Some(number) = typed.strip_prefix("/resume ") {
             return Some(Self::Session(number.trim_start()));
+        }
+        if let Some(name) = typed.strip_prefix("/skill ")
+            && !name.contains(char::is_whitespace)
+        {
+            return Some(Self::Skill(name));
         }
         let word = last_word(typed);
         if word.starts_with('/') && word.len() == typed.len() {
@@ -50,6 +57,7 @@ pub struct Completer<'a> {
     project: PathBuf,
     files: Option<Vec<String>>,
     sessions: Option<Vec<ListedSession>>,
+    skills: Option<Vec<Skill>>,
 }
 
 impl<'a> Completer<'a> {
@@ -59,6 +67,7 @@ impl<'a> Completer<'a> {
             project,
             files: None,
             sessions: None,
+            skills: None,
         }
     }
 
@@ -70,6 +79,9 @@ impl<'a> Completer<'a> {
         if !matches!(query, Some(Query::Session(_))) {
             self.sessions = None;
         }
+        if !matches!(query, Some(Query::Skill(_))) {
+            self.skills = None;
+        }
         match query {
             None => Vec::new(),
             Some(Query::Command(typed)) => matching_commands(typed),
@@ -78,6 +90,13 @@ impl<'a> Completer<'a> {
                     self.sessions = self.client.sessions().await.ok();
                 }
                 matching_sessions(self.sessions.as_deref().unwrap_or_default(), typed)
+            }
+            Some(Query::Skill(typed)) => {
+                if self.skills.is_none() {
+                    let project = self.client.project().await.ok();
+                    self.skills = project.map(|project| project.found.skills);
+                }
+                matching_skills(self.skills.as_deref().unwrap_or_default(), typed)
             }
             Some(Query::File(typed)) => {
                 let files = self.files.get_or_insert_with(|| list_files(&self.project));
@@ -94,6 +113,19 @@ fn matching_commands(typed: &str) -> Vec<Suggestion> {
         .map(|&(command, note)| Suggestion {
             text: command.into(),
             note: note.into(),
+        })
+        .collect()
+}
+
+fn matching_skills(skills: &[Skill], typed: &str) -> Vec<Suggestion> {
+    let typed = typed.to_lowercase();
+    skills
+        .iter()
+        .filter(|skill| skill.name.to_lowercase().contains(&typed))
+        .take(MAX_SUGGESTIONS)
+        .map(|skill| Suggestion {
+            text: printable(&skill.name),
+            note: printable(&prompt_preview(&skill.description)),
         })
         .collect()
 }
@@ -181,6 +213,8 @@ mod tests {
             ("/", Some(Query::Command("/"))),
             ("/re", Some(Query::Command("/re"))),
             ("/resume 1", Some(Query::Session("1"))),
+            ("/skill re", Some(Query::Skill("re"))),
+            ("/skill review @src", Some(Query::File("src"))),
             ("look in /etc", None),
             ("check @src/pa", Some(Query::File("src/pa"))),
             ("@", Some(Query::File(""))),

@@ -7,6 +7,7 @@ use crate::conversation::Conversation;
 use crate::model::{ModelClient, ModelError};
 use crate::sandbox::{Sandbox, SandboxError, find_project};
 use crate::session::{Session, SessionError, SessionSummary};
+use crate::skills::{FoundSkills, SkillFinder};
 use crate::tools::{ToolError, Tools};
 
 const DATABASE: &str = ".local/share/barness/barness.db";
@@ -29,6 +30,7 @@ pub enum HarnessError {
 
 pub struct Harness {
     start: PathBuf,
+    skills: SkillFinder,
     database: PathBuf,
     model: ModelClient,
     tools: Tools,
@@ -38,7 +40,8 @@ pub struct Harness {
 impl Harness {
     pub fn open(home: &Path, start: &Path) -> Result<Self, HarnessError> {
         let start = start.canonicalize()?;
-        let project = find_project(&start, &home.canonicalize()?);
+        let real_home = home.canonicalize()?;
+        let project = find_project(&start, &real_home);
         let Config {
             mut system_prompt,
             model,
@@ -51,6 +54,11 @@ impl Harness {
             ));
         }
         Ok(Self {
+            skills: SkillFinder {
+                home: real_home,
+                project: project.clone(),
+                start: start.clone(),
+            },
             start,
             database: home.join(DATABASE),
             model: ModelClient::new(model)?,
@@ -71,6 +79,10 @@ impl Harness {
         Ok(Session::recent_prompts(&self.database, self.project())?)
     }
 
+    pub fn skills(&self) -> FoundSkills {
+        self.skills.find()
+    }
+
     pub fn start(&self) -> Result<Conversation, HarnessError> {
         self.converse(Session::create(&self.database, self.project(), None)?)
     }
@@ -84,6 +96,7 @@ impl Harness {
             self.model.clone(),
             self.tools.for_session(session.id()),
             session,
+            self.skills.clone(),
             self.system_prompt.clone(),
             self.tools.project_instructions(&self.start)?,
         );

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use barness_core::{Mode, Prompt, Update};
+use barness_core::{Prompt, Update};
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::net::UnixStream;
@@ -143,9 +143,8 @@ impl Conversation {
         self.connection.is_outdated
     }
 
-    pub async fn send(&mut self, text: &str, mode: Mode) -> Result<(), ClientError> {
-        let text = text.into();
-        self.command(Command::Send(Prompt { text, mode })).await
+    pub async fn send(&mut self, prompt: Prompt) -> Result<(), ClientError> {
+        self.command(Command::Send(prompt)).await
     }
 
     pub async fn cancel(&mut self) -> Result<(), ClientError> {

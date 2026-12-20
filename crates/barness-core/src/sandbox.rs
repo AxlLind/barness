@@ -2,12 +2,15 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+use cap_std::fs::{Dir, MetadataExt};
 use tokio::process::Command;
 
 use crate::commands::RunningCommand;
 use crate::config::SandboxConfig;
+use crate::skills::{personal_skill_around, personal_skills};
 
 pub const OUTPUT_FOLDER: &str = "/output";
+const CHECK_MOUNTS: &str = include_str!("check_mounts.sh");
 const SAVED_OUTPUTS: &str = ".local/share/barness/output";
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -34,6 +37,12 @@ pub struct Sandbox {
     outputs: PathBuf,
     config: SandboxConfig,
     access: Access,
+}
+
+struct SkillMount {
+    source: PathBuf,
+    destination: PathBuf,
+    identity: String,
 }
 
 pub fn find_project(start: &Path, home: &Path) -> PathBuf {
@@ -86,6 +95,13 @@ impl Sandbox {
         self.access
     }
 
+    pub fn personal_skill(&self, path: &Path) -> Option<(Dir, PathBuf)> {
+        if path.starts_with(&self.project) {
+            return None;
+        }
+        personal_skill_around(&self.home, path)
+    }
+
     pub fn project(&self) -> &Path {
         &self.project
     }
@@ -93,6 +109,23 @@ impl Sandbox {
     pub fn start(&self, script: &str, max_shown_bytes: usize) -> io::Result<RunningCommand> {
         fs::create_dir_all(&self.outputs)?;
         RunningCommand::start(self.command(script), &self.outputs, max_shown_bytes)
+    }
+
+    fn skill_mounts(&self) -> Vec<SkillMount> {
+        personal_skills(&self.home)
+            .filter_map(|(folder, skill)| {
+                let metadata = skill.ok()?.dir_metadata().ok()?;
+                let source = folder.canonicalize().ok()?;
+                let mut folders = self.config.read_only.iter();
+                let is_mounted = folders.any(|mounted| folder.starts_with(mounted));
+                let destination = if is_mounted { source.clone() } else { folder };
+                (!destination.starts_with(&self.project)).then(|| SkillMount {
+                    source,
+                    destination,
+                    identity: format!("{}:{}", metadata.dev(), metadata.ino()),
+                })
+            })
+            .collect()
     }
 
     fn command(&self, script: &str) -> Command {
@@ -116,6 +149,15 @@ impl Sandbox {
         let name_servers = Path::new("/etc/resolv.conf").canonicalize();
         for path in self.config.read_only.iter().chain(name_servers.iter()) {
             command.arg("--ro-bind").arg(path).arg(path);
+        }
+        let skills = self.skill_mounts();
+        for SkillMount {
+            source,
+            destination,
+            ..
+        } in &skills
+        {
+            command.arg("--ro-bind-try").arg(source).arg(destination);
         }
         command
             .arg("--ro-bind")
@@ -145,7 +187,10 @@ impl Sandbox {
         }
         path.push(SYSTEM_PATH);
         command.arg("--setenv").arg("PATH").arg(path);
-        command.args(["--", "bash", "-c", script]);
+        command.args(["--", "bash", "-c", CHECK_MOUNTS, "bash", script]);
+        for skill in skills {
+            command.arg(skill.destination).arg(skill.identity);
+        }
         command
     }
 }
@@ -196,6 +241,47 @@ mod tests {
         assert_eq!(run(&sandbox, script).await.0, "checked\n");
         let secret = fs::read_to_string(sandbox.home.join("secret")).unwrap();
         assert_eq!(secret, "secret");
+    }
+
+    #[tokio::test]
+    async fn a_linked_skill_inside_a_mounted_folder_does_not_break_commands() {
+        let (_root, mut sandbox) = fixture();
+        let source = sandbox.home.join("elsewhere");
+        let skills = sandbox.home.join(".agents/skills");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(skills.join("plain")).unwrap();
+        fs::write(source.join("SKILL.md"), "linked").unwrap();
+        fs::write(skills.join("plain/SKILL.md"), " plain").unwrap();
+        symlink(&source, skills.join("linked")).unwrap();
+        sandbox.config.read_only = vec![sandbox.home.join(".agents")];
+        let script = "cat ~/.agents/skills/linked/SKILL.md ~/.agents/skills/plain/SKILL.md";
+        let expected = ("linked plain".into(), Exit::Code(0));
+        assert_eq!(run(&sandbox, script).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_command_does_not_run_when_a_skill_folder_was_swapped() {
+        let (_root, sandbox) = fixture();
+        let source = sandbox.project().join("skill");
+        let private = sandbox.home.join("private");
+        let skills = sandbox.home.join(".agents/skills");
+        for folder in [&source, &private, &skills] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(source.join("SKILL.md"), "skill").unwrap();
+        fs::write(private.join("SKILL.md"), "private").unwrap();
+        symlink(&source, skills.join("linked")).unwrap();
+        let script = "cat ~/.agents/skills/linked/SKILL.md";
+        assert_eq!(run(&sandbox, script).await.0, "skill");
+        let command = sandbox.command(script);
+        fs::rename(&source, sandbox.project().join("moved")).unwrap();
+        symlink(&private, &source).unwrap();
+        fs::create_dir_all(&sandbox.outputs).unwrap();
+        let mut command =
+            RunningCommand::start(command, &sandbox.outputs, MAX_OUTPUT_BYTES).unwrap();
+        assert_eq!(command.wait().await.unwrap(), Exit::Code(1));
+        let output = command.shown_output();
+        assert!(output.contains("was replaced"), "{output}");
     }
 
     #[tokio::test]

@@ -210,6 +210,10 @@ fn events_of(message: &Message) -> Vec<Event> {
         Message::System { .. } => Vec::new(),
         Message::User { content } => vec![Event::UserMessage(content.clone())],
         Message::ModeChanged { mode } => vec![Event::ModeChanged(*mode)],
+        Message::SkillChosen { name, file } => vec![Event::SkillChosen {
+            name: name.clone(),
+            is_found: file.is_some(),
+        }],
         Message::Assistant {
             content,
             tool_calls,

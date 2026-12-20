@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use std::{env, fs, io};
 
-use barness_core::{Delta, Event, Mode, Outcome, Prompt, SessionSummary, Update};
+use barness_core::{Delta, Event, FoundSkills, Mode, Outcome, Prompt, SessionSummary, Update};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::OwnedWriteHalf;
@@ -47,6 +47,7 @@ pub struct ListedSession {
 pub struct Project {
     pub folder: PathBuf,
     pub recent_prompts: Vec<String>,
+    pub found: FoundSkills,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -37,6 +37,7 @@ impl Mode {
 pub struct Prompt {
     pub text: String,
     pub mode: Mode,
+    pub skill: Option<String>,
 }
 
 #[cfg(test)]
@@ -45,6 +46,7 @@ impl From<&str> for Prompt {
         Self {
             text: text.into(),
             mode: Mode::Build,
+            skill: None,
         }
     }
 }

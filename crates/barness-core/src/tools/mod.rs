@@ -1,5 +1,5 @@
 pub mod edit;
-mod files;
+pub mod files;
 pub mod read;
 pub mod shell;
 pub mod stop;
