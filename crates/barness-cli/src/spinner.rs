@@ -7,7 +7,7 @@ const WORD: &str = "working";
 const SCRAMBLED: &[u8] = b"0123456789abcdef#$%&@";
 const SCRAMBLED_STRIDE: usize = 8;
 const STEP: Duration = Duration::from_millis(110);
-const HIDDEN_STEPS: usize = 2;
+const HIDDEN_STEPS: usize = 6;
 
 pub fn working(elapsed: Duration) -> Vec<Span<'static>> {
     let step = (elapsed.as_millis() / STEP.as_millis()) as usize;
