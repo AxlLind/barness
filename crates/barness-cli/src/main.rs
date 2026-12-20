@@ -2,6 +2,7 @@ mod completion;
 mod input;
 mod markdown;
 mod page;
+mod spinner;
 mod subagents;
 mod table;
 mod transcript;

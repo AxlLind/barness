@@ -26,6 +26,7 @@ use crate::completion::Completer;
 use crate::input::{Action, Input};
 use crate::is_exit_command;
 use crate::page::Page;
+use crate::spinner;
 use crate::subagents::Subagents;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_sessions, describe_usage, printable, replay,
@@ -36,8 +37,6 @@ const MAX_SHOWN_SUGGESTIONS: usize = 10;
 const WHEEL_ROWS: isize = 3;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(20);
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-c to leave";
 const STOP_HINT: &str = "press esc again to stop the agent";
 const NO_COMMANDS: &str = "no background commands are running";
@@ -216,26 +215,24 @@ struct Run {
 }
 
 impl Run {
-    fn status(&self, subagents: usize, commands: usize) -> String {
+    fn status(&self, subagents: usize, commands: usize) -> Line<'static> {
         let elapsed = self.started.elapsed().unwrap_or_default();
-        let seconds = elapsed.as_secs();
-        let frame = elapsed.as_millis() / SPINNER_INTERVAL.as_millis();
-        let spinner = SPINNER[frame as usize % SPINNER.len()];
-        let working = format!("{spinner} working {seconds}s");
-        let working = match subagents {
-            0 => working,
-            1 => format!("{working} · 1 subagent, tab to watch"),
-            count => format!("{working} · {count} subagents, tab to watch"),
-        };
-        let working = match commands {
-            0 => working,
-            _ => format!("{working} · {}", describe_commands(commands)),
-        };
-        match &self.queued {
-            Some(message) => format!("{working} · queued: {}", printable(message)),
-            None => format!("{working} · enter to steer · esc esc to stop"),
+        let mut details = format!(" {}s", elapsed.as_secs());
+        match subagents {
+            0 => {}
+            1 => details.push_str(" · 1 subagent, tab to watch"),
+            count => details.push_str(&format!(" · {count} subagents, tab to watch")),
         }
-        .replace('\n', " ")
+        if commands > 0 {
+            details.push_str(&format!(" · {}", describe_commands(commands)));
+        }
+        match &self.queued {
+            Some(message) => details.push_str(&format!(" · queued: {}", printable(message))),
+            None => details.push_str(" · enter to steer · esc esc to stop"),
+        }
+        let mut status = spinner::working(elapsed);
+        status.push(details.replace('\n', " ").into());
+        status.into()
     }
 }
 
@@ -526,11 +523,11 @@ impl Screen {
     fn draw(&mut self) -> io::Result<()> {
         let status = match (self.notice, self.subagents.status(), &self.run) {
             (Some((_, notice)), _, _) => notice.into(),
-            (None, Some(watching), _) => watching,
+            (None, Some(watching), _) => watching.into(),
             (None, None, Some(run)) => run.status(self.subagents.working(), self.commands),
             (None, None, None) if self.commands > 0 => {
                 let commands = describe_commands(self.commands);
-                format!("{commands} running, /stop to end · enter to send · ctrl-c to leave")
+                format!("{commands} running, /stop to end · enter to send · ctrl-c to leave").into()
             }
             (None, None, None) => IDLE_STATUS.into(),
         };
@@ -543,7 +540,7 @@ impl Screen {
             ..
         } = self;
         let page = subagents.watched_page().unwrap_or(page);
-        terminal.draw(|frame| draw(frame, page, input, &status, usage))?;
+        terminal.draw(|frame| draw(frame, page, input, status, usage))?;
         Ok(())
     }
 }
@@ -559,7 +556,7 @@ impl Drop for Screen {
     }
 }
 
-fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: &str, usage: &str) {
+fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: Line, usage: &str) {
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
     let [page_area, line, input_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
@@ -584,7 +581,7 @@ fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: &str, usage: 
     frame.render_widget(Block::new().borders(Borders::TOP).dim(), line);
     frame.render_widget(Line::from("> ").bold().cyan(), marker);
     frame.render_widget(&input.area, text);
-    frame.render_widget(Line::from(status).dim(), status_area);
+    frame.render_widget(status.dim(), status_area);
     frame.render_widget(Line::from(usage).dim(), usage_area);
 }
 
@@ -640,7 +637,7 @@ mod tests {
     fn screen(page: &mut Page, input: &Input) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
         terminal
-            .draw(|frame| draw(frame, page, input, "working a long time", "9k (3%)"))
+            .draw(|frame| draw(frame, page, input, "working a long time".into(), "9k (3%)"))
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..6)
