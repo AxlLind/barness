@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Config, ModelConfig};
 use crate::model::{Delta, Message, Model, ModelClient, ModelError, Request, ToolSpec, Turn};
 use crate::sandbox::Access;
-use crate::tools::Tools;
+use crate::tools;
 use serde_json::Value;
 
 fn client() -> ModelClient {
@@ -27,7 +27,7 @@ fn request(prompt: &str, tools: Vec<ToolSpec>) -> Request {
 }
 
 fn with_tools(prompt: &str) -> Request {
-    request(prompt, Tools::specs(Access::Full))
+    request(prompt, tools::specs(Access::Full, true))
 }
 
 async fn send(request: &Request) -> Turn {

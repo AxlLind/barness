@@ -12,11 +12,10 @@ use crate::commands::{CommandStopper, Commands, Exit, RunningCommand};
 use crate::compaction;
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
-use crate::subagent::{self, Finished, Kind, Subagents};
-use crate::tools::{
-    STOP, Started, StopArguments, ToolError, ToolOutput, Tools, command_result, failure,
-    still_running, success, wait_in_foreground,
-};
+use crate::subagent::{Finished, Subagents};
+use crate::tools::shell::{command_result, still_running, wait_in_foreground};
+use crate::tools::subagent::Kind;
+use crate::tools::{self, Call, Started, ToolOutput, Tools, failure, stop, subagent, success};
 
 const ASSUMED_WINDOW: u32 = 128_000;
 const MIN_BYTES_PER_TOKEN: usize = 3;
@@ -91,14 +90,6 @@ pub enum AgentError {
     CutOff,
     #[error("the model gave an empty answer {MAX_EMPTY_ANSWERS} times in a row")]
     NoAnswer,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum SubagentError {
-    #[error("invalid arguments: {0}")]
-    Arguments(#[from] serde_json::Error),
-    #[error(transparent)]
-    Session(#[from] SessionError),
 }
 
 pub struct EndedCommand {
@@ -286,14 +277,15 @@ impl<M: Model> Agent<M> {
             }
             let mut running = FuturesOrdered::new();
             for call in &turn.tool_calls {
-                let arguments = &call.function.unvalidated_arguments;
-                let started = match call.function.name.as_str() {
-                    subagent::TOOL if !self.is_subagent => {
+                let parsed = Call::parse(&call.function, self.tools.access(), self.is_subagent);
+                let started = match parsed {
+                    Ok(Call::Sandbox(call)) => self.tools.start(call, max_output_bytes),
+                    Ok(Call::Stop(arguments)) => Started::Done(self.stop_command(&arguments)),
+                    Ok(Call::Subagent(arguments)) => {
                         let result = self.start_subagent(arguments, &mut on_event);
                         Started::Done(result.map_or_else(failure, success))
                     }
-                    STOP => Started::Done(self.stop_command(arguments)),
-                    _ => self.tools.start(&call.function, max_output_bytes),
+                    Err(error) => Started::Done(failure(error)),
                 };
                 let step = match started {
                     Started::Done(output) => Either::Left((output, None)),
@@ -370,11 +362,8 @@ impl<M: Model> Agent<M> {
         on_event(Event::CommandsRunning(self.commands.count()));
     }
 
-    fn stop_command(&self, arguments: &str) -> ToolOutput {
-        let number = match serde_json::from_str(arguments) {
-            Ok(StopArguments { command }) => command,
-            Err(error) => return failure(ToolError::Arguments(error)),
-        };
+    fn stop_command(&self, arguments: &stop::Arguments) -> ToolOutput {
+        let number = arguments.command;
         if self.commands.stop(number) {
             success(format!("stopping background command {number}"))
         } else {
@@ -434,14 +423,14 @@ impl<M: Model> Agent<M> {
 
     fn start_subagent(
         &mut self,
-        arguments: &str,
+        arguments: subagent::Arguments,
         on_event: &mut impl FnMut(Event),
-    ) -> Result<String, SubagentError> {
+    ) -> Result<String, SessionError> {
         let subagent::Arguments {
             kind,
             description,
             prompt,
-        } = serde_json::from_str(arguments)?;
+        } = arguments;
         let session = self.session.create_child(self.tools.project())?;
         let id = session.id();
         let tools = match kind {
@@ -470,11 +459,7 @@ impl<M: Model> Agent<M> {
     }
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
-        let mut specs = Tools::specs(self.tools.access());
-        if !self.is_subagent {
-            specs.push(subagent::tool_spec());
-        }
-        specs
+        tools::specs(self.tools.access(), self.is_subagent)
     }
 
     fn receive_message(
