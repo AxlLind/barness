@@ -153,6 +153,7 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::tests::wait_until;
     use crate::commands::Exit;
     use std::os::unix::fs::symlink;
     use std::time::Duration;
@@ -202,9 +203,8 @@ mod tests {
         let (_root, sandbox) = fixture();
         let script = "touch started; sleep 1; echo late > late.txt";
         let command = sandbox.start(script, MAX_OUTPUT_BYTES).unwrap();
-        while !sandbox.project().join("started").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let started = sandbox.project().join("started");
+        wait_until(|| started.exists()).await;
         drop(command);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!sandbox.project().join("late.txt").exists());

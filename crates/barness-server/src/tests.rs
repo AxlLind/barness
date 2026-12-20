@@ -100,10 +100,24 @@ async fn start_server(root: &TempDir) -> Server {
     }
 }
 
+async fn within_limit<T>(work: impl Future<Output = T>) -> T {
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, work)
+        .await
+        .expect("waited too long")
+}
+
 async fn wait_until(mut is_done: impl FnMut() -> bool) {
-    while !is_done() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let waiting = async {
+        while !is_done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within_limit(waiting).await;
+}
+
+async fn next(conversation: &mut Conversation) -> Update {
+    within_limit(conversation.next()).await.unwrap()
 }
 
 async fn answer_requests(listener: TcpListener, words: Arc<[String]>, allowed: Arc<Semaphore>) {
@@ -155,14 +169,14 @@ fn text_in(updates: &[Update]) -> String {
 async fn read_text(conversation: &mut Conversation, expected: &str) {
     let mut text = String::new();
     while text != expected {
-        text.push_str(&text_in(&[conversation.next().await.unwrap()]));
+        text.push_str(&text_in(&[next(conversation).await]));
     }
 }
 
 async fn read_to_stop(conversation: &mut Conversation) -> (String, Outcome) {
     let mut updates = Vec::new();
     loop {
-        let update = conversation.next().await.unwrap();
+        let update = next(conversation).await;
         if let Update::Stopped { outcome, .. } = update {
             return (text_in(&updates), outcome);
         }
@@ -171,20 +185,26 @@ async fn read_to_stop(conversation: &mut Conversation) -> (String, Outcome) {
 }
 
 async fn reopened(client: &Client, session: i64) -> Conversation {
-    loop {
-        let conversation = client.resume(session).await.unwrap();
-        if conversation.joined.updates.is_empty() {
-            return conversation;
+    within_limit(async {
+        loop {
+            let conversation = client.resume(session).await.unwrap();
+            if conversation.joined.updates.is_empty() {
+                return conversation;
+            }
+            drop(conversation);
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        drop(conversation);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
 }
 
 async fn wait_until_idle(client: &Client) {
-    while client.sessions().await.unwrap()[0].is_working {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let waiting = async {
+        while client.sessions().await.unwrap()[0].is_working {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within_limit(waiting).await;
 }
 
 #[tokio::test]
@@ -216,9 +236,12 @@ async fn leaving_right_after_sending_keeps_the_agent_working() {
     let session = conversation.joined.session;
     conversation.send("count").await.unwrap();
     drop(conversation);
-    while client.sessions().await.unwrap().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let listing = async {
+        while client.sessions().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within_limit(listing).await;
     assert!(client.sessions().await.unwrap()[0].is_working);
 
     fixture.allowed_words.add_permits(WORDS.len());
@@ -290,11 +313,14 @@ async fn a_client_that_stops_reading_is_dropped_without_hurting_others() {
     }
     assert_eq!(read_to_stop(&mut reading).await.1, Outcome::Finished);
 
-    let problem = loop {
-        if let Err(problem) = stuck.next().await {
-            break problem;
+    let problem = within_limit(async {
+        loop {
+            if let Err(problem) = stuck.next().await {
+                return problem;
+            }
         }
-    };
+    })
+    .await;
     assert!(matches!(problem, ClientError::Closed));
 }
 
@@ -404,7 +430,7 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     conversation.send("start it").await.unwrap();
     fixture.allowed_words.add_permits(1);
     while !matches!(
-        conversation.next().await.unwrap(),
+        next(&mut conversation).await,
         Update::Progress(Event::ToolFinished(_))
     ) {}
     conversation.cancel().await.unwrap();
@@ -420,7 +446,7 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     assert!(again.is_server_outdated());
     again.stop_commands().await.unwrap();
     while !matches!(
-        again.next().await.unwrap(),
+        next(&mut again).await,
         Update::Progress(Event::CommandEnded { .. })
     ) {}
     assert!(newer.try_connect().await.unwrap().is_none());

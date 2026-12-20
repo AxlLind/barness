@@ -771,6 +771,22 @@ pub(crate) mod tests {
         calls("subagent", &arguments)
     }
 
+    pub(crate) async fn wait_until(mut is_done: impl FnMut() -> bool) {
+        let waiting = async {
+            while !is_done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        within_limit(waiting).await;
+    }
+
+    pub(crate) async fn within_limit<T>(work: impl Future<Output = T>) -> T {
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, work)
+            .await
+            .expect("waited too long")
+    }
+
     pub(crate) fn shell(command: &str) -> Turn {
         calls(
             "shell",

@@ -245,7 +245,9 @@ fn events_of(message: &Message) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::tests::{Fixture, ScriptedModel, calls, says, shell, starts};
+    use crate::agent::tests::{
+        Fixture, ScriptedModel, calls, says, shell, starts, wait_until, within_limit,
+    };
     use crate::model::Turn;
     use std::time::Duration;
 
@@ -255,16 +257,20 @@ mod tests {
         Conversation::start(fixture.agent(ScriptedModel::new(turns))).unwrap()
     }
 
+    async fn next(conversation: &mut Conversation) -> Update {
+        within_limit(conversation.next()).await.unwrap()
+    }
+
     async fn wait_for_tool(conversation: &mut Conversation) {
         while !matches!(
-            conversation.next().await.unwrap(),
+            next(conversation).await,
             Update::Progress(Event::ToolStarted { .. })
         ) {}
     }
 
     async fn wait_for_stop(conversation: &mut Conversation) -> Update {
         loop {
-            let update = conversation.next().await.unwrap();
+            let update = next(conversation).await;
             if matches!(update, Update::Stopped { .. }) {
                 return update;
             }
@@ -284,7 +290,7 @@ mod tests {
         let mut conversation = start(&fixture, [says("hi")]);
         conversation.send("hello");
         assert!(matches!(
-            conversation.next().await.unwrap(),
+            next(&mut conversation).await,
             Update::Started { prompt: Some(prompt), .. } if prompt == "hello"
         ));
         let update = wait_for_stop(&mut conversation).await;
@@ -325,12 +331,10 @@ mod tests {
         conversation.send("go");
         wait_for_tool(&mut conversation).await;
         let started = fixture.project().join("started");
-        while !started.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until(|| started.exists()).await;
         conversation.send("how is it going?");
         let expected = Update::Progress(Event::UserMessage("how is it going?".into()));
-        while conversation.next().await.unwrap() != expected {}
+        while next(&mut conversation).await != expected {}
         conversation.cancel();
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Cancelled, &[]));
@@ -359,7 +363,7 @@ mod tests {
         conversation.send("go");
         let mut steps = Vec::new();
         loop {
-            match conversation.next().await.unwrap() {
+            match next(&mut conversation).await {
                 Update::Progress(Event::SubagentStarted { session, .. }) => {
                     steps.push((session, "started"));
                 }
@@ -416,9 +420,7 @@ mod tests {
 
     async fn wait_for_command(conversation: &mut Conversation) -> String {
         loop {
-            if let Update::Progress(Event::CommandEnded { output, .. }) =
-                conversation.next().await.unwrap()
-            {
+            if let Update::Progress(Event::CommandEnded { output, .. }) = next(conversation).await {
                 return output.content;
             }
         }
@@ -437,7 +439,7 @@ mod tests {
         wait_for_stop(&mut conversation).await;
         assert!(!conversation.is_working());
         assert!(matches!(
-            conversation.next().await.unwrap(),
+            next(&mut conversation).await,
             Update::Started { prompt: None, .. }
         ));
         let output = wait_for_command(&mut conversation).await;
@@ -506,9 +508,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut conversation = start(&fixture, [says("one"), says("two")]);
         conversation.send("first");
-        while conversation.is_working() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        wait_until(|| !conversation.is_working()).await;
         conversation.send("second");
         wait_for_stop(&mut conversation).await;
         assert!(conversation.is_working());
