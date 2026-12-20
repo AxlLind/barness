@@ -10,6 +10,7 @@ pub(crate) fn size(message: &Message) -> usize {
         | Message::Tool { content, .. }
         | Message::Report { content, .. }
         | Message::CommandEnded { content, .. } => content.len(),
+        Message::ModeChanged { mode } => mode.note().len(),
         Message::Assistant {
             content,
             tool_calls,
@@ -66,7 +67,7 @@ fn transcript(messages: &[Message], limit: usize) -> String {
     };
     for message in messages {
         match message {
-            Message::System { .. } => {}
+            Message::System { .. } | Message::ModeChanged { .. } => {}
             Message::User { content } => add("user", content, usize::MAX),
             Message::Tool { content, .. } => add("tool result", content, limit),
             Message::Report { session, content } => {

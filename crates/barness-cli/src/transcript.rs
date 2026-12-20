@@ -129,6 +129,10 @@ impl Transcript {
                 self.enter(Section::Tool),
                 Piece::new(Tone::Prompt, format!("> {}\n", printable(text))),
             ],
+            Event::ModeChanged(mode) => vec![
+                self.enter(Section::Tool),
+                Piece::new(Tone::Call, format!("● now in {} mode\n", mode.name())),
+            ],
             Event::Retrying { problem, delay } => {
                 let seconds = delay.as_secs();
                 let text = format!("{}, retrying in {seconds}s\n", printable(problem));

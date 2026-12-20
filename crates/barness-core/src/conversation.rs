@@ -5,13 +5,14 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{Agent, AgentError, Event, Input, drain};
+use crate::agent::{Agent, AgentError, Event, Input, drain, texts};
+use crate::mode::Prompt;
 use crate::model::{Delta, Message, Model};
 use crate::session::{Outcome, SessionError};
 use crate::tools::ToolOutput;
 
 enum Command {
-    Message(String, Arc<()>),
+    Message(Prompt, Arc<()>),
     Cancel,
     StopCommands,
 }
@@ -81,8 +82,8 @@ impl Conversation {
         Arc::strong_count(&self.unhandled) > 1
     }
 
-    pub fn send(&self, message: impl Into<String>) {
-        let command = Command::Message(message.into(), self.unhandled.clone());
+    pub fn send(&self, prompt: impl Into<Prompt>) {
+        let command = Command::Message(prompt.into(), self.unhandled.clone());
         let _ = self.commands.send(command);
     }
 
@@ -134,7 +135,7 @@ async fn serve<M: Model>(
             }
         };
         let prompt = match &input {
-            Input::Message(prompt) => Some(prompt.clone()),
+            Input::Message(prompt) => Some(prompt.text.clone()),
             Input::CommandEnded(_) => None,
         };
         report(Update::Started {
@@ -174,7 +175,7 @@ async fn serve<M: Model>(
         while let Ok((session, event)) = from_subagents.try_recv() {
             report(Update::SubagentProgress { session, event });
         }
-        let unread = drain(&mut queued);
+        let unread = texts(drain(&mut queued));
         let saved = stopped
             .and_then(|()| agent.keep_unfinished_answer(&unfinished_answer))
             .and_then(|()| agent.session().finish_run(&outcome));
@@ -208,6 +209,7 @@ fn events_of(message: &Message) -> Vec<Event> {
     match message {
         Message::System { .. } => Vec::new(),
         Message::User { content } => vec![Event::UserMessage(content.clone())],
+        Message::ModeChanged { mode } => vec![Event::ModeChanged(*mode)],
         Message::Assistant {
             content,
             tool_calls,

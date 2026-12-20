@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use serde::{Deserialize, Serialize};
 
+use crate::mode::Mode;
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -234,8 +235,16 @@ impl Session {
             ));
         }
         let mut context = vec![self.messages[0].clone(), Message::user(handover)];
+        let mode = last_mode(summarized);
+        if mode != Mode::default() {
+            context.push(Message::ModeChanged { mode });
+        }
         context.extend_from_slice(kept);
         context
+    }
+
+    pub fn mode(&self) -> Mode {
+        last_mode(&self.messages)
     }
 
     pub fn id(&self) -> i64 {
@@ -311,6 +320,17 @@ impl Session {
         }
         Vec::new()
     }
+}
+
+fn last_mode(messages: &[Message]) -> Mode {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::ModeChanged { mode } => Some(*mode),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 fn open(path: &Path) -> Result<Connection, SessionError> {
@@ -390,6 +410,41 @@ mod tests {
             let id = latest.first()?.id;
             Some(Session::resume(&self.database, project, id).unwrap())
         }
+    }
+
+    #[test]
+    fn plan_mode_survives_a_summary_and_is_announced_once() {
+        let fixture = Fixture::new();
+        let mut session = fixture.create();
+        let plan = Message::ModeChanged { mode: Mode::Plan };
+        let build = Message::ModeChanged { mode: Mode::Build };
+        let answer = Message::Assistant {
+            content: "answer".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        };
+        for message in [
+            Message::system("rules"),
+            plan.clone(),
+            Message::user("look"),
+            answer.clone(),
+            Message::user("more"),
+            answer.clone(),
+            build.clone(),
+            Message::user("go"),
+        ] {
+            session.append(message).unwrap();
+        }
+        assert_eq!(session.mode(), Mode::Build);
+        session.summarize("note".into(), 4).unwrap();
+        let kept = [plan, answer, build.clone(), Message::user("go")];
+        assert_eq!(session.context()[2..], kept);
+        session.summarize("note".into(), 6).unwrap();
+        assert_eq!(session.context()[3..], [build, Message::user("go")]);
+        session.summarize("note".into(), 7).unwrap();
+        assert_eq!(session.context().len(), 2);
+        drop(session);
+        assert_eq!(fixture.resume().unwrap().mode(), Mode::Build);
     }
 
     #[test]

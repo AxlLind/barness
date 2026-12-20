@@ -134,8 +134,8 @@ async fn host(
                         has_unseen_messages = false;
                     }
                 }
-                Visit::Command(Command::Send(message)) => {
-                    conversation.send(message);
+                Visit::Command(Command::Send(prompt)) => {
+                    conversation.send(prompt);
                     open_sessions.change(session, |open| open.is_working = true);
                 }
                 Visit::Command(Command::Cancel) => conversation.cancel(),

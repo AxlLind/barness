@@ -9,6 +9,7 @@ pub enum Action {
     Submit(String),
     Stop,
     WatchNext,
+    SwitchMode,
     Leave,
 }
 
@@ -107,6 +108,7 @@ impl Input {
         match key.code {
             KeyCode::Tab if last_suggestion.is_some() => self.accept_suggestion(),
             KeyCode::Tab if self.is_empty() => return Some(Action::WatchNext),
+            KeyCode::BackTab => return Some(Action::SwitchMode),
             KeyCode::Esc if last_suggestion.is_some() => self.dismiss_suggestions(),
             KeyCode::Esc => return Some(Action::Stop),
             KeyCode::Up if last_suggestion.is_some() => {
@@ -255,6 +257,15 @@ mod tests {
             press(&mut input, code, KeyModifiers::NONE);
             assert_eq!(input.area.lines(), [expected]);
         }
+    }
+
+    #[test]
+    fn shift_tab_switches_the_mode_and_keeps_the_typed_text() {
+        let mut input = Input::new(Vec::new());
+        type_text(&mut input, "hi");
+        let action = press(&mut input, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(action, Some(Action::SwitchMode));
+        assert_eq!(input.typed(), "hi");
     }
 
     #[test]

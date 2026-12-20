@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::commands::{CommandStopper, Commands, Exit, RunningCommand};
 use crate::compaction;
+use crate::mode::{Mode, Prompt};
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
 use crate::subagent::{Finished, Subagents};
@@ -49,6 +50,7 @@ pub enum Event {
     Delta(Delta),
     ContextUsed(ContextUsage),
     UserMessage(String),
+    ModeChanged(Mode),
     EmptyAnswer,
     Summarizing,
     Summarized(String),
@@ -99,10 +101,17 @@ pub struct EndedCommand {
 }
 
 pub enum Input {
-    Message(String),
+    Message(Prompt),
     CommandEnded(EndedCommand),
 }
 
+impl From<Prompt> for Input {
+    fn from(prompt: Prompt) -> Self {
+        Self::Message(prompt)
+    }
+}
+
+#[cfg(test)]
 impl From<&str> for Input {
     fn from(message: &str) -> Self {
         Self::Message(message.into())
@@ -163,12 +172,15 @@ impl<M: Model> Agent<M> {
         &mut self,
         input: impl Into<Input>,
         mut on_event: impl FnMut(Event) + Send,
-        inbox: &mut UnboundedReceiver<String>,
+        inbox: &mut UnboundedReceiver<Prompt>,
     ) -> Result<(), AgentError> {
         self.session.start_run()?;
         self.prepare_history()?;
         match input.into() {
-            Input::Message(prompt) => self.session.append(Message::user(prompt))?,
+            Input::Message(Prompt { text, mode }) => {
+                self.enter(mode, &mut on_event)?;
+                self.session.append(Message::user(text))?;
+            }
             Input::CommandEnded(ended) => self.receive_command(ended, &mut on_event)?,
         }
 
@@ -196,8 +208,10 @@ impl<M: Model> Agent<M> {
                 }
             }
             let waiting = drain(inbox);
-            if !waiting.is_empty() {
-                self.receive_message(waiting.join("\n\n"), &mut on_event)?;
+            if let Some(last) = waiting.last() {
+                let mode = last.mode;
+                let text = texts(waiting).join("\n\n");
+                self.receive_message(Prompt { text, mode }, &mut on_event)?;
                 is_finished = false;
             }
             let has_subagents = self.subagents.count() > 0;
@@ -276,10 +290,11 @@ impl<M: Model> Agent<M> {
                 });
             }
             let mut running = FuturesOrdered::new();
+            let tools = self.allowed_tools();
             for call in &turn.tool_calls {
-                let parsed = Call::parse(&call.function, self.tools.access(), self.is_subagent);
+                let parsed = Call::parse(&call.function, tools.access(), self.is_subagent);
                 let started = match parsed {
-                    Ok(Call::Sandbox(call)) => self.tools.start(call, max_output_bytes),
+                    Ok(Call::Sandbox(call)) => tools.start(call, max_output_bytes),
                     Ok(Call::Stop(arguments)) => Started::Done(self.stop_command(&arguments)),
                     Ok(Call::Subagent(arguments)) => {
                         let result = self.start_subagent(arguments, &mut on_event);
@@ -409,7 +424,11 @@ impl<M: Model> Agent<M> {
             }
         };
         let (_, mut no_messages) = unbounded_channel();
-        let stop = self.send(prompt.as_str(), on_event, &mut no_messages).await;
+        let prompt = Prompt {
+            text: prompt,
+            mode: Mode::Build,
+        };
+        let stop = self.send(prompt, on_event, &mut no_messages).await;
         let answer = match self.session.messages().last() {
             Some(Message::Assistant { content, .. }) => content.trim(),
             _ => "",
@@ -431,6 +450,10 @@ impl<M: Model> Agent<M> {
             description,
             prompt,
         } = arguments;
+        let kind = match self.session.mode() {
+            Mode::Plan => Kind::Explore,
+            Mode::Build => kind,
+        };
         let session = self.session.create_child(self.tools.project())?;
         let id = session.id();
         let tools = match kind {
@@ -458,17 +481,33 @@ impl<M: Model> Agent<M> {
         ))
     }
 
+    fn allowed_tools(&self) -> Tools {
+        match self.session.mode() {
+            Mode::Plan => self.tools.read_only(),
+            Mode::Build => self.tools.clone(),
+        }
+    }
+
+    fn enter(&mut self, mode: Mode, on_event: &mut impl FnMut(Event)) -> Result<(), SessionError> {
+        if mode != self.session.mode() {
+            self.session.append(Message::ModeChanged { mode })?;
+            on_event(Event::ModeChanged(mode));
+        }
+        Ok(())
+    }
+
     fn tool_specs(&self) -> Vec<ToolSpec> {
         tools::specs(self.tools.access(), self.is_subagent)
     }
 
     fn receive_message(
         &mut self,
-        message: String,
+        prompt: Prompt,
         on_event: &mut impl FnMut(Event),
     ) -> Result<(), SessionError> {
-        self.session.append(Message::user(&message))?;
-        on_event(Event::UserMessage(message));
+        self.enter(prompt.mode, on_event)?;
+        self.session.append(Message::user(&prompt.text))?;
+        on_event(Event::UserMessage(prompt.text));
         Ok(())
     }
 
@@ -596,8 +635,12 @@ fn ended(command: &RunningCommand, exit: &io::Result<Exit>) -> EndedCommand {
     }
 }
 
-pub(crate) fn drain(messages: &mut UnboundedReceiver<String>) -> Vec<String> {
-    std::iter::from_fn(|| messages.try_recv().ok()).collect()
+pub(crate) fn drain(prompts: &mut UnboundedReceiver<Prompt>) -> Vec<Prompt> {
+    std::iter::from_fn(|| prompts.try_recv().ok()).collect()
+}
+
+pub(crate) fn texts(prompts: Vec<Prompt>) -> Vec<String> {
+    prompts.into_iter().map(|prompt| prompt.text).collect()
 }
 
 struct Backoff {
@@ -742,7 +785,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn no_messages() -> UnboundedReceiver<String> {
+    fn no_messages() -> UnboundedReceiver<Prompt> {
         unbounded_channel().1
     }
 
@@ -865,6 +908,102 @@ pub(crate) mod tests {
             "shell",
             &format!(r#"{{"command":"{command}","background":true}}"#),
         )
+    }
+
+    fn planning(text: &str) -> Prompt {
+        Prompt {
+            text: text.into(),
+            mode: Mode::Plan,
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_mode_protects_the_project_until_the_user_switches_back() {
+        let fixture = Fixture::new();
+        let edit = |path: &str| {
+            let arguments = format!(r#"{{"path":"{path}","old_text":"","new_text":"x"}}"#);
+            calls("edit", &arguments)
+        };
+        let model = ScriptedModel::new([
+            edit("edited"),
+            shell("touch touched"),
+            says("the plan"),
+            says("more plan"),
+            edit("built"),
+            says("done"),
+        ]);
+        let mut agent = fixture.agent(model);
+        let mut modes = Vec::new();
+        for prompt in [planning("look"), planning("explain"), "go".into()] {
+            let follow = |event| {
+                if let Event::ModeChanged(mode) = event {
+                    modes.push(mode);
+                }
+            };
+            agent
+                .send(prompt, follow, &mut no_messages())
+                .await
+                .unwrap();
+        }
+        assert_eq!(modes, [Mode::Plan, Mode::Build]);
+        let exists = |file| fixture.project().join(file).exists();
+        assert!(!exists("edited") && !exists("touched") && exists("built"));
+
+        let requests = model.requests.lock().unwrap();
+        let tools = |request: &Request| format!("{:?}", request.tools);
+        assert!(
+            requests
+                .iter()
+                .all(|request| tools(request) == tools(&requests[0]))
+        );
+        assert!(matches!(
+            requests[0].messages.as_slice(),
+            [_, Message::ModeChanged { mode: Mode::Plan }, Message::User { content }]
+                if content == "look"
+        ));
+    }
+
+    #[tokio::test]
+    async fn subagents_started_in_plan_mode_cannot_change_the_project() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_subagents(
+            [starts("general"), says("waiting"), says("done")],
+            [shell("touch touched"), says("failed")],
+        );
+        fixture
+            .agent(model)
+            .send(planning("go"), |_| {}, &mut no_messages())
+            .await
+            .unwrap();
+        assert!(!fixture.project().join("touched").exists());
+        let requests = model.requests.lock().unwrap();
+        let request = requests.iter().find(|request| is_from_subagent(request));
+        assert!(
+            matches!(&request.unwrap().messages[0], Message::System { content }
+            if content.contains("You cannot change the project"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_during_work_can_change_the_mode() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([shell("touch before"), shell("touch after"), says("done")]);
+        let (sender, mut messages) = unbounded_channel();
+        let mut later = Some(planning("only plan"));
+        let follow = |event| {
+            if matches!(event, Event::ToolFinished(_))
+                && let Some(prompt) = later.take()
+            {
+                sender.send(prompt).unwrap();
+            }
+        };
+        fixture
+            .agent(model)
+            .send("go", follow, &mut messages)
+            .await
+            .unwrap();
+        assert!(fixture.project().join("before").exists());
+        assert!(!fixture.project().join("after").exists());
     }
 
     #[tokio::test]

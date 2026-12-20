@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
 use barness_server::{
-    Client, ClientError, Conversation, Delta, Event as AgentEvent, Outcome, Update,
+    Client, ClientError, Conversation, Delta, Event as AgentEvent, Mode, Outcome, Update,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
@@ -16,7 +16,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Stylize;
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{DefaultTerminal, Frame, Terminal};
@@ -37,7 +37,9 @@ const MAX_SHOWN_SUGGESTIONS: usize = 10;
 const WHEEL_ROWS: isize = 3;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_millis(20);
-const IDLE_STATUS: &str = "enter to send · / for commands · @ for files · ctrl-c to leave";
+const IDLE_STATUS: &str =
+    "enter to send · shift-tab plan/build · / commands · @ files · ctrl-c to leave";
+const MODE_HINT: &str = "the new mode applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
 const NO_COMMANDS: &str = "no background commands are running";
 const OUTDATED_SERVER: &str = "the server is from an older build and will be replaced \
@@ -69,7 +71,9 @@ pub async fn converse(
                         Ok(update) => screen.receive(update),
                         Err(ClientError::Closed | ClientError::Io(_)) => {
                             conversation = Some(client.resume(current).await?);
+                            let mode = screen.mode;
                             screen.introduce(conversation.as_ref());
+                            screen.mode = mode;
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -106,7 +110,9 @@ pub async fn converse(
                             conversation = screen.start(client).await;
                         }
                         let is_sent = match &mut conversation {
-                            Some(conversation) => conversation.send(&text).await.is_ok(),
+                            Some(conversation) => {
+                                conversation.send(&text, screen.mode).await.is_ok()
+                            }
                             None => false,
                         };
                         if !is_sent {
@@ -133,6 +139,7 @@ pub async fn converse(
                         Err(error) => screen.print_error(&error.to_string()),
                     },
                 },
+                Some(Action::SwitchMode) => screen.switch_mode(),
                 Some(Action::WatchNext) => screen.subagents.watch_next(),
                 Some(Action::Stop) if screen.subagents.stop_watching() => {}
                 Some(Action::Stop) if screen.run.is_none() => {}
@@ -300,6 +307,7 @@ struct Screen {
     run: Option<Run>,
     subagents: Subagents,
     commands: usize,
+    mode: Mode,
 }
 
 impl Screen {
@@ -323,6 +331,7 @@ impl Screen {
             run: None,
             subagents: Subagents::default(),
             commands: 0,
+            mode: Mode::default(),
         })
     }
 
@@ -333,6 +342,9 @@ impl Screen {
         self.run = None;
         self.subagents = Subagents::default();
         self.commands = 0;
+        self.mode = conversation
+            .map(|conversation| conversation.joined.mode())
+            .unwrap_or_default();
         let Some(conversation) = conversation else {
             return;
         };
@@ -418,6 +430,13 @@ impl Screen {
                 describe_sessions(&sessions)
             )),
             Err(error) => self.print_error(&error.to_string()),
+        }
+    }
+
+    fn switch_mode(&mut self) {
+        self.mode = self.mode.other();
+        if self.run.is_some() {
+            self.notify(MODE_HINT);
         }
     }
 
@@ -537,10 +556,11 @@ impl Screen {
             page,
             usage,
             subagents,
+            mode,
             ..
         } = self;
         let page = subagents.watched_page().unwrap_or(page);
-        terminal.draw(|frame| draw(frame, page, input, status, usage))?;
+        terminal.draw(|frame| draw(frame, page, input, *mode, status, usage))?;
         Ok(())
     }
 }
@@ -556,7 +576,11 @@ impl Drop for Screen {
     }
 }
 
-fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: Line, usage: &str) {
+fn draw(frame: &mut Frame, page: &mut Page, input: &Input, mode: Mode, status: Line, usage: &str) {
+    let color = match mode {
+        Mode::Build => Color::Cyan,
+        Mode::Plan => Color::Yellow,
+    };
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
     let [page_area, line, input_row, status_row] = Layout::vertical([
         Constraint::Fill(1),
@@ -578,8 +602,16 @@ fn draw(frame: &mut Frame, page: &mut Page, input: &Input, status: Line, usage: 
     if !input.suggestions.is_empty() {
         draw_suggestions(frame, input, page_area);
     }
-    frame.render_widget(Block::new().borders(Borders::TOP).dim(), line);
-    frame.render_widget(Line::from("> ").bold().cyan(), marker);
+    let border = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().dim())
+        .title(Line::from(vec![
+            "─ ".dim(),
+            mode.name().fg(color),
+            " ".into(),
+        ]));
+    frame.render_widget(border, line);
+    frame.render_widget(Line::from("> ").bold().fg(color), marker);
     frame.render_widget(&input.area, text);
     frame.render_widget(status.dim(), status_area);
     frame.render_widget(Line::from(usage).dim(), usage_area);
@@ -634,10 +666,19 @@ mod tests {
         }
     }
 
-    fn screen(page: &mut Page, input: &Input) -> Vec<String> {
+    fn screen(page: &mut Page, input: &Input, mode: Mode) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
         terminal
-            .draw(|frame| draw(frame, page, input, "working a long time".into(), "9k (3%)"))
+            .draw(|frame| {
+                draw(
+                    frame,
+                    page,
+                    input,
+                    mode,
+                    "working a long time".into(),
+                    "9k (3%)",
+                )
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..6)
@@ -651,9 +692,9 @@ mod tests {
         for word in 1..=60 {
             page.print(vec![Piece::new(Tone::Answer, format!("w{word} "))]);
         }
-        let rows = screen(&mut page, &Input::new(Vec::new()));
+        let rows = screen(&mut page, &Input::new(Vec::new()), Mode::Plan);
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
-        assert_eq!(rows[3], "─".repeat(20));
+        assert_eq!(rows[3], format!("─ plan {}", "─".repeat(13)));
         assert!(rows[4].starts_with("> "));
         assert_eq!(rows[5], "working a lo 9k (3%)");
     }
@@ -668,7 +709,7 @@ mod tests {
             })
             .collect();
         input.highlighted = 7;
-        let shown = screen(&mut Page::default(), &input).concat();
+        let shown = screen(&mut Page::default(), &input, Mode::Build).concat();
         assert!(
             shown.contains("file7") && shown.contains("file5"),
             "{shown}"

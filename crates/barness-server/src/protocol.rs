@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use std::{env, fs, io};
 
-use barness_core::{Delta, Event, Outcome, SessionSummary, Update};
+use barness_core::{Delta, Event, Mode, Outcome, Prompt, SessionSummary, Update};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::OwnedWriteHalf;
@@ -31,7 +31,7 @@ pub enum Action {
 
 #[derive(Serialize, Deserialize)]
 pub enum Command {
-    Send(String),
+    Send(Prompt),
     Cancel,
     StopCommands,
 }
@@ -58,6 +58,22 @@ pub struct Joined {
 }
 
 impl Joined {
+    pub fn mode(&self) -> Mode {
+        let updates = self.updates.iter().filter_map(|update| match update {
+            Update::Progress(event) => Some(event),
+            _ => None,
+        });
+        self.history
+            .iter()
+            .chain(updates)
+            .filter_map(|event| match event {
+                Event::ModeChanged(mode) => Some(*mode),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_default()
+    }
+
     pub fn record(&mut self, update: Update) {
         let Some((source, delta)) = delta_of(&update) else {
             self.updates.push(update);

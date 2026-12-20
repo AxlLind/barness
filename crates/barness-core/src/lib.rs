@@ -6,6 +6,7 @@ mod conversation;
 mod harness;
 #[cfg(test)]
 mod live;
+mod mode;
 mod model;
 mod sandbox;
 mod session;
@@ -16,6 +17,7 @@ mod tools;
 pub use agent::{ContextUsage, Event};
 pub use conversation::{Conversation, Update};
 pub use harness::{Harness, HarnessError};
+pub use mode::{Mode, Prompt};
 pub use model::Delta;
 pub use session::{Outcome, SessionSummary};
 pub use tools::ToolOutput;

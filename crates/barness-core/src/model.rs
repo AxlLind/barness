@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::ModelConfig;
+use crate::mode::Mode;
 use crate::sse::SseDecoder;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +40,9 @@ pub enum Message {
     CommandEnded {
         command: u64,
         content: String,
+    },
+    ModeChanged {
+        mode: Mode,
     },
 }
 
@@ -217,6 +221,7 @@ fn wire_message(message: &Message) -> Value {
         Message::CommandEnded { command, content } => json!(Message::user(format!(
             "Background command {command} ended. This was not written by the user:\n\n{content}"
         ))),
+        Message::ModeChanged { mode } => json!(Message::user(mode.note())),
         Message::Tool {
             tool_call_id,
             content,
@@ -451,6 +456,15 @@ mod tests {
 
         let stored = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&stored).unwrap(), report);
+    }
+
+    #[test]
+    fn mode_changes_are_explained_to_the_model() {
+        for (mode, expected) in [(Mode::Plan, "read-only"), (Mode::Build, "has ended")] {
+            let sent = wire_message(&Message::ModeChanged { mode });
+            assert_eq!(sent["role"], "user");
+            assert!(sent["content"].as_str().unwrap().contains(expected));
+        }
     }
 
     #[test]
