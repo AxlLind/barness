@@ -11,7 +11,7 @@ use crate::table::{self, is_table_row};
 use crate::transcript::{Piece, Tone, style};
 
 const TAB: &str = "    ";
-const BANNER: [(&str, u8); 2] = [
+pub const BANNER: [(&str, u8); 2] = [
     ("█▄▄ ▄▀█ █▀█ █▄ █ █▀▀ █▀ █▀", 45),
     ("█▄█ █▀█ █▀▄ █ ▀█ ██▄ ▄█ ▄█", 63),
 ];

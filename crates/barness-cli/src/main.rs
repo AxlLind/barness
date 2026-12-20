@@ -13,13 +13,16 @@ use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::PathBuf;
 
 use barness_server::Client;
+use clap::builder::styling::Ansi256Color;
 use clap::{Parser, Subcommand};
 
+use page::BANNER;
 use transcript::describe_sessions;
 
 #[derive(Parser)]
 #[command(
     version,
+    before_help = colored_banner(),
     about = "An agent for coding and security research",
     after_help = "Without a command, barness starts a new session."
 )]
@@ -39,6 +42,15 @@ enum Action {
     Sessions,
     #[command(about = "Run the server that the agents work in; started automatically")]
     Serve,
+}
+
+fn colored_banner() -> String {
+    BANNER
+        .map(|(row, color)| {
+            let style = Ansi256Color(color).on_default();
+            format!("{style}{row}{style:#}")
+        })
+        .join("\n")
 }
 
 fn is_exit_command(line: &str) -> bool {
@@ -126,6 +138,16 @@ mod tests {
         for line in ["fix it", "resume the work", "resume 12 more", "sessions 3"] {
             assert!(parsed(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn help_starts_with_the_banner() {
+        let Err(help) = Arguments::try_parse_from(["barness", "--help"]) else {
+            panic!("--help did not show the help");
+        };
+        let help = help.render().to_string();
+        let rows: Vec<&str> = help.lines().take(BANNER.len()).collect();
+        assert_eq!(rows, BANNER.map(|(row, _)| row));
     }
 
     #[test]
