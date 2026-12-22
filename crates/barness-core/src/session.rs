@@ -30,6 +30,8 @@ pub enum SessionError {
     DifferentSchema(PathBuf),
     #[error("there is no session {0} in this project")]
     NotFound(i64),
+    #[error("there is no session {0}")]
+    Unknown(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +44,7 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: i64,
+    pub project: PathBuf,
     pub last_outcome: Option<Outcome>,
     pub last_used: SystemTime,
     pub first_prompt: String,
@@ -83,7 +86,8 @@ impl Session {
         Self::create(&self.path, project, Some(self.id))
     }
 
-    pub fn list(path: &Path, project: &Path) -> Result<Vec<SessionSummary>, SessionError> {
+    pub fn list(path: &Path, project: Option<&Path>) -> Result<Vec<SessionSummary>, SessionError> {
+        let project = project.map(text).transpose()?;
         let summaries = open(path)?
             .prepare(
                 "SELECT sessions.id, max(messages.created_at),
@@ -91,16 +95,17 @@ impl Session {
                          WHERE session_id = sessions.id
                          AND json_extract(message, '$.role') = 'user'
                          ORDER BY position LIMIT 1),
-                        sessions.outcome
+                        sessions.outcome, sessions.project
                  FROM sessions JOIN messages ON messages.session_id = sessions.id
-                 WHERE sessions.project = ?1 AND sessions.parent_id IS NULL
+                 WHERE (?1 IS NULL OR sessions.project = ?1) AND sessions.parent_id IS NULL
                  GROUP BY sessions.id
                  ORDER BY max(messages.created_at) DESC, sessions.id DESC",
             )?
-            .query_map([text(project)?], |row| {
+            .query_map([project], |row| {
                 let last_used = Duration::from_millis(row.get::<_, i64>(1)?.unsigned_abs());
                 let summary = SessionSummary {
                     id: row.get(0)?,
+                    project: row.get::<_, String>(4)?.into(),
                     last_outcome: None,
                     last_used: UNIX_EPOCH + last_used,
                     first_prompt: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
@@ -154,6 +159,17 @@ impl Session {
             messages,
             summary,
         })
+    }
+
+    pub fn project_of(path: &Path, id: i64) -> Result<PathBuf, SessionError> {
+        let project: Option<String> = open(path)?
+            .query_row(
+                "SELECT project FROM sessions WHERE id = ?1 AND parent_id IS NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(project.ok_or(SessionError::Unknown(id))?.into())
     }
 
     pub fn start_run(&self) -> Result<(), SessionError> {
@@ -406,7 +422,7 @@ mod tests {
 
         fn resume(&self) -> Option<Session> {
             let project = Path::new(PROJECT);
-            let latest = Session::list(&self.database, project).unwrap();
+            let latest = Session::list(&self.database, Some(project)).unwrap();
             let id = latest.first()?.id;
             Some(Session::resume(&self.database, project, id).unwrap())
         }
@@ -466,7 +482,7 @@ mod tests {
         assert_eq!(resumed.id(), expected);
         assert_eq!(resumed.messages(), [Message::user("older")]);
 
-        let listed = Session::list(&fixture.database, Path::new(PROJECT)).unwrap();
+        let listed = Session::list(&fixture.database, Some(Path::new(PROJECT))).unwrap();
         let prompts: Vec<&str> = listed
             .iter()
             .map(|session| session.first_prompt.as_str())
@@ -475,6 +491,25 @@ mod tests {
         assert!(matches!(
             Session::resume(&fixture.database, Path::new("/b"), expected),
             Err(SessionError::NotFound(_))
+        ));
+
+        let everywhere = Session::list(&fixture.database, None).unwrap();
+        let projects: Vec<&Path> = everywhere
+            .iter()
+            .map(|session| session.project.as_path())
+            .collect();
+        assert_eq!(
+            projects,
+            [Path::new("/b"), Path::new(PROJECT), Path::new(PROJECT)]
+        );
+        assert_eq!(
+            Session::project_of(&fixture.database, elsewhere.id()).unwrap(),
+            Path::new("/b")
+        );
+        let child = elsewhere.create_child(Path::new("/b")).unwrap();
+        assert!(matches!(
+            Session::project_of(&fixture.database, child.id()),
+            Err(SessionError::Unknown(_))
         ));
     }
 
@@ -505,7 +540,7 @@ mod tests {
             session.start_run().unwrap();
             assert_eq!(fixture.resume().unwrap().last_outcome().unwrap(), None);
             session.finish_run(&outcome).unwrap();
-            let listed = Session::list(&fixture.database, Path::new(PROJECT)).unwrap();
+            let listed = Session::list(&fixture.database, Some(Path::new(PROJECT))).unwrap();
             assert_eq!(listed[0].last_outcome, Some(outcome.clone()));
             let resumed = fixture.resume().unwrap();
             assert_eq!(resumed.last_outcome().unwrap(), Some(outcome));

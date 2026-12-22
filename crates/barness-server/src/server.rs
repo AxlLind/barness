@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use barness_core::{Harness, HarnessError};
+use barness_core::{Harness, HarnessError, SessionSummary, all_sessions, project_of};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -81,33 +81,47 @@ impl Server {
         let Some(request) = lines.next_line().await? else {
             return Ok(());
         };
-        let (folder, action) = match serde_json::from_str(&request)? {
-            Request::InProject { folder, action } => (folder, action),
+        let (harness, session) = match serde_json::from_str(&request)? {
             Request::QuitUnlessWorking => {
                 if !self.open_sessions.is_any_busy() {
                     self.quit.notify_one();
                 }
                 return Ok(());
             }
-        };
-        let harness = match Harness::open(&self.home, &folder) {
-            Ok(harness) => harness,
-            Err(error) => return write(&mut writer, &refused(&error)).await,
-        };
-        let session = match action {
-            Action::ListSessions => {
-                return write(&mut writer, &self.sessions(&harness)).await;
+            Request::AllSessions => {
+                let sessions = all_sessions(&self.home).map(|sessions| self.listed(sessions));
+                return write(&mut writer, &sessions.map_err(|error| error.to_string())).await;
             }
-            Action::DescribeProject => {
-                let project = harness.recent_prompts().map(|recent_prompts| Project {
-                    folder: harness.project().into(),
-                    recent_prompts,
-                    found: harness.skills(),
-                });
-                return write(&mut writer, &project.map_err(|error| error.to_string())).await;
+            Request::JoinSession(session) => {
+                let harness = project_of(&self.home, session)
+                    .and_then(|project| Harness::open(&self.home, &project));
+                match harness {
+                    Ok(harness) => (harness, Some(session)),
+                    Err(error) => return write(&mut writer, &refused(&error)).await,
+                }
             }
-            Action::Start => None,
-            Action::Resume(session) => Some(session),
+            Request::InProject { folder, action } => {
+                let harness = match Harness::open(&self.home, &folder) {
+                    Ok(harness) => harness,
+                    Err(error) => return write(&mut writer, &refused(&error)).await,
+                };
+                match action {
+                    Action::ListSessions => {
+                        return write(&mut writer, &self.sessions(&harness)).await;
+                    }
+                    Action::DescribeProject => {
+                        let project = harness.recent_prompts().map(|recent_prompts| Project {
+                            folder: harness.project().into(),
+                            recent_prompts,
+                            found: harness.skills(),
+                        });
+                        let project = project.map_err(|error| error.to_string());
+                        return write(&mut writer, &project).await;
+                    }
+                    Action::Start => (harness, None),
+                    Action::Resume(session) => (harness, Some(session)),
+                }
+            }
         };
         let (visits, mut unread) = match self.open_sessions.join(&harness, session) {
             Ok(joined) => joined,
@@ -134,7 +148,11 @@ impl Server {
 
     fn sessions(&self, harness: &Harness) -> Reply<Vec<ListedSession>> {
         let sessions = harness.sessions().map_err(|error| error.to_string())?;
-        Ok(sessions
+        Ok(self.listed(sessions))
+    }
+
+    fn listed(&self, sessions: Vec<SessionSummary>) -> Vec<ListedSession> {
+        sessions
             .into_iter()
             .map(|summary| ListedSession {
                 is_working: self.open_sessions.is_working(summary.id),
@@ -142,7 +160,7 @@ impl Server {
                 is_waiting: self.open_sessions.is_waiting(summary.id),
                 summary,
             })
-            .collect())
+            .collect()
     }
 }
 

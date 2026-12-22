@@ -37,6 +37,14 @@ pub struct Harness {
     system_prompt: String,
 }
 
+pub fn all_sessions(home: &Path) -> Result<Vec<SessionSummary>, HarnessError> {
+    Ok(Session::list(&home.join(DATABASE), None)?)
+}
+
+pub fn project_of(home: &Path, session: i64) -> Result<PathBuf, HarnessError> {
+    Ok(Session::project_of(&home.join(DATABASE), session)?)
+}
+
 impl Harness {
     pub fn open(home: &Path, start: &Path) -> Result<Self, HarnessError> {
         let start = start.canonicalize()?;
@@ -72,7 +80,7 @@ impl Harness {
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionSummary>, HarnessError> {
-        Ok(Session::list(&self.database, self.project())?)
+        Ok(Session::list(&self.database, Some(self.project()))?)
     }
 
     pub fn recent_prompts(&self) -> Result<Vec<String>, HarnessError> {

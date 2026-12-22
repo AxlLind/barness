@@ -62,6 +62,15 @@ impl Client {
         Ok(self.ask(Action::ListSessions).await?.0)
     }
 
+    pub async fn all_sessions(&self) -> Result<Vec<ListedSession>, ClientError> {
+        Ok(self.request(Request::AllSessions).await?.0)
+    }
+
+    pub async fn join(&self, session: i64) -> Result<Conversation, ClientError> {
+        let (joined, connection) = self.request(Request::JoinSession(session)).await?;
+        Ok(Conversation { joined, connection })
+    }
+
     pub async fn project(&self) -> Result<Project, ClientError> {
         Ok(self.ask(Action::DescribeProject).await?.0)
     }
@@ -80,9 +89,15 @@ impl Client {
         &self,
         action: Action,
     ) -> Result<(T, Connection), ClientError> {
-        let mut connection = self.connect().await?;
         let folder = self.folder.clone();
-        let request = Request::InProject { folder, action };
+        self.request(Request::InProject { folder, action }).await
+    }
+
+    async fn request<T: DeserializeOwned>(
+        &self,
+        request: Request,
+    ) -> Result<(T, Connection), ClientError> {
+        let mut connection = self.connect().await?;
         write(&mut connection.writer, &request).await?;
         let reply: Reply<T> = connection.read().await?;
         Ok((reply.map_err(ClientError::Refused)?, connection))

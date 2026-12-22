@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
 use barness_server::{
-    Client, ClientError, Conversation, Delta, Event as AgentEvent, Mode, Outcome, Prompt, Update,
+    Client, ClientError, Conversation, Event as AgentEvent, Mode, Outcome, Prompt, Update,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
@@ -25,6 +25,7 @@ use tokio::time::MissedTickBehavior;
 use crate::completion::Completer;
 use crate::input::{Action, Input};
 use crate::is_exit_command;
+use crate::last_answer::LastAnswer;
 use crate::page::Page;
 use crate::spinner;
 use crate::subagents::Subagents;
@@ -268,32 +269,6 @@ fn describe_commands(count: usize) -> String {
     match count {
         1 => "1 background command".into(),
         _ => format!("{count} background commands"),
-    }
-}
-
-#[derive(Default)]
-struct LastAnswer {
-    text: String,
-    is_finished: bool,
-}
-
-impl LastAnswer {
-    fn follow(&mut self, event: &AgentEvent) {
-        match event {
-            AgentEvent::Delta(Delta::Text(text)) => {
-                if self.is_finished && !text.trim().is_empty() {
-                    *self = Self::default();
-                }
-                if !self.is_finished {
-                    self.text.push_str(text);
-                }
-            }
-            AgentEvent::Delta(Delta::Reasoning(_))
-            | AgentEvent::ContextUsed(_)
-            | AgentEvent::CommandsRunning { .. }
-            | AgentEvent::SubagentStarted { .. } => {}
-            _ => self.is_finished = true,
-        }
     }
 }
 
@@ -767,34 +742,5 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("file4") && !shown.contains("file8"));
-    }
-
-    #[test]
-    fn the_last_answer_starts_again_after_a_tool_call_retry_or_prompt() {
-        let text = |text: &str| AgentEvent::Delta(Delta::Text(text.into()));
-        let call = || AgentEvent::ToolStarted {
-            name: "shell".into(),
-            arguments: "{}".into(),
-        };
-        let mut answer = LastAnswer::default();
-        for event in [
-            text("Let me look."),
-            call(),
-            text("All go"),
-            AgentEvent::Retrying {
-                problem: "connection lost".into(),
-                delay: Duration::ZERO,
-            },
-            text("\n"),
-            text("All "),
-            text("good."),
-        ] {
-            answer.follow(&event);
-        }
-        assert_eq!(answer.text, "All good.");
-        answer.follow(&AgentEvent::UserMessage("more".into()));
-        answer.follow(&text("\n"));
-        answer.follow(&call());
-        assert_eq!(answer.text, "All good.");
     }
 }

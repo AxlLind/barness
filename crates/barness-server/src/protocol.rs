@@ -18,6 +18,8 @@ pub struct Greeting {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     QuitUnlessWorking,
+    AllSessions,
+    JoinSession(i64),
     InProject { folder: PathBuf, action: Action },
 }
 

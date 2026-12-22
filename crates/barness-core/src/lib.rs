@@ -17,7 +17,7 @@ mod tools;
 
 pub use agent::{ContextUsage, Event};
 pub use conversation::{Conversation, Update};
-pub use harness::{Harness, HarnessError};
+pub use harness::{Harness, HarnessError, all_sessions, project_of};
 pub use mode::{Mode, Prompt};
 pub use model::Delta;
 pub use session::{Outcome, SessionSummary};

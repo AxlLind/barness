@@ -235,6 +235,7 @@ mod tests {
                 is_waiting: false,
                 summary: SessionSummary {
                     id,
+                    project: "/p".into(),
                     last_outcome: None,
                     last_used: SystemTime::UNIX_EPOCH,
                     first_prompt: prompt.into(),

@@ -1,5 +1,7 @@
 mod completion;
+mod control;
 mod input;
+mod last_answer;
 mod markdown;
 mod page;
 mod spinner;
@@ -10,9 +12,9 @@ mod tui;
 
 use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use barness_server::Client;
+use barness_server::{Client, Mode};
 use clap::builder::styling::Ansi256Color;
 use clap::{Parser, Subcommand};
 
@@ -39,7 +41,24 @@ enum Action {
         number: Option<i64>,
     },
     #[command(about = "List the sessions of this project")]
-    Sessions,
+    Sessions {
+        #[arg(long, help = "List the sessions of every project")]
+        all: bool,
+    },
+    #[command(about = "Start a session with a prompt and leave it working")]
+    Start {
+        #[arg(long = "in", value_name = "FOLDER", help = "Start it in this folder")]
+        folder: Option<PathBuf>,
+        #[arg(long, help = "Start it in plan mode")]
+        plan: bool,
+        prompt: String,
+    },
+    #[command(about = "Send a prompt to a session of any project")]
+    Send { number: i64, prompt: String },
+    #[command(about = "Show the state and latest answer of a session")]
+    Read { number: i64 },
+    #[command(about = "Stop the run of a session")]
+    Stop { number: i64 },
     #[command(about = "Run the server that the agents work in; started automatically")]
     Serve,
 }
@@ -63,17 +82,29 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.action == Some(Action::Serve) {
         return Ok(barness_server::serve(&variable("HOME")?, &runtime).await?);
     }
-    let client = Client::new(runtime, std::env::current_dir()?)?;
+    let home = variable("HOME")?;
+    let folder = match &arguments.action {
+        Some(Action::Start {
+            folder: Some(folder),
+            ..
+        }) => folder.clone(),
+        _ => std::env::current_dir()?,
+    };
+    let client = Client::new(runtime, folder)?;
     let session = match arguments.action {
-        Some(Action::Sessions) => {
-            let sessions = describe_sessions(&client.sessions().await?);
-            return Ok(writeln!(stdout(), "{sessions}")?);
-        }
+        None => None,
+        Some(Action::Serve) => unreachable!("the server was started above"),
         Some(Action::Resume { number }) => Some(match number {
             Some(number) => number,
             None => latest_session(&client).await?,
         }),
-        _ => None,
+        Some(action) => {
+            return Ok(writeln!(
+                stdout(),
+                "{}",
+                control(&client, action, &home).await?
+            )?);
+        }
     };
     if !(stdin().is_terminal() && stdout().is_terminal()) {
         return Err("a conversation needs a terminal".into());
@@ -83,6 +114,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
         None => None,
     };
     tui::converse(&client, conversation).await
+}
+
+async fn control(client: &Client, action: Action, home: &Path) -> Result<String, Box<dyn Error>> {
+    match action {
+        Action::Sessions { all: false } => Ok(describe_sessions(&client.sessions().await?)),
+        Action::Sessions { all: true } => control::all_sessions(client, home).await,
+        Action::Start { plan, prompt, .. } => {
+            let mode = if plan { Mode::Plan } else { Mode::Build };
+            control::start(client, prompt, mode).await
+        }
+        Action::Send { number, prompt } => control::send(client, number, prompt).await,
+        Action::Read { number } => control::read(client, number, home).await,
+        Action::Stop { number } => control::stop(client, number).await,
+        Action::Resume { .. } | Action::Serve => unreachable!("not a control command"),
+    }
 }
 
 fn variable(name: &str) -> Result<PathBuf, String> {
@@ -129,13 +175,40 @@ mod tests {
     fn subcommands_choose_the_session() {
         for (line, expected) in [
             ("", None),
-            ("sessions", Some(Action::Sessions)),
+            ("sessions", Some(Action::Sessions { all: false })),
+            ("sessions --all", Some(Action::Sessions { all: true })),
+            (
+                "start --in /p --plan go",
+                Some(Action::Start {
+                    folder: Some("/p".into()),
+                    plan: true,
+                    prompt: "go".into(),
+                }),
+            ),
+            (
+                "send 4 more",
+                Some(Action::Send {
+                    number: 4,
+                    prompt: "more".into(),
+                }),
+            ),
+            ("read 4", Some(Action::Read { number: 4 })),
+            ("stop 4", Some(Action::Stop { number: 4 })),
             ("resume", Some(Action::Resume { number: None })),
             ("resume 12", Some(Action::Resume { number: Some(12) })),
         ] {
             assert_eq!(parsed(line).unwrap(), expected, "{line}");
         }
-        for line in ["fix it", "resume the work", "resume 12 more", "sessions 3"] {
+        for line in [
+            "fix it",
+            "resume the work",
+            "resume 12 more",
+            "sessions 3",
+            "start",
+            "send 4",
+            "send four more",
+            "read",
+        ] {
             assert!(parsed(line).is_err(), "{line}");
         }
     }

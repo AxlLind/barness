@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use barness_server::{ContextUsage, Delta, Event, FoundSkills, ListedSession, Outcome, ToolOutput};
@@ -230,30 +231,64 @@ pub fn describe_sessions(sessions: &[ListedSession]) -> String {
         return "no sessions in this project yet".into();
     }
     let now = SystemTime::now();
+    let lines = sessions.iter().take(MAX_LISTED_SESSIONS);
+    let lines = lines.map(|listed| describe_listed(listed, now, None));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+pub fn describe_all_sessions(sessions: &[ListedSession], home: &Path) -> String {
+    if sessions.is_empty() {
+        return "no sessions yet".into();
+    }
+    let now = SystemTime::now();
+    let sessions = &sessions[..sessions.len().min(MAX_LISTED_SESSIONS)];
+    let projects: Vec<String> = sessions
+        .iter()
+        .map(|listed| project_name(&listed.summary.project, home))
+        .collect();
+    let width = projects.iter().map(|project| project.chars().count()).max();
+    let width = width.unwrap_or_default();
     sessions
         .iter()
-        .take(MAX_LISTED_SESSIONS)
-        .map(|listed| {
-            let session = &listed.summary;
-            let age = now.duration_since(session.last_used).unwrap_or_default();
-            let mut line = format!(
-                "{:>5}  {:<11}  {:>8}  {}",
-                session.id,
-                describe_state(listed),
-                describe_age(age),
-                prompt_preview(&session.first_prompt)
-            );
-            if listed.commands > 0 && !listed.is_working && !listed.is_waiting {
-                let commands = match listed.commands {
-                    1 => "1 command running".into(),
-                    count => format!("{count} commands running"),
-                };
-                line.push_str(&format!("  · {commands}"));
-            }
-            line
+        .zip(projects)
+        .map(|(listed, project)| {
+            let project = format!("{project:<width$}");
+            describe_listed(listed, now, Some(&project))
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub fn project_name(project: &Path, home: &Path) -> String {
+    let shortened = match project.strip_prefix(home) {
+        Ok(inside) if inside.as_os_str().is_empty() => "~".into(),
+        Ok(inside) => format!("~/{}", inside.display()),
+        Err(_) => project.display().to_string(),
+    };
+    printable(&shortened)
+}
+
+fn describe_listed(listed: &ListedSession, now: SystemTime, project: Option<&str>) -> String {
+    let session = &listed.summary;
+    let age = now.duration_since(session.last_used).unwrap_or_default();
+    let project = project
+        .map(|project| format!("{project}  "))
+        .unwrap_or_default();
+    let mut line = format!(
+        "{:>5}  {:<11}  {:>8}  {project}{}",
+        session.id,
+        describe_state(listed),
+        describe_age(age),
+        prompt_preview(&session.first_prompt)
+    );
+    if listed.commands > 0 && !listed.is_working && !listed.is_waiting {
+        let commands = match listed.commands {
+            1 => "1 command running".into(),
+            count => format!("{count} commands running"),
+        };
+        line.push_str(&format!("  · {commands}"));
+    }
+    line
 }
 
 pub fn describe_skills(found: &FoundSkills) -> String {
@@ -589,12 +624,44 @@ mod tests {
     }
 
     #[test]
+    fn sessions_of_every_project_show_their_folder() {
+        let session = |id, project: &str| ListedSession {
+            commands: 0,
+            is_waiting: false,
+            is_working: false,
+            summary: SessionSummary {
+                id,
+                project: project.into(),
+                last_outcome: Some(Outcome::Finished),
+                last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
+                first_prompt: "fix".into(),
+            },
+        };
+        let sessions = [
+            session(3, "/home/me/app"),
+            session(2, "/srv/x"),
+            session(1, "/home/me"),
+        ];
+        assert_eq!(
+            describe_all_sessions(&sessions, Path::new("/home/me")),
+            "    3  finished       2h ago  ~/app   fix\n    \
+             2  finished       2h ago  /srv/x  fix\n    \
+             1  finished       2h ago  ~       fix"
+        );
+        assert_eq!(
+            describe_all_sessions(&[], Path::new("/")),
+            "no sessions yet"
+        );
+    }
+
+    #[test]
     fn sessions_are_listed_on_one_line_each() {
         let session = |id, last_outcome, is_working| ListedSession {
             commands: 0,
             is_waiting: false,
             summary: SessionSummary {
                 id,
+                project: "/home/me/app".into(),
                 last_outcome,
                 last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
                 first_prompt: "fix\nthis".into(),

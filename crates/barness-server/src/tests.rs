@@ -522,3 +522,43 @@ async fn skills_of_the_project_and_the_user_are_described() {
     assert_eq!(names, ["review", "pdf"]);
     assert!(found.problems[0].contains("broken/SKILL.md"));
 }
+
+#[tokio::test]
+async fn sessions_of_every_project_are_listed_and_joined_by_number() {
+    let fixture = Fixture::new().await;
+    let mut conversation = fixture.client().start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation
+        .send(prompt("first", Mode::Plan))
+        .await
+        .unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    let mut other = fixture.client_in("other").start().await.unwrap();
+    other.send(prompt("second", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut other).await;
+
+    let elsewhere = fixture.client_in("other");
+    let listed = elsewhere.all_sessions().await.unwrap();
+    let projects: Vec<PathBuf> = listed
+        .iter()
+        .map(|listed| listed.summary.project.clone())
+        .collect();
+    let root = fixture.root.path().canonicalize().unwrap();
+    assert_eq!(projects, [root.join("other"), root.join("project")]);
+
+    let mut joined = elsewhere.join(session).await.unwrap();
+    assert_eq!(joined.joined.mode(), Mode::Plan);
+    joined.send(prompt("again", Mode::Plan)).await.unwrap();
+    drop(joined);
+    fixture.allowed_words.add_permits(WORDS.len());
+    let watching = reopened(&fixture.client(), session).await;
+    let history = &watching.joined.history;
+    assert!(history.contains(&Event::UserMessage("again".into())));
+    assert!(matches!(
+        elsewhere.join(999).await,
+        Err(ClientError::Refused(_))
+    ));
+}

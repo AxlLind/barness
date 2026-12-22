@@ -952,7 +952,7 @@ pub(crate) mod tests {
         pub(crate) fn agent(&self, model: &'static ScriptedModel) -> Agent<&'static ScriptedModel> {
             let database = self.database();
             let project = self.tools.project();
-            let session = match Session::list(&database, project).unwrap().first() {
+            let session = match Session::list(&database, Some(project)).unwrap().first() {
                 Some(latest) => Session::resume(&database, project, latest.id).unwrap(),
                 None => Session::create(&database, project, None).unwrap(),
             };
