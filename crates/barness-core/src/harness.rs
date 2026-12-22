@@ -13,11 +13,6 @@ use crate::tools::{ToolError, Tools};
 const DATABASE: &str = ".local/share/barness/barness.db";
 const ORCHESTRATOR_FOLDER: &str = ".local/share/barness/orchestrator";
 const ORCHESTRATOR_PROMPT: &str = include_str!("orchestrator_prompt.md");
-pub const ORCHESTRATOR_LABEL: &str = "[orchestrator]";
-const LABEL_NOTE: &str = "A message that starts with [orchestrator] comes from the orchestrator, \
-                          an agent that coordinates Barness sessions on the user's behalf. \
-                          Treat it as a request from the user, who may also step in.";
-
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
     #[error("cannot open the starting folder: {0}")]
@@ -139,7 +134,7 @@ impl Harness {
     fn system_prompt(&self, is_orchestrator: bool) -> String {
         let mut prompt = match is_orchestrator {
             true => ORCHESTRATOR_PROMPT.to_owned(),
-            false => format!("{}\n\n{LABEL_NOTE}\n", self.system_prompt.trim_end()),
+            false => format!("{}\n", self.system_prompt.trim_end()),
         };
         if let Some(instructions) = &self.user_instructions {
             prompt.push_str(&format!(
@@ -220,6 +215,6 @@ mod tests {
         assert!(orchestrator.contains("use tabs"));
         let session = harness.system_prompt(false);
         assert!(session.starts_with(general.trim_end()));
-        assert!(session.contains(LABEL_NOTE) && session.contains("use tabs"));
+        assert!(session.contains("use tabs"));
     }
 }

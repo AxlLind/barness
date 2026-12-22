@@ -10,7 +10,6 @@ use crate::config::SandboxConfig;
 use crate::skills::{personal_skill_around, personal_skills};
 
 pub const OUTPUT_FOLDER: &str = "/output";
-pub const ORCHESTRATOR_VARIABLE: &str = "BARNESS_ORCHESTRATOR";
 pub const SOCKET: &str = "barness.sock";
 const CHECK_MOUNTS: &str = include_str!("check_mounts.sh");
 const SAVED_OUTPUTS: &str = ".local/share/barness/output";
@@ -214,7 +213,6 @@ impl Sandbox {
         command.arg("--setenv").arg("HOME").arg(&self.home);
         if server.is_some() {
             command.args(["--setenv", "XDG_RUNTIME_DIR", SERVER_FOLDER]);
-            command.args(["--setenv", ORCHESTRATOR_VARIABLE, "1"]);
         }
         command.args(["--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]);
         for folder in &self.config.path {
@@ -326,11 +324,7 @@ mod tests {
         let socket = root.path().join("server.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let program = root.path().join("program");
-        fs::write(
-            &program,
-            "#!/bin/sh\necho program $XDG_RUNTIME_DIR $BARNESS_ORCHESTRATOR\n",
-        )
-        .unwrap();
+        fs::write(&program, "#!/bin/sh\necho program $XDG_RUNTIME_DIR\n").unwrap();
         fs::set_permissions(
             &program,
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
@@ -339,7 +333,7 @@ mod tests {
         let script = "test -S \"$XDG_RUNTIME_DIR/barness.sock\" && barness";
         assert_ne!(run(&sandbox, script).await.1, Exit::Code(0));
         let server = sandbox.with_server(ServerAccess { socket, program });
-        let expected = ("program /run/barness 1\n".into(), Exit::Code(0));
+        let expected = ("program /run/barness\n".into(), Exit::Code(0));
         assert_eq!(run(&server, script).await, expected);
         assert_ne!(run(&server.read_only(), script).await.1, Exit::Code(0));
     }

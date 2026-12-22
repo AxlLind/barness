@@ -30,15 +30,12 @@ pub enum ClientError {
     NotStarted(String),
     #[error("{0}")]
     Refused(String),
-    #[error("the barness server is not running")]
-    NotRunning,
 }
 
 pub struct Client {
     folder: PathBuf,
     socket: PathBuf,
     pub(crate) build: u64,
-    is_orchestrator: bool,
 }
 
 pub(crate) struct Connection {
@@ -58,15 +55,7 @@ impl Client {
             folder,
             socket: socket(&runtime),
             build: own_build()?,
-            is_orchestrator: false,
         })
-    }
-
-    pub fn as_orchestrator(self) -> Self {
-        Self {
-            is_orchestrator: true,
-            ..self
-        }
     }
 
     pub async fn orchestrate(&self, is_new: bool) -> Result<Conversation, ClientError> {
@@ -114,10 +103,6 @@ impl Client {
         request: Request,
     ) -> Result<(T, Connection), ClientError> {
         let mut connection = self.connect().await?;
-        let request = match self.is_orchestrator {
-            true => Request::FromOrchestrator(Box::new(request)),
-            false => request,
-        };
         write(&mut connection.writer, &request).await?;
         let reply: Reply<T> = connection.read().await?;
         Ok((reply.map_err(ClientError::Refused)?, connection))
@@ -128,9 +113,6 @@ impl Client {
         loop {
             if let Some(connection) = self.try_connect().await? {
                 return Ok(connection);
-            }
-            if self.is_orchestrator {
-                return Err(ClientError::NotRunning);
             }
             let problem = launch().await?;
             if started.elapsed() > MAX_START_TIME {
@@ -160,7 +142,7 @@ impl Client {
             Err(error) => return Err(error),
         };
         connection.is_outdated = greeting.build < self.build;
-        if connection.is_outdated && !greeting.is_working && !self.is_orchestrator {
+        if connection.is_outdated && !greeting.is_working {
             write(&mut connection.writer, &Request::QuitUnlessWorking).await?;
             let _ = connection.lines.next_line().await;
             return Ok(None);

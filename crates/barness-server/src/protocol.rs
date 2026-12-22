@@ -23,7 +23,6 @@ pub enum Request {
     AllSessions,
     JoinSession(i64),
     Orchestrate { is_new: bool },
-    FromOrchestrator(Box<Request>),
     InProject { folder: PathBuf, action: Action },
 }
 

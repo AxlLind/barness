@@ -15,7 +15,7 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 
-use barness_server::{Client, Mode, ORCHESTRATOR_VARIABLE};
+use barness_server::{Client, Mode};
 use clap::builder::styling::Ansi256Color;
 use clap::{Parser, Subcommand};
 
@@ -90,10 +90,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
     let home = variable("HOME")?;
     let client = Client::new(runtime, start_folder(arguments.action.as_ref())?)?;
-    let client = match std::env::var_os(ORCHESTRATOR_VARIABLE) {
-        Some(_) => client.as_orchestrator(),
-        None => client,
-    };
     let action = match arguments.action {
         None => None,
         Some(Action::Serve) => unreachable!("the server was started above"),

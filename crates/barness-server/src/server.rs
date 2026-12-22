@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use barness_core::{
-    Harness, HarnessError, NeedsInput, ORCHESTRATOR_LABEL, Prompt, ServerAccess, SessionSummary,
-    all_sessions, project_of,
+    Harness, HarnessError, NeedsInput, ServerAccess, SessionSummary, all_sessions, project_of,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -15,7 +14,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use crate::open_sessions::{OpenSessions, Stopped, Visit};
 use crate::protocol::{
-    Action, Command, Greeting, ListedSession, Project, Reply, Request, own_build, socket, write,
+    Action, Greeting, ListedSession, Project, Reply, Request, own_build, socket, write,
 };
 
 const PAUSE_AFTER_FAILED_ACCEPT: Duration = Duration::from_millis(100);
@@ -95,18 +94,7 @@ impl Server {
         let Some(request) = lines.next_line().await? else {
             return Ok(());
         };
-        let (is_from_orchestrator, request) = match serde_json::from_str(&request)? {
-            Request::FromOrchestrator(request) => (true, *request),
-            request => (false, request),
-        };
-        let opened = match request {
-            Request::QuitUnlessWorking if is_from_orchestrator => return Ok(()),
-            Request::FromOrchestrator(_) => {
-                return write(&mut writer, &refusal("the request is wrapped twice")).await;
-            }
-            Request::Orchestrate { .. } if is_from_orchestrator => {
-                return write(&mut writer, &refusal("the orchestrator cannot open itself")).await;
-            }
+        let opened = match serde_json::from_str(&request)? {
             Request::QuitUnlessWorking => {
                 if !self.open_sessions.is_any_busy() {
                     self.quit.notify_one();
@@ -149,12 +137,6 @@ impl Server {
             Ok((harness, session)) => (harness.with_server(self.access.clone()), session),
             Err(error) => return write(&mut writer, &refused(&error)).await,
         };
-        if is_from_orchestrator
-            && let Some(session) = session
-            && Harness::is_orchestrator(&self.home, session).unwrap_or(true)
-        {
-            return write(&mut writer, &refusal("the orchestrator cannot join itself")).await;
-        }
         let (visits, mut unread) = match self.open_sessions.join(&harness, session) {
             Ok(joined) => joined,
             Err(error) => return write(&mut writer, &refused(&error)).await,
@@ -169,13 +151,6 @@ impl Server {
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(command) = serde_json::from_str(&line) else {
                 break;
-            };
-            let command = match command {
-                Command::Send(prompt) if is_from_orchestrator => Command::Send(Prompt {
-                    text: format!("{ORCHESTRATOR_LABEL} {}", prompt.text),
-                    ..prompt
-                }),
-                command => command,
             };
             let _ = visits.send(Visit::Command(command));
         }
@@ -231,9 +206,5 @@ impl Server {
 }
 
 fn refused(error: &HarnessError) -> Reply<()> {
-    refusal(&error.to_string())
-}
-
-fn refusal(reason: &str) -> Reply<()> {
-    Err(reason.into())
+    Err(error.to_string())
 }

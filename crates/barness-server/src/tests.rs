@@ -602,33 +602,6 @@ async fn there_is_one_orchestrator_until_a_new_one_is_made() {
         client.orchestrate(false).await.unwrap().joined.session,
         second
     );
-
-    let orchestrator = fixture.client_in("other").as_orchestrator();
-    for refused in [
-        orchestrator.orchestrate(false).await.err(),
-        orchestrator.join(second).await.err(),
-        orchestrator.join(first).await.err(),
-    ] {
-        assert!(matches!(refused, Some(ClientError::Refused(_))));
-    }
-    assert!(orchestrator.start().await.is_ok());
-}
-
-#[tokio::test]
-async fn prompts_from_the_orchestrator_are_labelled_by_the_server() {
-    let fixture = Fixture::new().await;
-    let mut orchestrator = fixture.client().as_orchestrator();
-    let mut conversation = orchestrator.start().await.unwrap();
-    let session = conversation.joined.session;
-    conversation.send(prompt("go", Mode::Build)).await.unwrap();
-    fixture.allowed_words.add_permits(WORDS.len());
-    read_to_stop(&mut conversation).await;
-    drop(conversation);
-    let history = reopened(&fixture.client(), session).await.joined.history;
-    assert!(history.contains(&Event::UserMessage("[orchestrator] go".into())));
-
-    orchestrator.build += 1;
-    assert!(orchestrator.try_connect().await.unwrap().is_some());
 }
 
 fn needing_input(history: &[Event]) -> Vec<NeedsInput> {
@@ -726,7 +699,7 @@ async fn an_event_keeps_the_mode_of_the_orchestrator() {
 }
 
 #[tokio::test]
-async fn an_earlier_orchestrator_is_neither_reported_nor_driven() {
+async fn an_earlier_orchestrator_is_not_reported() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
     let earlier = client.orchestrate(false).await.unwrap().joined.session;
@@ -738,9 +711,4 @@ async fn an_earlier_orchestrator_is_neither_reported_nor_driven() {
     drop(conversation);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(needing_input(&orchestrator_history(&client).await).is_empty());
-    let orchestrator = client.as_orchestrator();
-    assert!(matches!(
-        orchestrator.join(earlier).await,
-        Err(ClientError::Refused(_))
-    ));
 }
