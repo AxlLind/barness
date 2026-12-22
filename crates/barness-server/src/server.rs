@@ -138,7 +138,8 @@ impl Server {
             .into_iter()
             .map(|summary| ListedSession {
                 is_working: self.open_sessions.is_working(summary.id),
-                has_commands: self.open_sessions.has_commands(summary.id),
+                commands: self.open_sessions.commands(summary.id),
+                is_waiting: self.open_sessions.is_waiting(summary.id),
                 summary,
             })
             .collect())

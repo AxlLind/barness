@@ -28,6 +28,7 @@ pub enum Exit {
 #[derive(Debug)]
 pub struct RunningCommand {
     pub number: u64,
+    pub is_awaited: bool,
     file: PathBuf,
     output: Arc<Mutex<Output>>,
     exit: AbortOnDropHandle<io::Result<Exit>>,
@@ -48,6 +49,7 @@ impl RunningCommand {
         let work = tokio::spawn(follow(ProcessGroup(child), reader, output.clone()));
         Ok(Self {
             number,
+            is_awaited: false,
             file: path,
             output,
             exit: AbortOnDropHandle::new(work),
@@ -147,6 +149,13 @@ pub struct Commands {
 impl Commands {
     pub fn count(&self) -> usize {
         self.running.len()
+    }
+
+    pub fn awaited(&self) -> usize {
+        self.running
+            .iter()
+            .filter(|command| command.is_awaited)
+            .count()
     }
 
     pub fn stopper(&self) -> CommandStopper {

@@ -470,7 +470,7 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     drop(conversation);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let listed = client.sessions().await.unwrap();
-    assert!(listed[0].has_commands && !listed[0].is_working);
+    assert!(listed[0].commands == 1 && !listed[0].is_working && !listed[0].is_waiting);
 
     let mut newer = fixture.client();
     newer.build += 1;

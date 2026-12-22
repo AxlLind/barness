@@ -99,9 +99,9 @@ impl Transcript {
                 pieces.push(describe_output(output));
                 pieces
             }
-            Event::ContextUsed(_) | Event::SubagentStarted { .. } | Event::CommandsRunning(_) => {
-                Vec::new()
-            }
+            Event::ContextUsed(_)
+            | Event::SubagentStarted { .. }
+            | Event::CommandsRunning { .. } => Vec::new(),
             Event::CommandEnded { command, output } => vec![
                 self.enter(Section::Tool),
                 Piece::new(
@@ -236,13 +236,21 @@ pub fn describe_sessions(sessions: &[ListedSession]) -> String {
         .map(|listed| {
             let session = &listed.summary;
             let age = now.duration_since(session.last_used).unwrap_or_default();
-            format!(
+            let mut line = format!(
                 "{:>5}  {:<11}  {:>8}  {}",
                 session.id,
                 describe_state(listed),
                 describe_age(age),
                 prompt_preview(&session.first_prompt)
-            )
+            );
+            if listed.commands > 0 && !listed.is_working && !listed.is_waiting {
+                let commands = match listed.commands {
+                    1 => "1 command running".into(),
+                    count => format!("{count} commands running"),
+                };
+                line.push_str(&format!("  · {commands}"));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -269,7 +277,7 @@ pub fn describe_skills(found: &FoundSkills) -> String {
 pub fn describe_state(session: &ListedSession) -> &'static str {
     match &session.summary.last_outcome {
         _ if session.is_working => "working",
-        _ if session.has_commands => "background",
+        _ if session.is_waiting => "waiting",
         None => "interrupted",
         Some(Outcome::Finished) => "finished",
         Some(Outcome::Cancelled) => "stopped",
@@ -583,7 +591,8 @@ mod tests {
     #[test]
     fn sessions_are_listed_on_one_line_each() {
         let session = |id, last_outcome, is_working| ListedSession {
-            has_commands: false,
+            commands: 0,
+            is_waiting: false,
             summary: SessionSummary {
                 id,
                 last_outcome,
@@ -596,12 +605,23 @@ mod tests {
             session(12, Some(Outcome::Finished), false),
             session(11, None, true),
             session(9, None, false),
+            ListedSession {
+                is_waiting: true,
+                commands: 1,
+                ..session(8, Some(Outcome::Finished), false)
+            },
+            ListedSession {
+                commands: 2,
+                ..session(7, Some(Outcome::Finished), false)
+            },
         ];
         assert_eq!(
             describe_sessions(&sessions),
             "   12  finished       2h ago  fix this\n   \
              11  working        2h ago  fix this\n    \
-             9  interrupted    2h ago  fix this"
+             9  interrupted    2h ago  fix this\n    \
+             8  waiting        2h ago  fix this\n    \
+             7  finished       2h ago  fix this  · 2 commands running"
         );
     }
 }

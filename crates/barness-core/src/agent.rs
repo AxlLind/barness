@@ -68,7 +68,10 @@ pub enum Event {
         arguments: String,
     },
     ToolFinished(ToolOutput),
-    CommandsRunning(usize),
+    CommandsRunning {
+        count: usize,
+        awaited: usize,
+    },
     CommandEnded {
         command: u64,
         output: ToolOutput,
@@ -320,7 +323,7 @@ impl<M: Model> Agent<M> {
                     Started::Foreground(command) => Either::Right(command),
                     Started::Background(command) => {
                         let result = (still_running(&command), Some(command.number));
-                        self.keep_running(command, &mut on_event);
+                        self.keep_running(command, false, &mut on_event);
                         Either::Left(result)
                     }
                 };
@@ -337,7 +340,7 @@ impl<M: Model> Agent<M> {
             }
             while let Some((call, output, background_command, command)) = running.next().await {
                 if let Some(command) = command {
-                    self.keep_running(command, &mut on_event);
+                    self.keep_running(command, true, &mut on_event);
                 }
                 self.session.append(Message::Tool {
                     tool_call_id: call.id.clone(),
@@ -385,9 +388,22 @@ impl<M: Model> Agent<M> {
         Some(ended(&command, &exit))
     }
 
-    fn keep_running(&mut self, command: RunningCommand, on_event: &mut impl FnMut(Event)) {
+    fn keep_running(
+        &mut self,
+        mut command: RunningCommand,
+        is_awaited: bool,
+        on_event: &mut impl FnMut(Event),
+    ) {
+        command.is_awaited = is_awaited;
         self.commands.add(command);
-        on_event(Event::CommandsRunning(self.commands.count()));
+        on_event(self.commands_running());
+    }
+
+    fn commands_running(&self) -> Event {
+        Event::CommandsRunning {
+            count: self.commands.count(),
+            awaited: self.commands.awaited(),
+        }
     }
 
     fn stop_command(&self, arguments: &stop::Arguments) -> ToolOutput {
@@ -409,7 +425,7 @@ impl<M: Model> Agent<M> {
             command: number,
             content: output.content.clone(),
         })?;
-        on_event(Event::CommandsRunning(self.commands.count()));
+        on_event(self.commands_running());
         on_event(Event::CommandEnded {
             command: number,
             output,
@@ -1127,6 +1143,36 @@ pub(crate) mod tests {
             [.., Message::Tool { content: started, .. }, _, Message::CommandEnded { command: 1, content }]
                 if started.contains("background command 1") && content == "found\n[exit code 3]"
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commands_moved_to_the_background_are_awaited_unlike_background_ones() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([
+            Turn {
+                tool_calls: [background("sleep 30"), shell("sleep 30")]
+                    .into_iter()
+                    .flat_map(|turn| turn.tool_calls)
+                    .collect(),
+                ..says("")
+            },
+            says("done"),
+        ]);
+        let mut running = Vec::new();
+        fixture
+            .agent(model)
+            .send(
+                "go",
+                |event| {
+                    if let Event::CommandsRunning { count, awaited } = event {
+                        running.push((count, awaited));
+                    }
+                },
+                &mut no_messages(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(running, [(1, 0), (2, 1)]);
     }
 
     #[tokio::test]

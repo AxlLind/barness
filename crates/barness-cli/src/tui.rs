@@ -290,7 +290,7 @@ impl LastAnswer {
             }
             AgentEvent::Delta(Delta::Reasoning(_))
             | AgentEvent::ContextUsed(_)
-            | AgentEvent::CommandsRunning(_)
+            | AgentEvent::CommandsRunning { .. }
             | AgentEvent::SubagentStarted { .. } => {}
             _ => self.is_finished = true,
         }
@@ -542,7 +542,7 @@ impl Screen {
                 if let AgentEvent::ContextUsed(usage) = event {
                     self.usage = describe_usage(usage);
                 }
-                if let AgentEvent::CommandsRunning(count) = event {
+                if let AgentEvent::CommandsRunning { count, .. } = event {
                     self.commands = count;
                 }
                 let Some(run) = &mut self.run else {

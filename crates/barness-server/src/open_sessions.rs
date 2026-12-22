@@ -21,12 +21,13 @@ struct OpenSession {
     project: PathBuf,
     visits: UnboundedSender<Visit>,
     is_working: bool,
-    has_commands: bool,
+    commands: usize,
+    awaited_commands: usize,
 }
 
 impl OpenSession {
     fn is_busy(&self) -> bool {
-        self.is_working || self.has_commands
+        self.is_working || self.commands > 0
     }
 }
 
@@ -44,10 +45,14 @@ impl OpenSessions {
             .is_some_and(|open| open.is_working)
     }
 
-    pub fn has_commands(&self, session: i64) -> bool {
+    pub fn commands(&self, session: i64) -> usize {
+        self.lock().get(&session).map_or(0, |open| open.commands)
+    }
+
+    pub fn is_waiting(&self, session: i64) -> bool {
         self.lock()
             .get(&session)
-            .is_some_and(|open| open.has_commands)
+            .is_some_and(|open| !open.is_working && open.awaited_commands > 0)
     }
 
     pub fn is_any_busy(&self) -> bool {
@@ -75,7 +80,8 @@ impl OpenSessions {
                     project: harness.project().into(),
                     visits: visits.clone(),
                     is_working: false,
-                    has_commands: false,
+                    commands: 0,
+                    awaited_commands: 0,
                 };
                 open_sessions.insert(conversation.session(), open);
                 let joined = joined(&conversation);
@@ -159,8 +165,11 @@ async fn host(
                         open_sessions.change(session, |open| open.is_working = is_working);
                         has_unseen_messages = clients.is_empty() && !unread.is_empty();
                     }
-                    Update::Progress(Event::CommandsRunning(count)) => {
-                        open_sessions.change(session, |open| open.has_commands = *count > 0);
+                    Update::Progress(Event::CommandsRunning { count, awaited }) => {
+                        open_sessions.change(session, |open| {
+                            open.commands = *count;
+                            open.awaited_commands = *awaited;
+                        });
                     }
                     _ => {}
                 }

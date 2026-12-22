@@ -231,7 +231,8 @@ mod tests {
     fn sessions_match_by_number_or_prompt() {
         let sessions =
             [(21, "Fix the parser"), (12, "explain\nthis")].map(|(id, prompt)| ListedSession {
-                has_commands: false,
+                commands: 0,
+                is_waiting: false,
                 summary: SessionSummary {
                     id,
                     last_outcome: None,

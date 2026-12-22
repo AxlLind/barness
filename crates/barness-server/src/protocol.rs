@@ -40,7 +40,8 @@ pub enum Command {
 pub struct ListedSession {
     pub summary: SessionSummary,
     pub is_working: bool,
-    pub has_commands: bool,
+    pub commands: usize,
+    pub is_waiting: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
