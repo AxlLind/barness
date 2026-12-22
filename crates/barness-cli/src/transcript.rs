@@ -175,6 +175,10 @@ impl Transcript {
                 let text = format!("{}, retrying in {seconds}s\n", printable(problem));
                 vec![self.enter(Section::Tool), Piece::new(Tone::Error, text)]
             }
+            Event::CutOff => vec![
+                self.enter(Section::Tool),
+                Piece::new(Tone::Call, "the answer hit the output limit, continuing\n"),
+            ],
             Event::EmptyAnswer => vec![
                 self.enter(Section::Tool),
                 Piece::new(

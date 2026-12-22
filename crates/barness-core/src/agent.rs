@@ -35,6 +35,9 @@ const MAX_EMPTY_ANSWERS: usize = 3;
 const EMPTY_ANSWER: &str = "Your last answer was empty. Continue with the work, \
                             or if it is done, answer with the result.";
 const CUT_OFF: &str = "length";
+const MAX_CUT_OFF_ANSWERS: usize = 3;
+const CONTINUE_CUT_OFF: &str = "Your last answer was cut off by the output limit. \
+                                Continue exactly where it stopped, without repeating anything.";
 const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
 const UNFINISHED_ANSWER: &str = "[interrupted before this answer was finished]";
 const LOST: &str = "[killed, because the barness server stopped while it was running]";
@@ -58,6 +61,7 @@ pub enum Event {
         is_found: bool,
     },
     EmptyAnswer,
+    CutOff,
     Summarizing,
     Summarized(String),
     Retrying {
@@ -100,7 +104,7 @@ pub enum AgentError {
     Session(#[from] SessionError),
     #[error("the context is full and the model did not write a usable summary")]
     NoSummary,
-    #[error("the response was cut off")]
+    #[error("the answer was cut off by the output limit {MAX_CUT_OFF_ANSWERS} times in a row")]
     CutOff,
     #[error("the model gave an empty answer {MAX_EMPTY_ANSWERS} times in a row")]
     NoAnswer,
@@ -227,6 +231,7 @@ impl<M: Model> Agent<M> {
 
         let mut is_finished = false;
         let mut empty_answers = 0;
+        let mut cut_off_answers = 0;
         loop {
             while let Some(finished) = self.subagents.try_next() {
                 self.receive_report(finished, &mut on_event)?;
@@ -285,6 +290,9 @@ impl<M: Model> Agent<M> {
             if empty_answers > 0 {
                 messages.push(Message::user(EMPTY_ANSWER));
             }
+            if cut_off_answers > 0 {
+                messages.push(Message::user(CONTINUE_CUT_OFF));
+            }
             let request = Request {
                 messages,
                 tools: self.tool_specs(),
@@ -324,8 +332,14 @@ impl<M: Model> Agent<M> {
                 measurement.messages = self.session.messages().len();
             }
             if is_cut_off {
-                return Err(AgentError::CutOff);
+                cut_off_answers += 1;
+                if cut_off_answers == MAX_CUT_OFF_ANSWERS {
+                    return Err(AgentError::CutOff);
+                }
+                on_event(Event::CutOff);
+                continue;
             }
+            cut_off_answers = 0;
             is_finished = turn.tool_calls.is_empty();
             let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
             for call in &turn.tool_calls {
@@ -1465,9 +1479,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_answer_cut_off_for_another_reason_stops() {
+    async fn an_answer_cut_off_by_the_output_limit_is_continued() {
         let fixture = Fixture::new();
-        let model = ScriptedModel::new([cut_off(says("half"))]);
+        let model = ScriptedModel::new([cut_off(says("first half")), says(" second half")]);
+        let mut agent = fixture.agent(model);
+        let mut events = Vec::new();
+        agent
+            .send("go", |event| events.push(event), &mut no_messages())
+            .await
+            .unwrap();
+        assert!(events.contains(&Event::CutOff));
+        let request = model.last_history();
+        assert!(matches!(&request[request.len() - 2..],
+            [Message::Assistant { content, .. }, Message::User { content: asked }]
+                if content == "first half" && asked == CONTINUE_CUT_OFF));
+        let answers: Vec<&str> = agent
+            .session
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, ["first half", " second half"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_cut_off_again_and_again_stops() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([
+            cut_off(says("one")),
+            cut_off(says("two")),
+            cut_off(says("three")),
+        ]);
         let result = fixture
             .agent(model)
             .send("go", |_| {}, &mut no_messages())
