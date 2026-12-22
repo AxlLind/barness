@@ -278,6 +278,7 @@ impl SessionCommand {
 
 struct Run {
     started: SystemTime,
+    prompt: String,
     transcript: Transcript,
     queued: Option<String>,
 }
@@ -333,6 +334,7 @@ fn tell_terminal(status: Status) {
 }
 
 fn restore_terminal() {
+    tell_terminal(Status::Clear);
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
 }
@@ -550,6 +552,7 @@ impl Screen {
             Update::Started { prompt, at } => {
                 self.run = Some(Run {
                     started: at,
+                    prompt: prompt.clone().unwrap_or_default(),
                     transcript: Transcript::new(),
                     queued: None,
                 });
@@ -564,8 +567,16 @@ impl Screen {
             }
             Update::Progress(event) => {
                 match &event {
-                    AgentEvent::Asked(questions) => self.form = Some(Form::new(questions.clone())),
-                    AgentEvent::Answered => self.form = None,
+                    AgentEvent::Asked(questions) => {
+                        let asked = questions.first().map(|question| question.question.as_str());
+                        tell_terminal(Status::Asking(asked.unwrap_or_default()));
+                        self.form = Some(Form::new(questions.clone()));
+                    }
+                    AgentEvent::Answered => {
+                        let prompt = self.run.as_ref().map(|run| run.prompt.as_str());
+                        tell_terminal(Status::Working(prompt.unwrap_or_default()));
+                        self.form = None;
+                    }
                     _ => {}
                 }
                 self.last_answer.follow(&event);
