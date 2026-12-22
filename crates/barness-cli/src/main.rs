@@ -5,6 +5,7 @@ mod last_answer;
 mod markdown;
 mod page;
 mod spinner;
+mod status;
 mod subagents;
 mod table;
 mod transcript;

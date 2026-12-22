@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::io::{self, stdout};
+use std::io::{self, Write, stdout};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
@@ -28,6 +28,7 @@ use crate::is_exit_command;
 use crate::last_answer::LastAnswer;
 use crate::page::Page;
 use crate::spinner;
+use crate::status::{self, Status};
 use crate::subagents::Subagents;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_sessions, describe_skills, describe_usage, printable, replay,
@@ -287,6 +288,12 @@ fn handle_crashes() -> Receiver<String> {
     background_crashes
 }
 
+fn tell_terminal(status: Status) {
+    let mut out = stdout();
+    let _ = out.write_all(status::report(status).as_bytes());
+    let _ = out.flush();
+}
+
 fn restore_terminal() {
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
@@ -341,6 +348,7 @@ impl Screen {
         self.mode = conversation
             .map(|conversation| conversation.joined.mode())
             .unwrap_or_default();
+        tell_terminal(Status::Idle);
         let Some(conversation) = conversation else {
             return;
         };
@@ -506,6 +514,7 @@ impl Screen {
                 });
                 self.subagents = Subagents::default();
                 self.last_answer.is_finished = true;
+                tell_terminal(Status::Working(prompt.as_deref().unwrap_or_default()));
                 let opening = match prompt {
                     Some(prompt) => format!("\n> {}\n\n", printable(&prompt)),
                     None => "\n".into(),
@@ -553,6 +562,11 @@ impl Screen {
                         printable(&unread.join("\n"))
                     ));
                 }
+                tell_terminal(match &outcome {
+                    Outcome::Finished => Status::Done(&self.last_answer.text),
+                    Outcome::Failed(problem) => Status::Error(problem),
+                    Outcome::Cancelled => Status::Idle,
+                });
                 self.print_outcome(&outcome);
             }
         }

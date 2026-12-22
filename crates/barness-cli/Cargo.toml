@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 barness-server.workspace = true
+base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 ignore.workspace = true
