@@ -189,6 +189,7 @@ impl Transcript {
             Event::Summarized(summary) => {
                 vec![Piece::new(Tone::Output, printable(summary) + "\n")]
             }
+            Event::Asked(_) | Event::Answered => Vec::new(),
         }
     }
 
@@ -402,6 +403,14 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
             _ => vec![call(format!("read {path}"))],
         },
         ("stop", _, _) => vec![call(format!("stop command {}", parsed["command"]))],
+        ("question", _, _) => {
+            let questions = parsed["questions"].as_array().cloned().unwrap_or_default();
+            let asked = questions
+                .iter()
+                .filter_map(|question| question["question"].as_str())
+                .map(|question| format!("asked: {}", printable(question)));
+            asked.map(call).collect()
+        }
         ("subagent", _, _) => {
             let [kind, description] =
                 ["type", "description"].map(|key| field(key).unwrap_or_default());

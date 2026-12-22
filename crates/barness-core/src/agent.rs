@@ -2,11 +2,11 @@ use std::io;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use futures_util::future::Either;
 use futures_util::stream::FuturesOrdered;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 
 use crate::commands::{CommandStopper, Commands, Exit, RunningCommand};
 use crate::compaction;
@@ -15,6 +15,7 @@ use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpe
 use crate::session::{Session, SessionError};
 use crate::skills::SkillFinder;
 use crate::subagent::{Finished, Subagents};
+use crate::tools::question::{self, Asker, Question};
 use crate::tools::shell::{command_result, still_running, wait_in_foreground};
 use crate::tools::subagent::Kind;
 use crate::tools::{self, Call, Started, ToolOutput, Tools, failure, stop, subagent, success};
@@ -87,6 +88,8 @@ pub enum Event {
         problem: Option<String>,
     },
     SessionNeedsInput(NeedsInput),
+    Asked(Vec<Question>),
+    Answered,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -127,6 +130,12 @@ impl From<&str> for Input {
     }
 }
 
+enum Step {
+    Done(ToolOutput, Option<u64>),
+    Foreground(RunningCommand),
+    Asked(Vec<Question>, oneshot::Receiver<Vec<String>>),
+}
+
 struct Measurement {
     tokens: usize,
     messages: usize,
@@ -143,6 +152,7 @@ pub struct Agent<M> {
     subagents: Subagents,
     commands: Commands,
     subagent_events: Option<UnboundedSender<(i64, Event)>>,
+    asker: Asker,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
 }
@@ -167,6 +177,7 @@ impl<M: Model> Agent<M> {
             subagents: Subagents::default(),
             commands: Commands::default(),
             subagent_events: None,
+            asker: Asker::default(),
             context_window: None,
             measurement: None,
         }
@@ -174,6 +185,10 @@ impl<M: Model> Agent<M> {
 
     pub fn report_subagents_to(&mut self, events: UnboundedSender<(i64, Event)>) {
         self.subagent_events = Some(events);
+    }
+
+    pub fn asker(&self) -> Asker {
+        self.asker.clone()
     }
 
     pub fn session(&self) -> &Session {
@@ -323,31 +338,38 @@ impl<M: Model> Agent<M> {
             let tools = self.allowed_tools();
             for call in &turn.tool_calls {
                 let parsed = Call::parse(&call.function, tools.access(), self.is_subagent);
-                let started = match parsed {
-                    Ok(Call::Sandbox(call)) => tools.start(call, max_output_bytes),
-                    Ok(Call::Stop(arguments)) => Started::Done(self.stop_command(&arguments)),
+                let step = match parsed {
+                    Ok(Call::Sandbox(call)) => {
+                        self.step(tools.start(call, max_output_bytes), &mut on_event)
+                    }
+                    Ok(Call::Stop(arguments)) => Step::Done(self.stop_command(&arguments), None),
                     Ok(Call::Subagent(arguments)) => {
                         let result = self.start_subagent(arguments, &mut on_event);
-                        Started::Done(result.map_or_else(failure, success))
+                        Step::Done(result.map_or_else(failure, success), None)
                     }
-                    Err(error) => Started::Done(failure(error)),
-                };
-                let step = match started {
-                    Started::Done(output) => Either::Left((output, None)),
-                    Started::Foreground(command) => Either::Right(command),
-                    Started::Background(command) => {
-                        let result = (still_running(&command), Some(command.number));
-                        self.keep_running(command, false, &mut on_event);
-                        Either::Left(result)
-                    }
+                    Ok(Call::Question(arguments)) => match self.asker.ask(&arguments.questions) {
+                        Ok(answered) => {
+                            on_event(Event::Asked(arguments.questions.clone()));
+                            Step::Asked(arguments.questions, answered)
+                        }
+                        Err(error) => Step::Done(failure(error), None),
+                    },
+                    Err(error) => Step::Done(failure(error), None),
                 };
                 running.push_back(async move {
                     match step {
-                        Either::Left((output, background)) => (call, output, background, None),
-                        Either::Right(command) => {
+                        Step::Done(output, background) => (call, output, background, None),
+                        Step::Foreground(command) => {
                             let (output, command) = wait_in_foreground(command).await;
                             let background = command.as_ref().map(|command| command.number);
                             (call, output, background, command)
+                        }
+                        Step::Asked(questions, answered) => {
+                            let output = match answered.await {
+                                Ok(answers) => success(question::answered(&questions, &answers)),
+                                Err(_) => failure("the question was closed without an answer"),
+                            };
+                            (call, output, None, None)
                         }
                     }
                 });
@@ -362,6 +384,19 @@ impl<M: Model> Agent<M> {
                     background_command,
                 })?;
                 on_event(Event::ToolFinished(output));
+            }
+        }
+    }
+
+    fn step(&mut self, started: Started, on_event: &mut impl FnMut(Event)) -> Step {
+        match started {
+            Started::Done(output) => Step::Done(output, None),
+            Started::Foreground(command) => Step::Foreground(command),
+            Started::Background(command) => {
+                let output = still_running(&command);
+                let number = Some(command.number);
+                self.keep_running(command, false, on_event);
+                Step::Done(output, number)
             }
         }
     }
@@ -1577,7 +1612,10 @@ pub(crate) mod tests {
                 assert!(matches!(&request.messages[1], Message::User { content }
                     if content == "find it"));
             } else {
-                assert_eq!(tools, ["read", "shell", "stop", "edit", "subagent"]);
+                assert_eq!(
+                    tools,
+                    ["read", "shell", "stop", "edit", "subagent", "question"]
+                );
             }
         }
     }

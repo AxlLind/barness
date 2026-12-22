@@ -18,11 +18,12 @@ use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use tokio::time::MissedTickBehavior;
 
 use crate::completion::Completer;
+use crate::form::Form;
 use crate::input::{Action, Input};
 use crate::is_exit_command;
 use crate::last_answer::LastAnswer;
@@ -43,6 +44,7 @@ const IDLE_STATUS: &str =
     "enter to send · shift-tab plan/build · / commands · @ files · ctrl-c to leave";
 const MODE_HINT: &str = "the new mode applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
+const FORM_STATUS: &str = "↑↓ choose · enter to answer · esc to stop";
 const NO_COMMANDS: &str = "no background commands are running";
 const OUTDATED_SERVER: &str = "the server is from an older build and will be replaced \
                                once no agent or background command is running";
@@ -55,6 +57,9 @@ pub async fn converse(
     let project = client.project().await?;
     let mut completer = Completer::new(client, project.folder);
     let mut screen = Screen::open(Input::new(project.recent_prompts))?;
+    if let Some(opened) = &mut conversation {
+        let _ = opened.attend().await;
+    }
     screen.introduce(conversation.as_ref());
     for problem in &project.found.problems {
         screen.print_error(&printable(problem));
@@ -75,7 +80,7 @@ pub async fn converse(
                     match update {
                         Ok(update) => screen.receive(update),
                         Err(ClientError::Closed | ClientError::Io(_)) => {
-                            conversation = Some(client.resume(current).await?);
+                            conversation = Some(attended(client.resume(current).await?).await);
                             let mode = screen.mode;
                             screen.introduce(conversation.as_ref());
                             screen.mode = mode;
@@ -94,6 +99,34 @@ pub async fn converse(
             is_changed = true;
             if screen.scroll(&event) {
                 continue;
+            }
+            if let Some(form) = &mut screen.form
+                && let Event::Key(key) = &event
+                && key.kind != KeyEventKind::Release
+                && key.modifiers.is_empty()
+            {
+                match key.code {
+                    KeyCode::Up => {
+                        form.highlight_previous();
+                        continue;
+                    }
+                    KeyCode::Down => {
+                        form.highlight_next();
+                        continue;
+                    }
+                    KeyCode::Enter => {
+                        let typed = screen.input.area.lines().join("\n");
+                        screen.input.clear();
+                        if let Some(answers) = form.choose(&typed)
+                            && let Some(conversation) = &mut conversation
+                        {
+                            screen.form = None;
+                            let _ = conversation.answer(answers).await;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let last_notice = screen.notice.take();
             let action = screen.input.handle(event);
@@ -152,7 +185,7 @@ pub async fn converse(
                     }
                     Some(SessionCommand::Resume(number)) => match client.resume(number).await {
                         Ok(opened) => {
-                            conversation = Some(opened);
+                            conversation = Some(attended(opened).await);
                             screen.introduce(conversation.as_ref());
                         }
                         Err(error) => screen.print_error(&error.to_string()),
@@ -188,6 +221,11 @@ pub async fn converse(
         println!("to return to this session: barness resume {session}");
     }
     Ok(())
+}
+
+async fn attended(mut conversation: Conversation) -> Conversation {
+    let _ = conversation.attend().await;
+    conversation
 }
 
 async fn next_update(
@@ -308,6 +346,7 @@ struct Screen {
     usage: String,
     notice: Option<(Instant, &'static str)>,
     run: Option<Run>,
+    form: Option<Form>,
     subagents: Subagents,
     commands: usize,
     mode: Mode,
@@ -332,6 +371,7 @@ impl Screen {
             usage: String::new(),
             notice: None,
             run: None,
+            form: None,
             subagents: Subagents::default(),
             commands: 0,
             mode: Mode::default(),
@@ -343,6 +383,7 @@ impl Screen {
         self.page = Page::with_banner();
         self.last_answer = LastAnswer::default();
         self.run = None;
+        self.form = None;
         self.subagents = Subagents::default();
         self.commands = 0;
         self.mode = conversation
@@ -379,7 +420,7 @@ impl Screen {
         match client.start().await {
             Ok(conversation) => {
                 self.announce(&conversation);
-                Some(conversation)
+                Some(attended(conversation).await)
             }
             Err(error) => {
                 self.print_error(&error.to_string());
@@ -522,6 +563,11 @@ impl Screen {
                 self.page.print(vec![Piece::new(Tone::Prompt, opening)]);
             }
             Update::Progress(event) => {
+                match &event {
+                    AgentEvent::Asked(questions) => self.form = Some(Form::new(questions.clone())),
+                    AgentEvent::Answered => self.form = None,
+                    _ => {}
+                }
                 self.last_answer.follow(&event);
                 if let AgentEvent::ContextUsed(usage) = event {
                     self.usage = describe_usage(usage);
@@ -552,6 +598,7 @@ impl Screen {
             }
             Update::SubagentProgress { session, event } => self.subagents.show(session, &event),
             Update::Stopped { outcome, unread } => {
+                self.form = None;
                 self.subagents.finish_all("stopped");
                 if let Some(mut run) = self.run.take() {
                     self.page.print(run.transcript.finish());
@@ -575,6 +622,7 @@ impl Screen {
     fn draw(&mut self) -> io::Result<()> {
         let status = match (self.notice, self.subagents.status(), &self.run) {
             (Some((_, notice)), _, _) => notice.into(),
+            _ if self.form.is_some() => FORM_STATUS.into(),
             (None, Some(watching), _) => watching.into(),
             (None, None, Some(run)) => run.status(self.subagents.working(), self.commands),
             (None, None, None) if self.commands > 0 => {
@@ -590,10 +638,11 @@ impl Screen {
             usage,
             subagents,
             mode,
+            form,
             ..
         } = self;
         let page = subagents.watched_page().unwrap_or(page);
-        terminal.draw(|frame| draw(frame, page, input, *mode, status, usage))?;
+        terminal.draw(|frame| draw(frame, page, input, form.as_ref(), *mode, status, usage))?;
         Ok(())
     }
 }
@@ -609,7 +658,15 @@ impl Drop for Screen {
     }
 }
 
-fn draw(frame: &mut Frame, page: &mut Page, input: &Input, mode: Mode, status: Line, usage: &str) {
+fn draw(
+    frame: &mut Frame,
+    page: &mut Page,
+    input: &Input,
+    form: Option<&Form>,
+    mode: Mode,
+    status: Line,
+    usage: &str,
+) {
     let color = match mode {
         Mode::Build => Color::Cyan,
         Mode::Plan => Color::Yellow,
@@ -635,6 +692,9 @@ fn draw(frame: &mut Frame, page: &mut Page, input: &Input, mode: Mode, status: L
     if !input.suggestions.is_empty() {
         draw_suggestions(frame, input, page_area);
     }
+    if let Some(form) = form {
+        draw_form(frame, form, page_area);
+    }
     let border = Block::new()
         .borders(Borders::TOP)
         .border_style(Style::new().dim())
@@ -648,6 +708,24 @@ fn draw(frame: &mut Frame, page: &mut Page, input: &Input, mode: Mode, status: L
     frame.render_widget(&input.area, text);
     frame.render_widget(status.dim(), status_area);
     frame.render_widget(Line::from(usage).dim(), usage_area);
+}
+
+fn draw_form(frame: &mut Frame, form: &Form, page_area: Rect) {
+    let paragraph = Paragraph::new(form.lines())
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::new()
+                .borders(Borders::TOP)
+                .border_style(Style::new().dim()),
+        );
+    let rows = paragraph.line_count(page_area.width) as u16;
+    let [_, area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(rows.min(page_area.height)),
+    ])
+    .areas(page_area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(paragraph, area);
 }
 
 fn draw_suggestions(frame: &mut Frame, input: &Input, area: Rect) {
@@ -708,6 +786,10 @@ mod tests {
     }
 
     fn screen(page: &mut Page, input: &Input, mode: Mode) -> Vec<String> {
+        screen_with(page, input, None, mode)
+    }
+
+    fn screen_with(page: &mut Page, input: &Input, form: Option<&Form>, mode: Mode) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
         terminal
             .draw(|frame| {
@@ -715,6 +797,7 @@ mod tests {
                     frame,
                     page,
                     input,
+                    form,
                     mode,
                     "working a long time".into(),
                     "9k (3%)",
@@ -738,6 +821,31 @@ mod tests {
         assert_eq!(rows[3], format!("─ plan {}", "─".repeat(13)));
         assert!(rows[4].starts_with("> "));
         assert_eq!(rows[5], "working a lo 9k (3%)");
+    }
+
+    #[test]
+    fn an_open_question_is_shown_above_the_input() {
+        let form = Form::new(vec![barness_server::Question {
+            question: "Which?".into(),
+            options: vec![barness_server::Choice {
+                label: "a".into(),
+                description: "first".into(),
+            }],
+        }]);
+        let shown = screen_with(
+            &mut Page::default(),
+            &Input::new(Vec::new()),
+            Some(&form),
+            Mode::Build,
+        );
+        assert_eq!(
+            shown[..3],
+            [
+                "────────────────────",
+                "Which?              ",
+                "› 1 a  first        "
+            ]
+        );
     }
 
     #[test]

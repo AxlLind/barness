@@ -175,6 +175,14 @@ impl Conversation {
         self.command(Command::StopCommands).await
     }
 
+    pub async fn attend(&mut self) -> Result<(), ClientError> {
+        self.command(Command::Attend).await
+    }
+
+    pub async fn answer(&mut self, answers: Vec<String>) -> Result<(), ClientError> {
+        self.command(Command::Answer(answers)).await
+    }
+
     async fn command(&mut self, command: Command) -> Result<(), ClientError> {
         Ok(write(&mut self.connection.writer, &command).await?)
     }

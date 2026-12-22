@@ -15,6 +15,8 @@ enum Command {
     Message(Incoming, Arc<()>),
     Cancel,
     StopCommands,
+    Answer(Vec<String>),
+    Attend(bool),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +105,14 @@ impl Conversation {
         let _ = self.commands.send(Command::StopCommands);
     }
 
+    pub fn answer(&self, answers: Vec<String>) {
+        let _ = self.commands.send(Command::Answer(answers));
+    }
+
+    pub fn attend(&self, is_attended: bool) {
+        let _ = self.commands.send(Command::Attend(is_attended));
+    }
+
     pub async fn next(&mut self) -> Option<Update> {
         self.updates.recv().await
     }
@@ -116,6 +126,7 @@ async fn serve<M: Model>(
     let (subagent_events, mut from_subagents) = unbounded_channel();
     agent.report_subagents_to(subagent_events);
     let stopper = agent.command_stopper();
+    let asker = agent.asker();
     loop {
         let mut handled = Vec::new();
         let input = tokio::select! {
@@ -128,7 +139,11 @@ async fn serve<M: Model>(
                     stopper.stop_all();
                     continue;
                 }
-                Some(Command::Cancel) => continue,
+                Some(Command::Attend(is_attended)) => {
+                    asker.attend(is_attended);
+                    continue;
+                }
+                Some(Command::Cancel | Command::Answer(_)) => continue,
                 None => return,
             },
             Some(ended) = agent.next_ended_command() => {
@@ -174,6 +189,16 @@ async fn serve<M: Model>(
                             let _ = queue.send(message);
                         }
                         Some(Command::StopCommands) => stopper.stop_all(),
+                        Some(Command::Answer(answers)) => {
+                            if asker.answer(answers) {
+                                report(Update::Progress(Event::Answered));
+                            }
+                        }
+                        Some(Command::Attend(is_attended)) => {
+                            if asker.attend(is_attended) {
+                                break Outcome::Cancelled;
+                            }
+                        }
                         Some(Command::Cancel) | None => break Outcome::Cancelled,
                     }
                 }
@@ -553,6 +578,69 @@ mod tests {
                     && output.content.starts_with("hi")
                     && *answer == text("done")
         ));
+    }
+
+    const ASK: &str = r#"{"questions":[{"question":"Which one?","options":[{"label":"A","description":"the first"}]}]}"#;
+
+    async fn wait_for_question(conversation: &mut Conversation) -> Vec<crate::Question> {
+        loop {
+            if let Update::Progress(Event::Asked(questions)) = next(conversation).await {
+                return questions;
+            }
+        }
+    }
+
+    async fn tool_output(conversation: &mut Conversation) -> ToolOutput {
+        loop {
+            if let Update::Progress(Event::ToolFinished(output)) = next(conversation).await {
+                return output;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_attended_session_asks_and_waits_for_the_answer() {
+        let fixture = Fixture::new();
+        let turns = [
+            calls("question", ASK),
+            says("asked in text"),
+            calls("question", ASK),
+            says("ok"),
+        ];
+        let mut conversation = start(&fixture, turns);
+        conversation.send("go");
+        let output = tool_output(&mut conversation).await;
+        assert!(
+            output.content.contains("ask in your answer instead"),
+            "{output:?}"
+        );
+        wait_for_stop(&mut conversation).await;
+
+        conversation.attend(true);
+        conversation.send("again");
+        let questions = wait_for_question(&mut conversation).await;
+        assert_eq!(questions[0].question, "Which one?");
+        conversation.answer(vec!["A".into()]);
+        assert_eq!(
+            next(&mut conversation).await,
+            Update::Progress(Event::Answered)
+        );
+        let output = tool_output(&mut conversation).await;
+        assert_eq!(output.content, "Which one?\n→ A");
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Finished, &[]));
+    }
+
+    #[tokio::test]
+    async fn leaving_an_open_question_stops_the_run() {
+        let fixture = Fixture::new();
+        let mut conversation = start(&fixture, [calls("question", ASK), says("unused")]);
+        conversation.attend(true);
+        conversation.send("go");
+        wait_for_question(&mut conversation).await;
+        conversation.attend(false);
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
     }
 
     #[test]

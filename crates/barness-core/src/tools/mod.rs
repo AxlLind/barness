@@ -1,5 +1,6 @@
 pub mod edit;
 pub mod files;
+pub mod question;
 pub mod read;
 pub mod shell;
 pub mod stop;
@@ -62,6 +63,7 @@ pub enum ToolError {
 
 pub enum Call {
     Sandbox(SandboxCall),
+    Question(question::Arguments),
     Stop(stop::Arguments),
     Subagent(subagent::Arguments),
 }
@@ -86,6 +88,7 @@ impl Call {
             edit::NAME if access == Access::ReadOnly => return Err(ToolError::ReadOnly),
             edit::NAME => Self::Sandbox(SandboxCall::Edit(parse(arguments)?)),
             subagent::NAME if !is_subagent => Self::Subagent(parse(arguments)?),
+            question::NAME if !is_subagent => Self::Question(parse(arguments)?),
             name => return Err(ToolError::UnknownTool(name.into())),
         })
     }
@@ -105,7 +108,7 @@ pub fn specs(access: Access, is_subagent: bool) -> Vec<ToolSpec> {
         specs.push(edit::tool_spec());
     }
     if !is_subagent {
-        specs.push(subagent::tool_spec());
+        specs.extend([subagent::tool_spec(), question::tool_spec()]);
     }
     specs
 }

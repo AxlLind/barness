@@ -12,9 +12,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::open_sessions::{OpenSessions, Stopped, Visit};
+use crate::open_sessions::{Joining, OpenSessions, Stopped, Visit};
 use crate::protocol::{
-    Action, Greeting, ListedSession, Project, Reply, Request, own_build, socket, write,
+    Action, Command, Greeting, ListedSession, Project, Reply, Request, own_build, socket, write,
 };
 
 const PAUSE_AFTER_FAILED_ACCEPT: Duration = Duration::from_millis(100);
@@ -137,7 +137,11 @@ impl Server {
             Ok((harness, session)) => (harness.with_server(self.access.clone()), session),
             Err(error) => return write(&mut writer, &refused(&error)).await,
         };
-        let (visits, mut unread) = match self.open_sessions.join(&harness, session) {
+        let Joining {
+            visits,
+            client,
+            lines: mut unread,
+        } = match self.open_sessions.join(&harness, session) {
             Ok(joined) => joined,
             Err(error) => return write(&mut writer, &refused(&error)).await,
         };
@@ -152,7 +156,11 @@ impl Server {
             let Ok(command) = serde_json::from_str(&line) else {
                 break;
             };
-            let _ = visits.send(Visit::Command(command));
+            let visit = match command {
+                Command::Attend => Visit::Attend(client.clone()),
+                command => Visit::Command(command),
+            };
+            let _ = visits.send(visit);
         }
         writing.abort();
         let _ = writing.await;
@@ -176,7 +184,10 @@ impl Server {
         }
         let (harness, orchestrator) = Harness::orchestrator(&self.home, false)?;
         let harness = harness.with_server(self.access.clone());
-        let (visits, _) = self.open_sessions.join(&harness, Some(orchestrator))?;
+        let visits = self
+            .open_sessions
+            .join(&harness, Some(orchestrator))?
+            .visits;
         let project = project_of(&self.home, *session)?;
         let _ = visits.send(Visit::Tell(NeedsInput {
             session: *session,

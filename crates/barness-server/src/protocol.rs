@@ -39,6 +39,8 @@ pub enum Command {
     Send(Prompt),
     Cancel,
     StopCommands,
+    Attend,
+    Answer(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

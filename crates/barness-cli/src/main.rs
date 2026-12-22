@@ -1,5 +1,6 @@
 mod completion;
 mod control;
+mod form;
 mod input;
 mod last_answer;
 mod markdown;

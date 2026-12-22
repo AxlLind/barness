@@ -13,12 +13,13 @@ use tokio::task::JoinHandle;
 
 use crate::{
     Client, ClientError, Conversation, Delta, Event, Mode, NeedsInput, Outcome, Prompt,
-    ServerError, Update, serve,
+    ServerError, ToolOutput, Update, serve,
 };
 
 const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
 const BROKEN_WORD: &str = "\"";
 const BACKGROUND_COMMAND: &str = r#"{"tool_calls":[{"index":0,"id":"call","function":{"name":"shell","arguments":"{\"command\":\"sleep 60\",\"background\":true}"}}]}"#;
+const QUESTION: &str = r#"{"tool_calls":[{"index":0,"id":"ask","function":{"name":"question","arguments":"{\"questions\":[{\"question\":\"Which one?\",\"options\":[{\"label\":\"A\",\"description\":\"first\"}]}]}"}}]}"#;
 const MODELS: &str = r#"{"data":[]}"#;
 
 struct Fixture {
@@ -152,7 +153,7 @@ async fn answer(
     for word in words.iter() {
         allowed.acquire().await.unwrap().forget();
         let delta = match word.as_str() {
-            BACKGROUND_COMMAND => word.clone(),
+            BACKGROUND_COMMAND | QUESTION => word.clone(),
             _ => format!(r#"{{"content":"{word}"}}"#),
         };
         let delta = format!(r#"{{"choices":[{{"delta":{delta}}}]}}"#);
@@ -711,4 +712,49 @@ async fn an_earlier_orchestrator_is_not_reported() {
     drop(conversation);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(needing_input(&orchestrator_history(&client).await).is_empty());
+}
+
+async fn tool_output(conversation: &mut Conversation) -> ToolOutput {
+    loop {
+        if let Update::Progress(Event::ToolFinished(output)) = next(conversation).await {
+            return output;
+        }
+    }
+}
+
+async fn wait_for_question(conversation: &mut Conversation) {
+    while !matches!(next(conversation).await, Update::Progress(Event::Asked(_))) {}
+}
+
+#[tokio::test]
+async fn questions_are_asked_only_while_an_interface_attends() {
+    let fixture = Fixture::with_words(vec![QUESTION.into()]).await;
+    let client = fixture.client();
+    let mut attending = client.start().await.unwrap();
+    let session = attending.joined.session;
+    attending.attend().await.unwrap();
+    attending.send(prompt("go", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    wait_for_question(&mut attending).await;
+    attending.answer(vec!["A".into()]).await.unwrap();
+    assert_eq!(
+        next(&mut attending).await,
+        Update::Progress(Event::Answered)
+    );
+    assert_eq!(tool_output(&mut attending).await.content, "Which one?\n→ A");
+
+    fixture.allowed_words.add_permits(1);
+    wait_for_question(&mut attending).await;
+    let mut watching = client.join(session).await.unwrap();
+    drop(attending);
+    let (_, outcome) = read_to_stop(&mut watching).await;
+    assert_eq!(outcome, Outcome::Cancelled);
+
+    watching.send(prompt("again", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(1);
+    let output = tool_output(&mut watching).await;
+    assert!(
+        output.content.contains("ask in your answer instead"),
+        "{output:?}"
+    );
 }

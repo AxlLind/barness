@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use barness_core::{Conversation, Event, Harness, HarnessError, NeedsInput, Outcome, Update};
 use tokio::sync::mpsc::{
-    Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
+    Receiver, Sender, UnboundedReceiver, UnboundedSender, WeakSender, channel, unbounded_channel,
 };
 
 use crate::protocol::{Command, Joined, Reply, line};
@@ -14,6 +14,7 @@ const MAX_UNREAD_LINES: usize = 10_000;
 pub enum Visit {
     Join(Sender<String>),
     Command(Command),
+    Attend(WeakSender<String>),
     Tell(NeedsInput),
     Leave,
 }
@@ -36,6 +37,12 @@ impl OpenSession {
 pub struct Stopped {
     pub session: i64,
     pub outcome: Outcome,
+}
+
+pub struct Joining {
+    pub visits: UnboundedSender<Visit>,
+    pub client: WeakSender<String>,
+    pub lines: Receiver<String>,
 }
 
 #[derive(Clone)]
@@ -76,11 +83,7 @@ impl OpenSessions {
         self.lock().values().any(OpenSession::is_busy)
     }
 
-    pub fn join(
-        &self,
-        harness: &Harness,
-        session: Option<i64>,
-    ) -> Result<(UnboundedSender<Visit>, Receiver<String>), HarnessError> {
+    pub fn join(&self, harness: &Harness, session: Option<i64>) -> Result<Joining, HarnessError> {
         let mut open_sessions = self.lock();
         let open = session
             .and_then(|session| open_sessions.get(&session))
@@ -107,8 +110,13 @@ impl OpenSessions {
             }
         };
         let (client, lines) = channel(MAX_UNREAD_LINES);
+        let joining = Joining {
+            visits: visits.clone(),
+            client: client.downgrade(),
+            lines,
+        };
         let _ = visits.send(Visit::Join(client));
-        Ok((visits, lines))
+        Ok(joining)
     }
 
     fn change(&self, session: i64, change: impl FnOnce(&mut OpenSession)) {
@@ -147,6 +155,8 @@ async fn host(
 ) {
     let session = joined.session;
     let mut clients: Vec<Sender<String>> = Vec::new();
+    let mut attending: Vec<WeakSender<String>> = Vec::new();
+    let mut is_attended = false;
     let mut has_unseen_messages = false;
     let mut unreported: Option<Outcome> = None;
     loop {
@@ -168,6 +178,9 @@ async fn host(
                 }
                 Visit::Command(Command::Cancel) => conversation.cancel(),
                 Visit::Command(Command::StopCommands) => conversation.stop_commands(),
+                Visit::Command(Command::Answer(answers)) => conversation.answer(answers),
+                Visit::Command(Command::Attend) => {}
+                Visit::Attend(client) => attending.push(client),
                 Visit::Leave => clients.retain(|client| !client.is_closed()),
             },
             update = conversation.next() => {
@@ -199,6 +212,15 @@ async fn host(
                 }
                 joined.record(update);
             }
+        }
+        attending.retain(|attendee| {
+            attendee
+                .upgrade()
+                .is_some_and(|attendee| clients.iter().any(|client| client.same_channel(&attendee)))
+        });
+        if is_attended == attending.is_empty() {
+            is_attended = !attending.is_empty();
+            conversation.attend(is_attended);
         }
         if clients.is_empty()
             && !conversation.is_working()
