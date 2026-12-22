@@ -22,6 +22,8 @@ pub enum ConfigError {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub system_prompt: String,
+    #[serde(skip)]
+    pub user_instructions: Option<String>,
     pub model: ModelConfig,
     pub sandbox: SandboxConfig,
 }
@@ -46,6 +48,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             system_prompt: include_str!("system_prompt.md").into(),
+            user_instructions: None,
             model: ModelConfig::default(),
             sandbox: SandboxConfig::default(),
         }
@@ -80,12 +83,7 @@ impl Config {
             Some(text) => Self::parse(&text, &path, home)?,
             None => Self::default(),
         };
-        if let Some(instructions) = read_optional(&directory.join("AGENTS.md"))? {
-            config.system_prompt.push_str(&format!(
-                "\n\n<user_instructions>\nThese are the user's own rules for every project. \
-                 Follow them.\n\n{instructions}\n</user_instructions>\n"
-            ));
-        }
+        config.user_instructions = read_optional(&directory.join("AGENTS.md"))?;
         Ok(config)
     }
 
@@ -146,18 +144,19 @@ mod tests {
     }
 
     #[test]
-    fn global_instructions_are_added_to_the_system_prompt() {
+    fn global_instructions_are_kept_apart_from_the_system_prompt() {
         let home = tempfile::tempdir().unwrap();
         let directory = home.path().join(".config/barness");
         fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join("AGENTS.md"), "use tabs").unwrap();
-        let prompt = Config::load(home.path()).unwrap().system_prompt;
-        assert!(prompt.starts_with(&Config::default().system_prompt));
-        assert!(prompt.contains("use tabs"));
+        let config = Config::load(home.path()).unwrap();
+        assert_eq!(config.system_prompt, Config::default().system_prompt);
+        assert_eq!(config.user_instructions.as_deref(), Some("use tabs"));
 
         fs::write(directory.join("config.toml"), "system_prompt = \"mine\"").unwrap();
-        let prompt = Config::load(home.path()).unwrap().system_prompt;
-        assert!(prompt.starts_with("mine") && prompt.contains("use tabs"));
+        let config = Config::load(home.path()).unwrap();
+        assert_eq!(config.system_prompt, "mine");
+        assert_eq!(config.user_instructions.as_deref(), Some("use tabs"));
     }
 
     #[test]

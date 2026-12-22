@@ -12,7 +12,7 @@ use crate::tools::{ToolError, Tools};
 
 const DATABASE: &str = ".local/share/barness/barness.db";
 const ORCHESTRATOR_FOLDER: &str = ".local/share/barness/orchestrator";
-const ORCHESTRATOR_NOTE: &str = include_str!("orchestrator_note.md");
+const ORCHESTRATOR_PROMPT: &str = include_str!("orchestrator_prompt.md");
 pub const ORCHESTRATOR_LABEL: &str = "[orchestrator]";
 const LABEL_NOTE: &str = "A message that starts with [orchestrator] comes from the orchestrator, \
                           an agent that coordinates Barness sessions on the user's behalf. \
@@ -41,6 +41,7 @@ pub struct Harness {
     model: ModelClient,
     tools: Tools,
     system_prompt: String,
+    user_instructions: Option<String>,
     server: Option<ServerAccess>,
 }
 
@@ -59,6 +60,7 @@ impl Harness {
         let project = find_project(&start, &real_home);
         let Config {
             mut system_prompt,
+            user_instructions,
             model,
             sandbox,
         } = Config::load(home)?;
@@ -79,6 +81,7 @@ impl Harness {
             model: ModelClient::new(model)?,
             tools: Tools::new(Sandbox::new(&project, home, sandbox)?),
             system_prompt,
+            user_instructions,
             server: None,
         })
     }
@@ -133,15 +136,29 @@ impl Harness {
         self.converse(Session::resume(&self.database, self.project(), session)?)
     }
 
+    fn system_prompt(&self, is_orchestrator: bool) -> String {
+        let mut prompt = match is_orchestrator {
+            true => ORCHESTRATOR_PROMPT.to_owned(),
+            false => format!("{}\n\n{LABEL_NOTE}\n", self.system_prompt.trim_end()),
+        };
+        if let Some(instructions) = &self.user_instructions {
+            prompt.push_str(&format!(
+                "\n<user_instructions>\nThese are the user's own rules for every project. \
+                 Follow them.\n\n{instructions}\n</user_instructions>\n"
+            ));
+        }
+        prompt
+    }
+
     fn converse(&self, session: Session) -> Result<Conversation, HarnessError> {
         let tools = self.tools.for_session(session.id());
-        let (tools, note) = match &self.server {
+        let (tools, is_orchestrator) = match &self.server {
             Some(server) if Session::orchestrator(&self.database)? == Some(session.id()) => {
-                (tools.with_server(server.clone()), ORCHESTRATOR_NOTE)
+                (tools.with_server(server.clone()), true)
             }
-            _ => (tools, LABEL_NOTE),
+            _ => (tools, false),
         };
-        let system_prompt = format!("{}\n\n{note}\n", self.system_prompt.trim_end());
+        let system_prompt = self.system_prompt(is_orchestrator);
         let agent = Agent::new(
             self.model.clone(),
             tools,
@@ -187,5 +204,22 @@ mod tests {
         assert_ne!(started.session(), id);
         assert!(started.history().is_empty());
         assert!(inner.resume(id + 100).is_err());
+    }
+
+    #[test]
+    fn the_orchestrator_gets_its_own_prompt_and_the_user_rules() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join(".config/barness");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("AGENTS.md"), "use tabs").unwrap();
+        let (harness, _) = Harness::orchestrator(home.path(), false).unwrap();
+        let general = Config::default().system_prompt;
+        let orchestrator = harness.system_prompt(true);
+        assert!(orchestrator.starts_with(ORCHESTRATOR_PROMPT));
+        assert!(!orchestrator.contains(general.lines().next().unwrap()));
+        assert!(orchestrator.contains("use tabs"));
+        let session = harness.system_prompt(false);
+        assert!(session.starts_with(general.trim_end()));
+        assert!(session.contains(LABEL_NOTE) && session.contains("use tabs"));
     }
 }
