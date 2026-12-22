@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use std::{env, fs, io};
 
-use barness_core::{Delta, Event, FoundSkills, Mode, Outcome, Prompt, SessionSummary, Update};
+use barness_core::{
+    Delta, Event, FoundSkills, Mode, Outcome, Prompt, SOCKET, SessionSummary, Update,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::net::unix::OwnedWriteHalf;
@@ -20,6 +22,8 @@ pub enum Request {
     QuitUnlessWorking,
     AllSessions,
     JoinSession(i64),
+    Orchestrate { is_new: bool },
+    FromOrchestrator(Box<Request>),
     InProject { folder: PathBuf, action: Action },
 }
 
@@ -134,7 +138,7 @@ pub async fn write(writer: &mut OwnedWriteHalf, message: &impl Serialize) -> io:
 }
 
 pub fn socket(runtime: &Path) -> PathBuf {
-    runtime.join("barness.sock")
+    runtime.join(SOCKET)
 }
 
 pub fn own_build() -> io::Result<u64> {

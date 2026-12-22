@@ -12,7 +12,7 @@ use crate::mode::Mode;
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -80,6 +80,31 @@ impl Session {
             messages: Vec::new(),
             summary: None,
         })
+    }
+
+    pub fn create_orchestrator(path: &Path, folder: &Path) -> Result<i64, SessionError> {
+        let session = Self::create(path, folder, None)?;
+        session.database.execute(
+            "UPDATE sessions SET is_orchestrator = 1 WHERE id = ?1",
+            [session.id],
+        )?;
+        Ok(session.id)
+    }
+
+    pub fn orchestrator(path: &Path) -> Result<Option<i64>, SessionError> {
+        Ok(open(path)?.query_row(
+            "SELECT max(id) FROM sessions WHERE is_orchestrator = 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn is_orchestrator(path: &Path, id: i64) -> Result<bool, SessionError> {
+        Ok(open(path)?.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1 AND is_orchestrator = 1)",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn create_child(&self, project: &Path) -> Result<Self, SessionError> {
@@ -511,6 +536,28 @@ mod tests {
             Session::project_of(&fixture.database, child.id()),
             Err(SessionError::Unknown(_))
         ));
+    }
+
+    #[test]
+    fn the_newest_orchestrator_session_is_the_orchestrator() {
+        let fixture = Fixture::new();
+        assert_eq!(Session::orchestrator(&fixture.database).unwrap(), None);
+        let first = Session::create_orchestrator(&fixture.database, Path::new("/o")).unwrap();
+        fixture.create();
+        assert_eq!(
+            Session::orchestrator(&fixture.database).unwrap(),
+            Some(first)
+        );
+        let second = Session::create_orchestrator(&fixture.database, Path::new("/o")).unwrap();
+        assert_eq!(
+            Session::orchestrator(&fixture.database).unwrap(),
+            Some(second)
+        );
+        for session in [first, second] {
+            assert!(Session::is_orchestrator(&fixture.database, session).unwrap());
+        }
+        let normal = fixture.create().id();
+        assert!(!Session::is_orchestrator(&fixture.database, normal).unwrap());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::commands::RunningCommand;
 use crate::model::{FunctionCall, ToolSpec};
-use crate::sandbox::{Access, Sandbox};
+use crate::sandbox::{Access, Sandbox, ServerAccess};
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 
@@ -118,6 +118,10 @@ pub struct Tools {
 impl Tools {
     pub fn new(sandbox: Sandbox) -> Self {
         Self { sandbox }
+    }
+
+    pub fn with_server(&self, server: ServerAccess) -> Self {
+        Self::new(self.sandbox.clone().with_server(server))
     }
 
     pub fn for_session(&self, session: i64) -> Self {

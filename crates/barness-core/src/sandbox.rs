@@ -10,8 +10,11 @@ use crate::config::SandboxConfig;
 use crate::skills::{personal_skill_around, personal_skills};
 
 pub const OUTPUT_FOLDER: &str = "/output";
+pub const ORCHESTRATOR_VARIABLE: &str = "BARNESS_ORCHESTRATOR";
+pub const SOCKET: &str = "barness.sock";
 const CHECK_MOUNTS: &str = include_str!("check_mounts.sh");
 const SAVED_OUTPUTS: &str = ".local/share/barness/output";
+const SERVER_FOLDER: &str = "/run/barness";
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +33,12 @@ pub enum Access {
     Full,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerAccess {
+    pub socket: PathBuf,
+    pub program: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     project: PathBuf,
@@ -37,6 +46,7 @@ pub struct Sandbox {
     outputs: PathBuf,
     config: SandboxConfig,
     access: Access,
+    server: Option<ServerAccess>,
 }
 
 struct SkillMount {
@@ -70,12 +80,20 @@ impl Sandbox {
             home,
             config,
             access: Access::Full,
+            server: None,
         })
     }
 
     pub fn read_only(self) -> Self {
         Self {
             access: Access::ReadOnly,
+            ..self
+        }
+    }
+
+    pub fn with_server(self, server: ServerAccess) -> Self {
+        Self {
+            server: Some(server),
             ..self
         }
     }
@@ -168,6 +186,21 @@ impl Sandbox {
             Access::Full => "--bind",
         };
         command.arg(bind).arg(&self.project).arg(&self.project);
+        let mut path = OsString::new();
+        let server = self.server.as_ref().filter(|_| self.access == Access::Full);
+        if let Some(ServerAccess { socket, program }) = server {
+            let folder = Path::new(SERVER_FOLDER);
+            command
+                .arg("--ro-bind")
+                .arg(socket)
+                .arg(folder.join(SOCKET));
+            command
+                .arg("--ro-bind")
+                .arg(program)
+                .arg(folder.join("bin/barness"));
+            path.push(folder.join("bin"));
+            path.push(":");
+        }
         command.arg("--chdir").arg(&self.project);
         command.args([
             "--unshare-user",
@@ -179,8 +212,11 @@ impl Sandbox {
             "--clearenv",
         ]);
         command.arg("--setenv").arg("HOME").arg(&self.home);
+        if server.is_some() {
+            command.args(["--setenv", "XDG_RUNTIME_DIR", SERVER_FOLDER]);
+            command.args(["--setenv", ORCHESTRATOR_VARIABLE, "1"]);
+        }
         command.args(["--setenv", "LANG", "C.UTF-8", "--setenv", "TERM", "dumb"]);
-        let mut path = OsString::new();
         for folder in &self.config.path {
             path.push(folder);
             path.push(":");
@@ -282,6 +318,30 @@ mod tests {
         assert_eq!(command.wait().await.unwrap(), Exit::Code(1));
         let output = command.shown_output();
         assert!(output.contains("was replaced"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn only_a_sandbox_with_server_access_reaches_the_server() {
+        let (root, sandbox) = fixture();
+        let socket = root.path().join("server.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let program = root.path().join("program");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho program $XDG_RUNTIME_DIR $BARNESS_ORCHESTRATOR\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let script = "test -S \"$XDG_RUNTIME_DIR/barness.sock\" && barness";
+        assert_ne!(run(&sandbox, script).await.1, Exit::Code(0));
+        let server = sandbox.with_server(ServerAccess { socket, program });
+        let expected = ("program /run/barness 1\n".into(), Exit::Code(0));
+        assert_eq!(run(&server, script).await, expected);
+        assert_ne!(run(&server.read_only(), script).await.1, Exit::Code(0));
     }
 
     #[tokio::test]

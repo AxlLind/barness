@@ -142,12 +142,11 @@ async fn answer(
     words: Arc<[String]>,
     allowed: Arc<Semaphore>,
 ) -> io::Result<()> {
-    let mut request = vec![0; 4096];
-    let length = stream.read(&mut request).await?;
+    let request = read_request(&mut stream).await?;
     stream
         .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
         .await?;
-    if request[..length].starts_with(b"GET") {
+    if request.starts_with(b"GET") {
         return stream.write_all(MODELS.as_bytes()).await;
     }
     for word in words.iter() {
@@ -165,6 +164,31 @@ async fn answer(
     stream
         .write_all(format!("data: {end}\n\ndata: [DONE]\n\n").as_bytes())
         .await
+}
+
+async fn read_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let length = stream.read(&mut buffer).await?;
+        if length == 0 {
+            return Ok(request);
+        }
+        request.extend_from_slice(&buffer[..length]);
+        let text = String::from_utf8_lossy(&request);
+        let Some(header_end) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let body_length = text[..header_end]
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or_default();
+        if request.len() >= header_end + 4 + body_length {
+            return Ok(request);
+        }
+    }
 }
 
 fn text_in(updates: &[Update]) -> String {
@@ -559,6 +583,164 @@ async fn sessions_of_every_project_are_listed_and_joined_by_number() {
     assert!(history.contains(&Event::UserMessage("again".into())));
     assert!(matches!(
         elsewhere.join(999).await,
+        Err(ClientError::Refused(_))
+    ));
+}
+
+#[tokio::test]
+async fn there_is_one_orchestrator_until_a_new_one_is_made() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let first = client.orchestrate(false).await.unwrap().joined.session;
+    assert_eq!(
+        client.orchestrate(false).await.unwrap().joined.session,
+        first
+    );
+    let second = client.orchestrate(true).await.unwrap().joined.session;
+    assert_ne!(second, first);
+    assert_eq!(
+        client.orchestrate(false).await.unwrap().joined.session,
+        second
+    );
+
+    let orchestrator = fixture.client_in("other").as_orchestrator();
+    for refused in [
+        orchestrator.orchestrate(false).await.err(),
+        orchestrator.join(second).await.err(),
+        orchestrator.join(first).await.err(),
+    ] {
+        assert!(matches!(refused, Some(ClientError::Refused(_))));
+    }
+    assert!(orchestrator.start().await.is_ok());
+}
+
+#[tokio::test]
+async fn prompts_from_the_orchestrator_are_labelled_by_the_server() {
+    let fixture = Fixture::new().await;
+    let mut orchestrator = fixture.client().as_orchestrator();
+    let mut conversation = orchestrator.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    let history = reopened(&fixture.client(), session).await.joined.history;
+    assert!(history.contains(&Event::UserMessage("[orchestrator] go".into())));
+
+    orchestrator.build += 1;
+    assert!(orchestrator.try_connect().await.unwrap().is_some());
+}
+
+fn barness_messages(history: &[Event]) -> Vec<String> {
+    history
+        .iter()
+        .filter_map(|event| match event {
+            Event::UserMessage(text) if text.starts_with("[barness]") => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn orchestrator_history(client: &Client) -> Vec<Event> {
+    client.orchestrate(false).await.unwrap().joined.history
+}
+
+#[tokio::test]
+async fn the_orchestrator_hears_once_when_a_session_needs_input_and_nobody_watches() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    drop(client.orchestrate(false).await.unwrap());
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(barness_messages(&orchestrator_history(&client).await).is_empty());
+
+    fixture.allowed_words.add_permits(WORDS.len());
+    drop(conversation);
+    let expected = format!("[barness] Session {session} in ");
+    wait_until_async(async || {
+        let messages = barness_messages(&orchestrator_history(&client).await);
+        messages.len() == 1 && messages[0].starts_with(&expected)
+    })
+    .await;
+    wait_until_async(async || {
+        let listed = client.all_sessions().await.unwrap();
+        listed.iter().all(|listed| !listed.is_working)
+    })
+    .await;
+    drop(client.join(session).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        barness_messages(&orchestrator_history(&client).await).len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn without_an_orchestrator_nobody_is_told() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let listed = client.all_sessions().await.unwrap();
+    assert_eq!(listed.len(), 1);
+}
+
+async fn wait_until_async(mut is_done: impl AsyncFnMut() -> bool) {
+    let waiting = async {
+        while !is_done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within_limit(waiting).await;
+}
+
+#[tokio::test]
+async fn an_event_keeps_the_mode_of_the_orchestrator() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut orchestrator = client.orchestrate(false).await.unwrap();
+    orchestrator.send(prompt("plan", Mode::Plan)).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut orchestrator).await;
+    drop(orchestrator);
+
+    let mut conversation = client.start().await.unwrap();
+    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(2 * WORDS.len());
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    wait_until_async(async || !barness_messages(&orchestrator_history(&client).await).is_empty())
+        .await;
+    assert_eq!(
+        client.orchestrate(false).await.unwrap().joined.mode(),
+        Mode::Plan
+    );
+}
+
+#[tokio::test]
+async fn an_earlier_orchestrator_is_neither_reported_nor_driven() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let earlier = client.orchestrate(false).await.unwrap().joined.session;
+    drop(client.orchestrate(true).await.unwrap());
+    let mut conversation = client.join(earlier).await.unwrap();
+    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(barness_messages(&orchestrator_history(&client).await).is_empty());
+    let orchestrator = client.as_orchestrator();
+    assert!(matches!(
+        orchestrator.join(earlier).await,
         Err(ClientError::Refused(_))
     ));
 }

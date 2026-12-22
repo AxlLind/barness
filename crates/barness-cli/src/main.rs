@@ -14,7 +14,7 @@ use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 
-use barness_server::{Client, Mode};
+use barness_server::{Client, Mode, ORCHESTRATOR_VARIABLE};
 use clap::builder::styling::Ansi256Color;
 use clap::{Parser, Subcommand};
 
@@ -59,6 +59,11 @@ enum Action {
     Read { number: i64 },
     #[command(about = "Stop the run of a session")]
     Stop { number: i64 },
+    #[command(about = "Open the orchestrator, which drives sessions of every project")]
+    Orchestrate {
+        #[arg(long, help = "Start a new orchestrator session")]
+        new: bool,
+    },
     #[command(about = "Run the server that the agents work in; started automatically")]
     Serve,
 }
@@ -83,21 +88,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
         return Ok(barness_server::serve(&variable("HOME")?, &runtime).await?);
     }
     let home = variable("HOME")?;
-    let folder = match &arguments.action {
-        Some(Action::Start {
-            folder: Some(folder),
-            ..
-        }) => folder.clone(),
-        _ => std::env::current_dir()?,
+    let client = Client::new(runtime, start_folder(arguments.action.as_ref())?)?;
+    let client = match std::env::var_os(ORCHESTRATOR_VARIABLE) {
+        Some(_) => client.as_orchestrator(),
+        None => client,
     };
-    let client = Client::new(runtime, folder)?;
-    let session = match arguments.action {
+    let action = match arguments.action {
         None => None,
         Some(Action::Serve) => unreachable!("the server was started above"),
-        Some(Action::Resume { number }) => Some(match number {
-            Some(number) => number,
-            None => latest_session(&client).await?,
-        }),
+        Some(action @ (Action::Resume { .. } | Action::Orchestrate { .. })) => Some(action),
         Some(action) => {
             return Ok(writeln!(
                 stdout(),
@@ -109,9 +108,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if !(stdin().is_terminal() && stdout().is_terminal()) {
         return Err("a conversation needs a terminal".into());
     }
-    let conversation = match session {
-        Some(number) => Some(client.resume(number).await?),
-        None => None,
+    let conversation = match action {
+        Some(Action::Resume { number }) => Some(match number {
+            Some(number) => client.resume(number).await?,
+            None => client.resume(latest_session(&client).await?).await?,
+        }),
+        Some(Action::Orchestrate { new }) => Some(client.orchestrate(new).await?),
+        _ => None,
     };
     tui::converse(&client, conversation).await
 }
@@ -127,7 +130,19 @@ async fn control(client: &Client, action: Action, home: &Path) -> Result<String,
         Action::Send { number, prompt } => control::send(client, number, prompt).await,
         Action::Read { number } => control::read(client, number, home).await,
         Action::Stop { number } => control::stop(client, number).await,
-        Action::Resume { .. } | Action::Serve => unreachable!("not a control command"),
+        Action::Resume { .. } | Action::Orchestrate { .. } | Action::Serve => {
+            unreachable!("not a control command")
+        }
+    }
+}
+
+fn start_folder(action: Option<&Action>) -> io::Result<PathBuf> {
+    match action {
+        Some(Action::Start {
+            folder: Some(folder),
+            ..
+        }) => std::path::absolute(folder),
+        _ => std::env::current_dir(),
     }
 }
 
@@ -193,6 +208,8 @@ mod tests {
                 }),
             ),
             ("read 4", Some(Action::Read { number: 4 })),
+            ("orchestrate", Some(Action::Orchestrate { new: false })),
+            ("orchestrate --new", Some(Action::Orchestrate { new: true })),
             ("stop 4", Some(Action::Stop { number: 4 })),
             ("resume", Some(Action::Resume { number: None })),
             ("resume 12", Some(Action::Resume { number: Some(12) })),
@@ -211,6 +228,17 @@ mod tests {
         ] {
             assert!(parsed(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn a_relative_start_folder_is_made_absolute_here() {
+        let start = parsed("start --in sub/dir go").unwrap();
+        let folder = start_folder(start.as_ref()).unwrap();
+        assert_eq!(folder, std::env::current_dir().unwrap().join("sub/dir"));
+        assert_eq!(
+            start_folder(None).unwrap(),
+            std::env::current_dir().unwrap()
+        );
     }
 
     #[test]

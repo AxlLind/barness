@@ -1,16 +1,23 @@
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::agent::Agent;
 use crate::config::{Config, ConfigError};
 use crate::conversation::Conversation;
 use crate::model::{ModelClient, ModelError};
-use crate::sandbox::{Sandbox, SandboxError, find_project};
+use crate::sandbox::{Sandbox, SandboxError, ServerAccess, find_project};
 use crate::session::{Session, SessionError, SessionSummary};
 use crate::skills::{FoundSkills, SkillFinder};
 use crate::tools::{ToolError, Tools};
 
 const DATABASE: &str = ".local/share/barness/barness.db";
+const ORCHESTRATOR_FOLDER: &str = ".local/share/barness/orchestrator";
+const ORCHESTRATOR_NOTE: &str = include_str!("orchestrator_note.md");
+pub const ORCHESTRATOR_LABEL: &str = "[orchestrator]";
+pub const BARNESS_LABEL: &str = "[barness]";
+const LABEL_NOTE: &str = "A message that starts with [orchestrator] comes from the orchestrator, \
+                          an agent that coordinates Barness sessions on the user's behalf. \
+                          Treat it as a request from the user, who may also step in.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessError {
@@ -35,6 +42,7 @@ pub struct Harness {
     model: ModelClient,
     tools: Tools,
     system_prompt: String,
+    server: Option<ServerAccess>,
 }
 
 pub fn all_sessions(home: &Path) -> Result<Vec<SessionSummary>, HarnessError> {
@@ -72,7 +80,34 @@ impl Harness {
             model: ModelClient::new(model)?,
             tools: Tools::new(Sandbox::new(&project, home, sandbox)?),
             system_prompt,
+            server: None,
         })
+    }
+
+    pub fn orchestrator(home: &Path, is_new: bool) -> Result<(Self, i64), HarnessError> {
+        let folder = home.join(ORCHESTRATOR_FOLDER);
+        fs::create_dir_all(&folder)?;
+        let harness = Self::open(home, &folder)?;
+        let session = match Session::orchestrator(&harness.database)? {
+            Some(session) if !is_new => session,
+            _ => Session::create_orchestrator(&harness.database, harness.project())?,
+        };
+        Ok((harness, session))
+    }
+
+    pub fn orchestrator_session(home: &Path) -> Result<Option<i64>, HarnessError> {
+        Ok(Session::orchestrator(&home.join(DATABASE))?)
+    }
+
+    pub fn is_orchestrator(home: &Path, session: i64) -> Result<bool, HarnessError> {
+        Ok(Session::is_orchestrator(&home.join(DATABASE), session)?)
+    }
+
+    pub fn with_server(self, server: ServerAccess) -> Self {
+        Self {
+            server: Some(server),
+            ..self
+        }
     }
 
     pub fn project(&self) -> &Path {
@@ -100,12 +135,20 @@ impl Harness {
     }
 
     fn converse(&self, session: Session) -> Result<Conversation, HarnessError> {
+        let tools = self.tools.for_session(session.id());
+        let (tools, note) = match &self.server {
+            Some(server) if Session::orchestrator(&self.database)? == Some(session.id()) => {
+                (tools.with_server(server.clone()), ORCHESTRATOR_NOTE)
+            }
+            _ => (tools, LABEL_NOTE),
+        };
+        let system_prompt = format!("{}\n\n{note}\n", self.system_prompt.trim_end());
         let agent = Agent::new(
             self.model.clone(),
-            self.tools.for_session(session.id()),
+            tools,
             session,
             self.skills.clone(),
-            self.system_prompt.clone(),
+            system_prompt,
             self.tools.project_instructions(&self.start)?,
         );
         Ok(Conversation::start(agent)?)
