@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use barness_core::{
-    BARNESS_LABEL, Harness, HarnessError, ORCHESTRATOR_LABEL, Outcome, Prompt, ServerAccess,
-    SessionSummary, all_sessions, project_of,
+    Harness, HarnessError, NeedsInput, ORCHESTRATOR_LABEL, Prompt, ServerAccess, SessionSummary,
+    all_sessions, project_of,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::unbounded_channel;
 
-use crate::open_sessions::{NeedsInput, OpenSessions, Visit};
+use crate::open_sessions::{OpenSessions, Stopped, Visit};
 use crate::protocol::{
     Action, Command, Greeting, ListedSession, Project, Reply, Request, own_build, socket, write,
 };
@@ -43,11 +43,11 @@ pub async fn serve(home: &Path, runtime: &Path) -> Result<(), ServerError> {
         fs::remove_file(&socket)?;
     }
     let listener = UnixListener::bind(&socket)?;
-    let (needing_input, mut needs_input) = unbounded_channel();
+    let (stopping_sender, mut stopping) = unbounded_channel();
     let server = Arc::new(Server {
         home: home.into(),
         build: own_build()?,
-        open_sessions: OpenSessions::new(needing_input),
+        open_sessions: OpenSessions::new(stopping_sender),
         quit: Notify::new(),
         access: ServerAccess {
             socket: socket.clone(),
@@ -57,9 +57,9 @@ pub async fn serve(home: &Path, runtime: &Path) -> Result<(), ServerError> {
     loop {
         tokio::select! {
             () = server.quit.notified() => break,
-            Some(needs_input) = needs_input.recv() => {
+            Some(stopped) = stopping.recv() => {
                 let server = server.clone();
-                tokio::spawn(async move { server.report(&needs_input) });
+                tokio::spawn(async move { server.report(&stopped) });
             }
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
@@ -185,15 +185,15 @@ impl Server {
         Ok(())
     }
 
-    fn report(&self, needs_input: &NeedsInput) {
-        if let Err(error) = self.tell_orchestrator(needs_input) {
-            let session = needs_input.session;
+    fn report(&self, stopped: &Stopped) {
+        if let Err(error) = self.tell_orchestrator(stopped) {
+            let session = stopped.session;
             eprintln!("cannot tell the orchestrator that session {session} needs input: {error}");
         }
     }
 
-    fn tell_orchestrator(&self, needs_input: &NeedsInput) -> Result<(), HarnessError> {
-        let NeedsInput { session, outcome } = needs_input;
+    fn tell_orchestrator(&self, stopped: &Stopped) -> Result<(), HarnessError> {
+        let Stopped { session, outcome } = stopped;
         if Harness::orchestrator_session(&self.home)?.is_none()
             || Harness::is_orchestrator(&self.home, *session)?
         {
@@ -203,8 +203,11 @@ impl Server {
         let harness = harness.with_server(self.access.clone());
         let (visits, _) = self.open_sessions.join(&harness, Some(orchestrator))?;
         let project = project_of(&self.home, *session)?;
-        let text = describe_needs_input(*session, &project, outcome);
-        let _ = visits.send(Visit::Notify(text));
+        let _ = visits.send(Visit::Tell(NeedsInput {
+            session: *session,
+            project,
+            outcome: outcome.clone(),
+        }));
         let _ = visits.send(Visit::Leave);
         Ok(())
     }
@@ -225,19 +228,6 @@ impl Server {
             })
             .collect()
     }
-}
-
-fn describe_needs_input(session: i64, project: &Path, outcome: &Outcome) -> String {
-    let outcome = match outcome {
-        Outcome::Finished => "it finished".into(),
-        Outcome::Failed(problem) => format!("it failed: {problem}"),
-        Outcome::Cancelled => "it was stopped".into(),
-    };
-    format!(
-        "{BARNESS_LABEL} Session {session} in {} needs input: {outcome}. \
-         Run barness read {session} to see its answer.",
-        project.display()
-    )
 }
 
 fn refused(error: &HarnessError) -> Reply<()> {

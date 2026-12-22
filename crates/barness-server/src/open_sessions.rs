@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use barness_core::{Conversation, Event, Harness, HarnessError, Outcome, Prompt, Update};
+use barness_core::{Conversation, Event, Harness, HarnessError, NeedsInput, Outcome, Update};
 use tokio::sync::mpsc::{
     Receiver, Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel,
 };
@@ -14,7 +14,7 @@ const MAX_UNREAD_LINES: usize = 10_000;
 pub enum Visit {
     Join(Sender<String>),
     Command(Command),
-    Notify(String),
+    Tell(NeedsInput),
     Leave,
 }
 
@@ -33,7 +33,7 @@ impl OpenSession {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct NeedsInput {
+pub struct Stopped {
     pub session: i64,
     pub outcome: Outcome,
 }
@@ -41,14 +41,14 @@ pub struct NeedsInput {
 #[derive(Clone)]
 pub struct OpenSessions {
     sessions: Arc<Mutex<HashMap<i64, OpenSession>>>,
-    needing_input: UnboundedSender<NeedsInput>,
+    stopping: UnboundedSender<Stopped>,
 }
 
 impl OpenSessions {
-    pub fn new(needing_input: UnboundedSender<NeedsInput>) -> Self {
+    pub fn new(stopping: UnboundedSender<Stopped>) -> Self {
         Self {
             sessions: Arc::default(),
-            needing_input,
+            stopping,
         }
     }
 
@@ -158,12 +158,8 @@ async fn host(
                         has_unseen_messages = false;
                     }
                 }
-                Visit::Notify(text) => {
-                    conversation.send(Prompt {
-                        text,
-                        mode: joined.mode(),
-                        skill: None,
-                    });
+                Visit::Tell(needs_input) => {
+                    conversation.tell(needs_input);
                     open_sessions.change(session, |open| open.is_working = true);
                 }
                 Visit::Command(Command::Send(prompt)) => {
@@ -209,9 +205,7 @@ async fn host(
             && !open_sessions.is_waiting(session)
             && let Some(outcome) = unreported.take()
         {
-            let _ = open_sessions
-                .needing_input
-                .send(NeedsInput { session, outcome });
+            let _ = open_sessions.stopping.send(Stopped { session, outcome });
         }
         if clients.is_empty()
             && !has_unseen_messages

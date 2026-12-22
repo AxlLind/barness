@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::commands::{CommandStopper, Commands, Exit, RunningCommand};
 use crate::compaction;
-use crate::mode::{Mode, Prompt};
+use crate::mode::{Incoming, Mode, NeedsInput, Prompt};
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
 use crate::skills::SkillFinder;
@@ -86,6 +86,7 @@ pub enum Event {
         description: String,
         problem: Option<String>,
     },
+    SessionNeedsInput(NeedsInput),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -109,20 +110,20 @@ pub struct EndedCommand {
 }
 
 pub enum Input {
-    Message(Prompt),
+    Incoming(Incoming),
     CommandEnded(EndedCommand),
 }
 
 impl From<Prompt> for Input {
     fn from(prompt: Prompt) -> Self {
-        Self::Message(prompt)
+        Self::Incoming(Incoming::Prompt(prompt))
     }
 }
 
 #[cfg(test)]
 impl From<&str> for Input {
     fn from(message: &str) -> Self {
-        Self::Message(message.into())
+        Self::Incoming(Incoming::Prompt(message.into()))
     }
 }
 
@@ -183,15 +184,18 @@ impl<M: Model> Agent<M> {
         &mut self,
         input: impl Into<Input>,
         mut on_event: impl FnMut(Event) + Send,
-        inbox: &mut UnboundedReceiver<Prompt>,
+        inbox: &mut UnboundedReceiver<Incoming>,
     ) -> Result<(), AgentError> {
         self.session.start_run()?;
         self.prepare_history()?;
         match input.into() {
-            Input::Message(Prompt { text, mode, skill }) => {
+            Input::Incoming(Incoming::Prompt(Prompt { text, mode, skill })) => {
                 self.enter(mode, &mut on_event)?;
                 self.choose(skill, &mut on_event)?;
                 self.session.append(Message::user(text))?;
+            }
+            Input::Incoming(Incoming::NeedsInput(needs_input)) => {
+                self.receive_needs_input(needs_input, &mut on_event)?;
             }
             Input::CommandEnded(ended) => self.receive_command(ended, &mut on_event)?,
         }
@@ -219,13 +223,18 @@ impl<M: Model> Agent<M> {
                     self.receive_command(ended, &mut on_event)?;
                 }
             }
-            let waiting = drain(inbox);
+            let (waiting, needing_input) = split(drain(inbox));
+            for needs_input in needing_input {
+                self.receive_needs_input(needs_input, &mut on_event)?;
+                is_finished = false;
+            }
             if let Some(last) = waiting.last() {
                 self.enter(last.mode, &mut on_event)?;
                 for prompt in &waiting {
                     self.choose(prompt.skill.clone(), &mut on_event)?;
                 }
-                self.receive_message(texts(waiting).join("\n\n"), &mut on_event)?;
+                let texts: Vec<String> = waiting.into_iter().map(|prompt| prompt.text).collect();
+                self.receive_message(texts.join("\n\n"), &mut on_event)?;
                 is_finished = false;
             }
             let has_subagents = self.subagents.count() > 0;
@@ -242,10 +251,15 @@ impl<M: Model> Agent<M> {
                     Some((command, exit)) = self.commands.next() => {
                         self.receive_command(ended(&command, &exit), &mut on_event)?;
                     }
-                    Some(Prompt { text, mode, skill }) = inbox.recv() => {
-                        self.enter(mode, &mut on_event)?;
-                        self.choose(skill, &mut on_event)?;
-                        self.receive_message(text, &mut on_event)?;
+                    Some(incoming) = inbox.recv() => match incoming {
+                        Incoming::Prompt(Prompt { text, mode, skill }) => {
+                            self.enter(mode, &mut on_event)?;
+                            self.choose(skill, &mut on_event)?;
+                            self.receive_message(text, &mut on_event)?;
+                        }
+                        Incoming::NeedsInput(needs_input) => {
+                            self.receive_needs_input(needs_input, &mut on_event)?;
+                        }
                     }
                 }
                 is_finished = false;
@@ -563,6 +577,17 @@ impl<M: Model> Agent<M> {
         Ok(())
     }
 
+    fn receive_needs_input(
+        &mut self,
+        needs_input: NeedsInput,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        self.session
+            .append(Message::SessionNeedsInput(needs_input.clone()))?;
+        on_event(Event::SessionNeedsInput(needs_input));
+        Ok(())
+    }
+
     fn receive_report(
         &mut self,
         finished: Finished,
@@ -690,12 +715,20 @@ fn ended(command: &RunningCommand, exit: &io::Result<Exit>) -> EndedCommand {
     }
 }
 
-pub(crate) fn drain(prompts: &mut UnboundedReceiver<Prompt>) -> Vec<Prompt> {
-    std::iter::from_fn(|| prompts.try_recv().ok()).collect()
+pub(crate) fn drain(inbox: &mut UnboundedReceiver<Incoming>) -> Vec<Incoming> {
+    std::iter::from_fn(|| inbox.try_recv().ok()).collect()
 }
 
-pub(crate) fn texts(prompts: Vec<Prompt>) -> Vec<String> {
-    prompts.into_iter().map(|prompt| prompt.text).collect()
+pub(crate) fn split(incoming: Vec<Incoming>) -> (Vec<Prompt>, Vec<NeedsInput>) {
+    let mut prompts = Vec::new();
+    let mut needing_input = Vec::new();
+    for incoming in incoming {
+        match incoming {
+            Incoming::Prompt(prompt) => prompts.push(prompt),
+            Incoming::NeedsInput(needs_input) => needing_input.push(needs_input),
+        }
+    }
+    (prompts, needing_input)
 }
 
 struct Backoff {
@@ -766,6 +799,7 @@ pub(crate) mod tests {
     use crate::config::SandboxConfig;
     use crate::model::FunctionCall;
     use crate::sandbox::Sandbox;
+    use crate::session::Outcome;
     use std::collections::VecDeque;
     use std::fs;
     use std::sync::Mutex;
@@ -840,7 +874,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn no_messages() -> UnboundedReceiver<Prompt> {
+    fn no_messages() -> UnboundedReceiver<Incoming> {
         unbounded_channel().1
     }
 
@@ -1106,6 +1140,42 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_needing_input_wakes_the_agent_or_waits_for_its_next_step() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([says("first"), shell("true"), says("second")]);
+        let needs_input = |session| NeedsInput {
+            session,
+            project: "/p".into(),
+            outcome: Outcome::Finished,
+        };
+        let mut agent = fixture.agent(model);
+        let woken = Input::Incoming(Incoming::NeedsInput(needs_input(3)));
+        let mut events = Vec::new();
+        agent
+            .send(woken, |event| events.push(event), &mut no_messages())
+            .await
+            .unwrap();
+        assert!(events.contains(&Event::SessionNeedsInput(needs_input(3))));
+
+        let (sender, mut messages) = unbounded_channel();
+        let mut later = Some(needs_input(4));
+        let follow = |event| {
+            if matches!(event, Event::ToolFinished(_))
+                && let Some(later) = later.take()
+            {
+                sender.send(Incoming::NeedsInput(later)).unwrap();
+            }
+        };
+        agent.send("go", follow, &mut messages).await.unwrap();
+        let history = model.last_history();
+        for session in [3, 4] {
+            assert!(history.contains(&Message::SessionNeedsInput(needs_input(session))));
+        }
+        assert!(!history.iter().any(|message| matches!(message,
+            Message::User { content } if content.contains("needs input"))));
+    }
+
+    #[tokio::test]
     async fn a_message_sent_during_work_can_change_the_mode() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([shell("touch before"), shell("touch after"), says("done")]);
@@ -1115,7 +1185,7 @@ pub(crate) mod tests {
             if matches!(event, Event::ToolFinished(_))
                 && let Some(prompt) = later.take()
             {
-                sender.send(prompt).unwrap();
+                sender.send(Incoming::Prompt(prompt)).unwrap();
             }
         };
         fixture
@@ -1613,12 +1683,12 @@ pub(crate) mod tests {
                 "go",
                 |event| {
                     if matches!(event, Event::ToolFinished(_)) {
-                        sender.send("wrong file".into()).unwrap();
+                        sender.send(Incoming::Prompt("wrong file".into())).unwrap();
                     }
                     if events.contains(&Event::UserMessage("wrong file".into()))
                         && let Some(message) = later.pop()
                     {
-                        sender.send(message.into()).unwrap();
+                        sender.send(Incoming::Prompt(message.into())).unwrap();
                     }
                     events.push(event);
                 },

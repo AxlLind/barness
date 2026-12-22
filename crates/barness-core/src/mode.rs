@@ -1,4 +1,8 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
+
+use crate::session::Outcome;
 
 const PLAN_NOTE: &str = include_str!("plan_note.md");
 const BUILD_NOTE: &str = include_str!("build_note.md");
@@ -38,6 +42,19 @@ pub struct Prompt {
     pub text: String,
     pub mode: Mode,
     pub skill: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeedsInput {
+    pub session: i64,
+    pub project: PathBuf,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    Prompt(Prompt),
+    NeedsInput(NeedsInput),
 }
 
 #[cfg(test)]

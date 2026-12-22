@@ -14,7 +14,6 @@ const DATABASE: &str = ".local/share/barness/barness.db";
 const ORCHESTRATOR_FOLDER: &str = ".local/share/barness/orchestrator";
 const ORCHESTRATOR_NOTE: &str = include_str!("orchestrator_note.md");
 pub const ORCHESTRATOR_LABEL: &str = "[orchestrator]";
-pub const BARNESS_LABEL: &str = "[barness]";
 const LABEL_NOTE: &str = "A message that starts with [orchestrator] comes from the orchestrator, \
                           an agent that coordinates Barness sessions on the user's behalf. \
                           Treat it as a request from the user, who may also step in.";

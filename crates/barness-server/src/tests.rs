@@ -12,8 +12,8 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::{
-    Client, ClientError, Conversation, Delta, Event, Mode, Outcome, Prompt, ServerError, Update,
-    serve,
+    Client, ClientError, Conversation, Delta, Event, Mode, NeedsInput, Outcome, Prompt,
+    ServerError, Update, serve,
 };
 
 const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
@@ -631,11 +631,11 @@ async fn prompts_from_the_orchestrator_are_labelled_by_the_server() {
     assert!(orchestrator.try_connect().await.unwrap().is_some());
 }
 
-fn barness_messages(history: &[Event]) -> Vec<String> {
+fn needing_input(history: &[Event]) -> Vec<NeedsInput> {
     history
         .iter()
         .filter_map(|event| match event {
-            Event::UserMessage(text) if text.starts_with("[barness]") => Some(text.clone()),
+            Event::SessionNeedsInput(needs_input) => Some(needs_input.clone()),
             _ => None,
         })
         .collect()
@@ -656,14 +656,17 @@ async fn the_orchestrator_hears_once_when_a_session_needs_input_and_nobody_watch
     fixture.allowed_words.add_permits(WORDS.len());
     read_to_stop(&mut conversation).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(barness_messages(&orchestrator_history(&client).await).is_empty());
+    assert!(needing_input(&orchestrator_history(&client).await).is_empty());
 
     fixture.allowed_words.add_permits(WORDS.len());
     drop(conversation);
-    let expected = format!("[barness] Session {session} in ");
+    let expected = NeedsInput {
+        session,
+        project: fixture.root.path().canonicalize().unwrap().join("project"),
+        outcome: Outcome::Finished,
+    };
     wait_until_async(async || {
-        let messages = barness_messages(&orchestrator_history(&client).await);
-        messages.len() == 1 && messages[0].starts_with(&expected)
+        needing_input(&orchestrator_history(&client).await) == [expected.clone()]
     })
     .await;
     wait_until_async(async || {
@@ -673,10 +676,7 @@ async fn the_orchestrator_hears_once_when_a_session_needs_input_and_nobody_watch
     .await;
     drop(client.join(session).await.unwrap());
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        barness_messages(&orchestrator_history(&client).await).len(),
-        1
-    );
+    assert_eq!(needing_input(&orchestrator_history(&client).await).len(), 1);
 }
 
 #[tokio::test]
@@ -717,7 +717,7 @@ async fn an_event_keeps_the_mode_of_the_orchestrator() {
     fixture.allowed_words.add_permits(2 * WORDS.len());
     read_to_stop(&mut conversation).await;
     drop(conversation);
-    wait_until_async(async || !barness_messages(&orchestrator_history(&client).await).is_empty())
+    wait_until_async(async || !needing_input(&orchestrator_history(&client).await).is_empty())
         .await;
     assert_eq!(
         client.orchestrate(false).await.unwrap().joined.mode(),
@@ -737,7 +737,7 @@ async fn an_earlier_orchestrator_is_neither_reported_nor_driven() {
     read_to_stop(&mut conversation).await;
     drop(conversation);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(barness_messages(&orchestrator_history(&client).await).is_empty());
+    assert!(needing_input(&orchestrator_history(&client).await).is_empty());
     let orchestrator = client.as_orchestrator();
     assert!(matches!(
         orchestrator.join(earlier).await,

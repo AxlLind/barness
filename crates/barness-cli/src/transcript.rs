@@ -126,6 +126,22 @@ impl Transcript {
                     Piece::new(tone, printable(&text) + "\n"),
                 ]
             }
+            Event::SessionNeedsInput(needs_input) => {
+                let (tone, outcome) = match &needs_input.outcome {
+                    Outcome::Finished => (Tone::Call, "finished".into()),
+                    Outcome::Failed(problem) => (Tone::Error, format!("failed: {problem}")),
+                    Outcome::Cancelled => (Tone::Call, "was stopped".into()),
+                };
+                let text = format!(
+                    "● session {} in {} needs input: it {outcome}",
+                    needs_input.session,
+                    needs_input.project.display()
+                );
+                vec![
+                    self.enter(Section::Tool),
+                    Piece::new(tone, printable(&text) + "\n"),
+                ]
+            }
             Event::UserMessage(text) => vec![
                 self.enter(Section::Tool),
                 Piece::new(Tone::Prompt, format!("> {}\n", printable(text))),
@@ -621,6 +637,23 @@ mod tests {
             describe_skills(&found),
             "review: reviews code\n  /p/.agents/skills/review/SKILL.md\n/skill <name> uses one"
         );
+    }
+
+    #[test]
+    fn a_session_needing_input_is_shown_as_its_own_line() {
+        let needs_input = |outcome| {
+            let event = Event::SessionNeedsInput(barness_server::NeedsInput {
+                session: 13,
+                project: "/p".into(),
+                outcome,
+            });
+            joined(&Transcript::new().render(&event))
+        };
+        assert_eq!(
+            needs_input(Outcome::Finished),
+            "● session 13 in /p needs input: it finished\n"
+        );
+        assert!(needs_input(Outcome::Failed("x".into())).contains("it failed: x"));
     }
 
     #[test]

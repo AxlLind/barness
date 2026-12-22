@@ -1,7 +1,24 @@
+use crate::mode::NeedsInput;
 use crate::model::Message;
+use crate::session::Outcome;
 
 const SUMMARY_PROMPT: &str = include_str!("summary_prompt.md");
 const MIN_SHOWN_BYTES: usize = 200;
+
+fn describe(needs_input: &NeedsInput) -> String {
+    let outcome = match &needs_input.outcome {
+        Outcome::Finished => "finished".into(),
+        Outcome::Failed(problem) => format!("failed: {problem}"),
+        Outcome::Cancelled => "stopped".into(),
+    };
+    let NeedsInput {
+        session, project, ..
+    } = needs_input;
+    format!(
+        "session {session} in {} needs input: {outcome}",
+        project.display()
+    )
+}
 
 pub(crate) fn size(message: &Message) -> usize {
     match message {
@@ -11,6 +28,7 @@ pub(crate) fn size(message: &Message) -> usize {
         | Message::Report { content, .. }
         | Message::CommandEnded { content, .. } => content.len(),
         Message::ModeChanged { mode } => mode.note().len(),
+        Message::SessionNeedsInput(needs_input) => describe(needs_input).len(),
         Message::SkillChosen { name, file } => name.len() + file.as_ref().map_or(0, String::len),
         Message::Assistant {
             content,
@@ -75,6 +93,9 @@ fn transcript(messages: &[Message], limit: usize) -> String {
                 add(&format!("the user chose the skill {name}"), file, limit);
             }
             Message::Tool { content, .. } => add("tool result", content, limit),
+            Message::SessionNeedsInput(needs_input) => {
+                add("barness", &describe(needs_input), limit)
+            }
             Message::Report { session, content } => {
                 add(&format!("report from subagent {session}"), content, limit);
             }

@@ -5,14 +5,14 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{Agent, AgentError, Event, Input, drain, texts};
-use crate::mode::Prompt;
+use crate::agent::{Agent, AgentError, Event, Input, drain, split};
+use crate::mode::{Incoming, NeedsInput, Prompt};
 use crate::model::{Delta, Message, Model};
 use crate::session::{Outcome, SessionError};
 use crate::tools::ToolOutput;
 
 enum Command {
-    Message(Prompt, Arc<()>),
+    Message(Incoming, Arc<()>),
     Cancel,
     StopCommands,
 }
@@ -83,7 +83,15 @@ impl Conversation {
     }
 
     pub fn send(&self, prompt: impl Into<Prompt>) {
-        let command = Command::Message(prompt.into(), self.unhandled.clone());
+        self.receive(Incoming::Prompt(prompt.into()));
+    }
+
+    pub fn tell(&self, needs_input: NeedsInput) {
+        self.receive(Incoming::NeedsInput(needs_input));
+    }
+
+    fn receive(&self, incoming: Incoming) {
+        let command = Command::Message(incoming, self.unhandled.clone());
         let _ = self.commands.send(command);
     }
 
@@ -112,9 +120,9 @@ async fn serve<M: Model>(
         let mut handled = Vec::new();
         let input = tokio::select! {
             command = commands.recv() => match command {
-                Some(Command::Message(prompt, unhandled)) => {
+                Some(Command::Message(incoming, unhandled)) => {
                     handled.push(unhandled);
-                    Input::Message(prompt)
+                    Input::Incoming(incoming)
                 }
                 Some(Command::StopCommands) => {
                     stopper.stop_all();
@@ -135,8 +143,8 @@ async fn serve<M: Model>(
             }
         };
         let prompt = match &input {
-            Input::Message(prompt) => Some(prompt.text.clone()),
-            Input::CommandEnded(_) => None,
+            Input::Incoming(Incoming::Prompt(prompt)) => Some(prompt.text.clone()),
+            Input::Incoming(Incoming::NeedsInput(_)) | Input::CommandEnded(_) => None,
         };
         report(Update::Started {
             prompt,
@@ -175,7 +183,8 @@ async fn serve<M: Model>(
         while let Ok((session, event)) = from_subagents.try_recv() {
             report(Update::SubagentProgress { session, event });
         }
-        let unread = texts(drain(&mut queued));
+        let unread = split(drain(&mut queued)).0;
+        let unread = unread.into_iter().map(|prompt| prompt.text).collect();
         let saved = stopped
             .and_then(|()| agent.keep_unfinished_answer(&unfinished_answer))
             .and_then(|()| agent.session().finish_run(&outcome));
@@ -237,6 +246,9 @@ fn events_of(message: &Message) -> Vec<Event> {
                 is_error: false,
             },
         }],
+        Message::SessionNeedsInput(needs_input) => {
+            vec![Event::SessionNeedsInput(needs_input.clone())]
+        }
         Message::Report { session, content } => {
             let task = content.lines().next().unwrap_or_default();
             vec![Event::SubagentFinished {

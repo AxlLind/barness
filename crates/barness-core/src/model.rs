@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::ModelConfig;
-use crate::mode::Mode;
+use crate::mode::{Mode, NeedsInput};
+use crate::session::Outcome;
 use crate::sse::SseDecoder;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +49,7 @@ pub enum Message {
         name: String,
         file: Option<String>,
     },
+    SessionNeedsInput(NeedsInput),
 }
 
 impl Message {
@@ -222,6 +224,22 @@ fn wire_message(message: &Message) -> Value {
         Message::Report { session, content } => json!(Message::user(format!(
             "Report from subagent {session}, not written by the user:\n\n{content}"
         ))),
+        Message::SessionNeedsInput(NeedsInput {
+            session,
+            project,
+            outcome,
+        }) => {
+            let outcome = match outcome {
+                Outcome::Finished => "it finished".into(),
+                Outcome::Failed(problem) => format!("it failed: {problem}"),
+                Outcome::Cancelled => "it was stopped".into(),
+            };
+            json!(Message::user(format!(
+                "Session {session} in {} needs input: {outcome}. This was not written by the \
+                 user. Run barness read {session} to see its answer.",
+                project.display()
+            )))
+        }
         Message::CommandEnded { command, content } => json!(Message::user(format!(
             "Background command {command} ended. This was not written by the user:\n\n{content}"
         ))),
@@ -456,6 +474,22 @@ mod tests {
         assert_eq!(turn.tool_calls[1].function.name, "shell");
         assert_eq!(turn.finish_reason, "tool_calls");
         assert_eq!((turn.prompt_tokens, turn.completion_tokens), (7, 9));
+    }
+
+    #[test]
+    fn a_session_needing_input_is_described_as_not_from_the_user() {
+        let message = Message::SessionNeedsInput(NeedsInput {
+            session: 13,
+            project: "/home/me/app".into(),
+            outcome: Outcome::Failed("no model".into()),
+        });
+        let sent = wire_message(&message);
+        assert_eq!(sent["role"], "user");
+        assert_eq!(
+            sent["content"],
+            "Session 13 in /home/me/app needs input: it failed: no model. This was not written \
+             by the user. Run barness read 13 to see its answer."
+        );
     }
 
     #[test]
