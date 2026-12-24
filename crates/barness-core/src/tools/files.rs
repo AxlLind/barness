@@ -10,7 +10,11 @@ const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 pub fn inside<'a>(project: &Path, requested: &'a str) -> &'a Path {
     let path = Path::new(requested);
-    path.strip_prefix(project).unwrap_or(path)
+    match path.strip_prefix(project) {
+        Ok(relative) if relative.as_os_str().is_empty() => Path::new("."),
+        Ok(relative) => relative,
+        Err(_) => path,
+    }
 }
 
 pub fn read_text(project: &Path, path: &str) -> Result<String, ToolError> {
@@ -68,5 +72,14 @@ mod tests {
         }
         assert!(!home.join("planted").exists());
         assert!(!home.join("new").exists());
+    }
+
+    #[tokio::test]
+    async fn reading_the_project_folder_says_it_is_a_folder() {
+        let (_root, tools) = fixture();
+        let project = tools.project().to_str().unwrap().to_owned();
+        let output = call(&tools, "read", json!({ "path": project, "start_line": 1 })).await;
+        assert!(output.is_error);
+        assert!(output.content.contains("not a regular file"), "{output:?}");
     }
 }
