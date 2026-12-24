@@ -184,18 +184,12 @@ impl Server {
         }
         let (harness, orchestrator) = Harness::orchestrator(&self.home, false)?;
         let harness = harness.with_server(self.access.clone());
-        let visits = self
-            .open_sessions
-            .join(&harness, Some(orchestrator))?
-            .visits;
-        let project = project_of(&self.home, *session)?;
-        let _ = visits.send(Visit::Tell(NeedsInput {
+        let needs_input = NeedsInput {
             session: *session,
-            project,
+            project: project_of(&self.home, *session)?,
             outcome: outcome.clone(),
-        }));
-        let _ = visits.send(Visit::Leave);
-        Ok(())
+        };
+        self.open_sessions.tell(&harness, orchestrator, needs_input)
     }
 
     fn sessions(&self, harness: &Harness) -> Reply<Vec<ListedSession>> {

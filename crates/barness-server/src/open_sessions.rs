@@ -84,6 +84,32 @@ impl OpenSessions {
     }
 
     pub fn join(&self, harness: &Harness, session: Option<i64>) -> Result<Joining, HarnessError> {
+        let (client, lines) = channel(MAX_UNREAD_LINES);
+        let weak_client = client.downgrade();
+        let visits = self.visit(harness, session, Visit::Join(client))?;
+        Ok(Joining {
+            visits,
+            client: weak_client,
+            lines,
+        })
+    }
+
+    pub fn tell(
+        &self,
+        harness: &Harness,
+        session: i64,
+        needs_input: NeedsInput,
+    ) -> Result<(), HarnessError> {
+        self.visit(harness, Some(session), Visit::Tell(needs_input))?;
+        Ok(())
+    }
+
+    fn visit(
+        &self,
+        harness: &Harness,
+        session: Option<i64>,
+        first: Visit,
+    ) -> Result<UnboundedSender<Visit>, HarnessError> {
         let mut open_sessions = self.lock();
         let open = session
             .and_then(|session| open_sessions.get(&session))
@@ -109,14 +135,8 @@ impl OpenSessions {
                 visits
             }
         };
-        let (client, lines) = channel(MAX_UNREAD_LINES);
-        let joining = Joining {
-            visits: visits.clone(),
-            client: client.downgrade(),
-            lines,
-        };
-        let _ = visits.send(Visit::Join(client));
-        Ok(joining)
+        let _ = visits.send(first);
+        Ok(visits)
     }
 
     fn change(&self, session: i64, change: impl FnOnce(&mut OpenSession)) {

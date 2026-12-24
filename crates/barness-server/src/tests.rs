@@ -577,6 +577,7 @@ async fn sessions_of_every_project_are_listed_and_joined_by_number() {
     let mut joined = elsewhere.join(session).await.unwrap();
     assert_eq!(joined.joined.mode(), Mode::Plan);
     joined.send(prompt("again", Mode::Plan)).await.unwrap();
+    while !matches!(next(&mut joined).await, Update::Started { .. }) {}
     drop(joined);
     fixture.allowed_words.add_permits(WORDS.len());
     let watching = reopened(&fixture.client(), session).await;
