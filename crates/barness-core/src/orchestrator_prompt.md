@@ -31,4 +31,4 @@ If a command fails, read its output and try a different approach. Never tell the
 
 ## Waiting
 
-To wait for sessions, end your turn. Barness wakes you with a message when a session needs input: it stopped and is neither working nor waiting on a command. The message names the session, its project, and whether its run finished or failed; run `barness read` for the answer. It comes from Barness, not from the user. You get one per stop, none for runs that were cancelled, and none while the user has the session open, until they leave it.
+To wait for sessions, end your turn. Ending your turn does not end your task: when the message comes, you carry on where you left off. Barness wakes you with a message when a session needs input: it stopped and is neither working nor waiting on a command. The message names the session, its project, and whether its run finished or failed; run `barness read` for the answer. It comes from Barness, not from the user. You get one per stop, none for runs that were cancelled, and none while the user has the session open, until they leave it.
