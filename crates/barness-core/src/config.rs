@@ -59,7 +59,7 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             base_url: "http://127.0.0.1:8000/v1".into(),
-            name: "qwen3.5-4b".into(),
+            name: "qwen3.5-9b".into(),
             temperature: None,
         }
     }

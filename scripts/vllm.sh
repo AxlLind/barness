@@ -3,9 +3,9 @@ set -euo pipefail
 
 NAME=barness-vllm
 IMAGE=vllm/vllm-openai:v0.33.0
-REVISION=851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+REVISION=29688b8959bebb6d019ddd8f174a5b4bfd670456
 HUB_DIR="$HOME/.cache/huggingface/hub"
-SNAPSHOT="models--Qwen--Qwen3.5-4B/snapshots/$REVISION"
+SNAPSHOT="models--Intel--Qwen3.5-9B-int4-AutoRound/snapshots/$REVISION"
 PORT="${BARNESS_VLLM_PORT:-8000}"
 GPU_FRACTION="${BARNESS_GPU_FRACTION:-0.80}"
 CONTEXT="${BARNESS_CONTEXT:-32768}"
@@ -13,7 +13,7 @@ CONTEXT="${BARNESS_CONTEXT:-32768}"
 start() {
   if [[ ! -d "$HUB_DIR/$SNAPSHOT" ]]; then
     echo "Model missing. Download it with:" >&2
-    echo "  uvx --from huggingface_hub hf download Qwen/Qwen3.5-4B --revision $REVISION" >&2
+    echo "  uvx --from huggingface_hub hf download Intel/Qwen3.5-9B-int4-AutoRound --revision $REVISION" >&2
     exit 1
   fi
   docker run -d --rm --name "$NAME" \
@@ -27,7 +27,7 @@ start() {
     --memory 14g --memory-swap 14g --cpus 8 --pids-limit 2048 --shm-size 2g \
     --security-opt no-new-privileges \
     "$IMAGE" "/hub/$SNAPSHOT" \
-    --served-model-name qwen3.5-4b \
+    --served-model-name qwen3.5-9b \
     --language-model-only \
     --max-model-len "$CONTEXT" \
     --max-num-seqs 4 \

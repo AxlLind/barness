@@ -22,7 +22,7 @@ This includes doc comments, section headers, TODOs, explanatory notes, and comme
 - It must never listen on a network port. Agents share the network, so a port would let them out of their sandbox.
 
 ## Model independence
-The local Qwen model is a small stand-in for testing. Never base a design decision, limit, prompt, or feature on what it can or cannot do. Design for capable models, and read model properties such as the context window from the server.
+The local model is a small stand-in for testing. Never base a design decision, limit, prompt, or feature on what it can or cannot do. Design for capable models, and read model properties such as the context window from the server.
 
 ## Scope
 Keep changes small and get things working before adding features. Do not build ahead of the current step.
