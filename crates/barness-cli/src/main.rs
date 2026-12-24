@@ -49,10 +49,10 @@ enum Action {
     },
     #[command(about = "Start a session with a prompt and leave it working")]
     Start {
-        #[arg(long = "in", value_name = "FOLDER", help = "Start it in this folder")]
-        folder: Option<PathBuf>,
         #[arg(long, help = "Start it in plan mode")]
         plan: bool,
+        #[arg(help = "Start it in this folder")]
+        folder: PathBuf,
         prompt: String,
     },
     #[command(about = "Send a prompt to a session of any project")]
@@ -136,10 +136,7 @@ async fn control(client: &Client, action: Action, home: &Path) -> Result<String,
 
 fn start_folder(action: Option<&Action>) -> io::Result<PathBuf> {
     match action {
-        Some(Action::Start {
-            folder: Some(folder),
-            ..
-        }) => std::path::absolute(folder),
+        Some(Action::Start { folder, .. }) => std::path::absolute(folder),
         _ => std::env::current_dir(),
     }
 }
@@ -191,9 +188,9 @@ mod tests {
             ("sessions", Some(Action::Sessions { all: false })),
             ("sessions --all", Some(Action::Sessions { all: true })),
             (
-                "start --in /p --plan go",
+                "start --plan /p go",
                 Some(Action::Start {
-                    folder: Some("/p".into()),
+                    folder: "/p".into(),
                     plan: true,
                     prompt: "go".into(),
                 }),
@@ -220,6 +217,7 @@ mod tests {
             "resume 12 more",
             "sessions 3",
             "start",
+            "start go",
             "send 4",
             "send four more",
             "read",
@@ -230,7 +228,7 @@ mod tests {
 
     #[test]
     fn a_relative_start_folder_is_made_absolute_here() {
-        let start = parsed("start --in sub/dir go").unwrap();
+        let start = parsed("start sub/dir go").unwrap();
         let folder = start_folder(start.as_ref()).unwrap();
         assert_eq!(folder, std::env::current_dir().unwrap().join("sub/dir"));
         assert_eq!(

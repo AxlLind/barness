@@ -18,7 +18,7 @@ Your shell starts in your own folder, {project}. It persists between your comman
 Run these in your shell. Each returns at once; none waits for a session to finish.
 
 - `barness sessions --all` lists sessions: number, state, age, project, and first prompt. The states are working, waiting (on a command of its own, it continues by itself), finished, failed, stopped (cancelled), and interrupted (by a restart). "N commands running" after a finished session means it left servers or other programs running.
-- `barness start --in FOLDER "prompt"` starts a session and prints its number. Add `--plan` to start it in plan mode.
+- `barness start FOLDER "prompt"` starts a session in FOLDER and prints its number. Add `--plan` to start it in plan mode.
 - `barness send NUMBER "prompt"` prompts a session. If it is working, the prompt waits until its next step, and the session carries on with it without stopping, so you get no message in between. To read the answer to each prompt, send the next one after the message for the one before.
 - `barness read NUMBER` prints a session's state, its project, and its answer to the latest prompt it has read. A note above the answer says when the session is still working, so the answer is not final, and when prompts have not been delivered yet, so the answer is to an earlier one.
 - `barness stop NUMBER` cancels a session's current run.
