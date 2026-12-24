@@ -4,7 +4,7 @@ use serde_json::json;
 use super::spec;
 use crate::model::ToolSpec;
 
-pub const NAME: &str = "stop";
+pub const NAME: &str = "stop_command";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

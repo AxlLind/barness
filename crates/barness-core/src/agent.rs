@@ -18,7 +18,9 @@ use crate::subagent::{Finished, Subagents};
 use crate::tools::question::{self, Asker, Question};
 use crate::tools::shell::{command_result, still_running, wait_in_foreground};
 use crate::tools::subagent::Kind;
-use crate::tools::{self, Call, Started, ToolOutput, Tools, failure, stop, subagent, success};
+use crate::tools::{
+    self, Call, Started, ToolOutput, Tools, failure, stop_command, subagent, success,
+};
 
 const ASSUMED_WINDOW: u32 = 128_000;
 const MIN_BYTES_PER_TOKEN: usize = 3;
@@ -356,7 +358,9 @@ impl<M: Model> Agent<M> {
                     Ok(Call::Sandbox(call)) => {
                         self.step(tools.start(call, max_output_bytes), &mut on_event)
                     }
-                    Ok(Call::Stop(arguments)) => Step::Done(self.stop_command(&arguments), None),
+                    Ok(Call::StopCommand(arguments)) => {
+                        Step::Done(self.stop_command(&arguments), None)
+                    }
                     Ok(Call::Subagent(arguments)) => {
                         let result = self.start_subagent(arguments, &mut on_event);
                         Step::Done(result.map_or_else(failure, success), None)
@@ -469,7 +473,7 @@ impl<M: Model> Agent<M> {
         }
     }
 
-    fn stop_command(&self, arguments: &stop::Arguments) -> ToolOutput {
+    fn stop_command(&self, arguments: &stop_command::Arguments) -> ToolOutput {
         let number = arguments.command;
         if self.commands.stop(number) {
             success(format!("stopping background command {number}"))
@@ -1297,7 +1301,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_agent_can_stop_a_background_command() {
         let fixture = Fixture::new();
-        let stop = |number| calls("stop", &format!(r#"{{"command":{number}}}"#));
+        let stop = |number| calls("stop_command", &format!(r#"{{"command":{number}}}"#));
         let model = ScriptedModel::new([
             background("echo output; sleep 2; touch late.txt"),
             shell("sleep 0.5"),
@@ -1653,13 +1657,20 @@ pub(crate) mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect();
             if is_from_subagent(request) {
-                assert_eq!(tools, ["read", "shell", "stop"]);
+                assert_eq!(tools, ["read", "shell", "stop_command"]);
                 assert!(matches!(&request.messages[1], Message::User { content }
                     if content == "find it"));
             } else {
                 assert_eq!(
                     tools,
-                    ["read", "shell", "stop", "edit", "subagent", "question"]
+                    [
+                        "read",
+                        "shell",
+                        "stop_command",
+                        "edit",
+                        "subagent",
+                        "question"
+                    ]
                 );
             }
         }

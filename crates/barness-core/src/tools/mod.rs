@@ -3,7 +3,7 @@ pub mod files;
 pub mod question;
 pub mod read;
 pub mod shell;
-pub mod stop;
+pub mod stop_command;
 pub mod subagent;
 
 use std::io;
@@ -64,7 +64,7 @@ pub enum ToolError {
 pub enum Call {
     Sandbox(SandboxCall),
     Question(question::Arguments),
-    Stop(stop::Arguments),
+    StopCommand(stop_command::Arguments),
     Subagent(subagent::Arguments),
 }
 
@@ -84,7 +84,7 @@ impl Call {
         Ok(match call.name.as_str() {
             read::NAME => Self::Sandbox(SandboxCall::Read(parse(arguments)?)),
             shell::NAME => Self::Sandbox(SandboxCall::Shell(parse(arguments)?)),
-            stop::NAME => Self::Stop(parse(arguments)?),
+            stop_command::NAME => Self::StopCommand(parse(arguments)?),
             edit::NAME if access == Access::ReadOnly => return Err(ToolError::ReadOnly),
             edit::NAME => Self::Sandbox(SandboxCall::Edit(parse(arguments)?)),
             subagent::NAME if !is_subagent => Self::Subagent(parse(arguments)?),
@@ -102,7 +102,7 @@ pub fn specs(access: Access, is_subagent: bool) -> Vec<ToolSpec> {
     let mut specs = vec![
         read::tool_spec(),
         shell::tool_spec(access),
-        stop::tool_spec(),
+        stop_command::tool_spec(),
     ];
     if access == Access::Full {
         specs.push(edit::tool_spec());
@@ -253,7 +253,7 @@ mod tests {
             .into_iter()
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(names, ["read", "shell", "stop"]);
+        assert_eq!(names, ["read", "shell", "stop_command"]);
 
         for arguments in [edit("a.txt", "x", "y"), edit("new.txt", "", "y")] {
             assert!(call(&tools, "edit", arguments).await.is_error);

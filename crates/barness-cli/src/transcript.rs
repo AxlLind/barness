@@ -406,7 +406,7 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
             Some(line) if line > 1 => vec![call(format!("read {path} from line {line}"))],
             _ => vec![call(format!("read {path}"))],
         },
-        ("stop", _, _) => vec![call(format!("stop command {}", parsed["command"]))],
+        ("stop_command", _, _) => vec![call(format!("stop command {}", parsed["command"]))],
         ("question", _, _) => {
             let questions = parsed["questions"].as_array().cloned().unwrap_or_default();
             let asked = questions
