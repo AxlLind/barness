@@ -26,6 +26,7 @@ pub enum Update {
         at: SystemTime,
     },
     Progress(Event),
+    PromptWaiting(String),
     SubagentProgress {
         session: i64,
         event: Event,
@@ -186,6 +187,9 @@ async fn serve<M: Model>(
                     command = commands.recv() => match command {
                         Some(Command::Message(message, unhandled)) => {
                             handled.push(unhandled);
+                            if let Incoming::Prompt(prompt) = &message {
+                                report(Update::PromptWaiting(prompt.text.clone()));
+                            }
                             let _ = queue.send(message);
                         }
                         Some(Command::StopCommands) => stopper.stop_all(),
@@ -349,7 +353,15 @@ mod tests {
         conversation.send("first");
         conversation.send("second");
         conversation.cancel();
-        let update = wait_for_stop(&mut conversation).await;
+        let mut waiting = Vec::new();
+        let update = loop {
+            match next(&mut conversation).await {
+                Update::PromptWaiting(text) => waiting.push(text),
+                Update::Stopped { outcome, unread } => break Update::Stopped { outcome, unread },
+                _ => {}
+            }
+        };
+        assert_eq!(waiting, ["first", "second"]);
         assert_eq!(update, stopped(Outcome::Cancelled, &["first", "second"]));
         assert!(!conversation.is_working());
 

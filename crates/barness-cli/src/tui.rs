@@ -607,6 +607,7 @@ impl Screen {
                 let pieces = run.transcript.render(&event);
                 self.page.print(pieces);
             }
+            Update::PromptWaiting(_) => {}
             Update::SubagentProgress { session, event } => self.subagents.show(session, &event),
             Update::Stopped { outcome, unread } => {
                 self.form = None;
