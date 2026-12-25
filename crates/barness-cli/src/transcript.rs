@@ -64,7 +64,7 @@ enum Section {
 pub struct Transcript {
     section: Section,
     held_whitespace: String,
-    running: VecDeque<Piece>,
+    running: VecDeque<(Piece, bool)>,
     are_parallel: bool,
 }
 
@@ -85,19 +85,25 @@ impl Transcript {
             }
             Event::Delta(Delta::Text(text)) => self.stream(Section::Answer, Tone::Answer, text),
             Event::ToolStarted { name, arguments } => {
-                let mut pieces = vec![self.enter(Section::Tool)];
                 let call = describe_call(name, arguments);
+                let is_shown = !starts_in_background(name, arguments);
                 self.are_parallel = !self.running.is_empty();
-                self.running.extend(call.first().cloned());
+                self.running
+                    .extend(call.first().cloned().map(|piece| (piece, is_shown)));
+                if !is_shown {
+                    return Vec::new();
+                }
+                let mut pieces = vec![self.enter(Section::Tool)];
                 pieces.extend(call);
                 pieces
             }
             Event::ToolFinished(output) => {
-                let call = self.running.pop_front();
                 let mut pieces = Vec::new();
-                if self.are_parallel {
+                if let Some((call, is_shown)) = self.running.pop_front()
+                    && (self.are_parallel || !is_shown)
+                {
                     pieces.push(self.enter(Section::Tool));
-                    pieces.extend(call);
+                    pieces.push(call);
                 }
                 pieces.push(describe_output(output));
                 pieces
@@ -416,6 +422,11 @@ fn compact(count: u32) -> String {
     format!("{}{unit}", number.trim_end_matches(".0"))
 }
 
+fn starts_in_background(name: &str, arguments: &str) -> bool {
+    let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
+    name == "shell" && parsed["background"] == true
+}
+
 fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
     let field = |key: &str| parsed[key].as_str().map(printable);
@@ -618,6 +629,27 @@ mod tests {
             "● $ a\n\n● $ b\n\n● $ a\n  1\n\n● $ b\n  2\n"
         );
         assert_eq!(show(&[start("c"), finish("3")]), "\n● $ c\n  3\n");
+    }
+
+    #[test]
+    fn background_commands_are_shown_once_with_their_number() {
+        let mut transcript = Transcript::new();
+        let start = |command: &str| Event::ToolStarted {
+            name: "shell".into(),
+            arguments: format!(r#"{{"command":"{command}","background":true}}"#),
+        };
+        let finish = |content: &str| {
+            Event::ToolFinished(ToolOutput {
+                content: content.into(),
+                is_error: false,
+            })
+        };
+        let shown: String = [start("a"), start("b"), finish("1"), finish("2")]
+            .iter()
+            .flat_map(|event| transcript.render(event))
+            .map(|piece| piece.text)
+            .collect();
+        assert_eq!(shown, "● $ a\n  1\n\n● $ b\n  2\n");
     }
 
     #[test]
