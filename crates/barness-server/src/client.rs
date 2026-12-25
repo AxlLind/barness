@@ -171,8 +171,8 @@ impl Conversation {
         self.command(Command::Cancel).await
     }
 
-    pub async fn stop_commands(&mut self) -> Result<(), ClientError> {
-        self.command(Command::StopCommands).await
+    pub async fn stop_command(&mut self, number: u64) -> Result<(), ClientError> {
+        self.command(Command::StopBackground(number)).await
     }
 
     pub async fn attend(&mut self) -> Result<(), ClientError> {

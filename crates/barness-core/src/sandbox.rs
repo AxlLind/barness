@@ -125,7 +125,7 @@ impl Sandbox {
 
     pub fn start(&self, script: &str, max_shown_bytes: usize) -> io::Result<RunningCommand> {
         fs::create_dir_all(&self.outputs)?;
-        RunningCommand::start(self.command(script), &self.outputs, max_shown_bytes)
+        RunningCommand::start(self.command(script), script, &self.outputs, max_shown_bytes)
     }
 
     fn skill_mounts(&self) -> Vec<SkillMount> {
@@ -312,7 +312,7 @@ mod tests {
         symlink(&private, &source).unwrap();
         fs::create_dir_all(&sandbox.outputs).unwrap();
         let mut command =
-            RunningCommand::start(command, &sandbox.outputs, MAX_OUTPUT_BYTES).unwrap();
+            RunningCommand::start(command, script, &sandbox.outputs, MAX_OUTPUT_BYTES).unwrap();
         assert_eq!(command.wait().await.unwrap(), Exit::Code(1));
         let output = command.shown_output();
         assert!(output.contains("was replaced"), "{output}");

@@ -197,7 +197,9 @@ async fn host(
                     open_sessions.change(session, |open| open.is_working = true);
                 }
                 Visit::Command(Command::Cancel) => conversation.cancel(),
-                Visit::Command(Command::StopCommands) => conversation.stop_commands(),
+                Visit::Command(Command::StopBackground(number)) => {
+                    conversation.stop_command(number)
+                }
                 Visit::Command(Command::Answer(answers)) => conversation.answer(answers),
                 Visit::Command(Command::Attend) => {}
                 Visit::Attend(client) => attending.push(client),
@@ -222,10 +224,11 @@ async fn host(
                         open_sessions.change(session, |open| open.is_working = is_working);
                         has_unseen_messages = clients.is_empty() && !unread.is_empty();
                     }
-                    Update::Progress(Event::CommandsRunning { count, awaited }) => {
+                    Update::Progress(Event::CommandsRunning(commands)) => {
                         open_sessions.change(session, |open| {
-                            open.commands = *count;
-                            open.awaited_commands = *awaited;
+                            open.commands = commands.len();
+                            open.awaited_commands =
+                                commands.iter().filter(|command| command.is_awaited).count();
                         });
                     }
                     _ => {}

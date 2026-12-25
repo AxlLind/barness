@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use barness_server::{Client, ListedSession, Skill};
+use barness_server::{BackgroundCommand, Client, ListedSession, Skill};
 use ignore::WalkBuilder;
 
-use crate::transcript::{describe_state, printable, prompt_preview};
+use crate::transcript::{describe_background_command, describe_state, printable, prompt_preview};
 
 const MAX_FILES: usize = 50_000;
 const MAX_SUGGESTIONS: usize = 50;
@@ -13,7 +13,7 @@ pub const COMMANDS: [(&str, &str); 6] = [
     ("/resume", "open an earlier session"),
     ("/sessions", "list the sessions of this project"),
     ("/skill", "use a skill, or list them"),
-    ("/stop", "stop all background commands"),
+    ("/stop", "list background commands, or stop one"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +26,7 @@ pub struct Suggestion {
 enum Query<'a> {
     Command(&'a str),
     Session(&'a str),
+    BackgroundCommand(&'a str),
     Skill(&'a str),
     File(&'a str),
 }
@@ -34,6 +35,9 @@ impl<'a> Query<'a> {
     fn parse(typed: &'a str) -> Option<Self> {
         if let Some(number) = typed.strip_prefix("/resume ") {
             return Some(Self::Session(number.trim_start()));
+        }
+        if let Some(number) = typed.strip_prefix("/stop ") {
+            return Some(Self::BackgroundCommand(number.trim_start()));
         }
         if let Some(name) = typed.strip_prefix("/skill ")
             && !name.contains(char::is_whitespace)
@@ -71,7 +75,11 @@ impl<'a> Completer<'a> {
         }
     }
 
-    pub async fn suggest(&mut self, typed: &str) -> Vec<Suggestion> {
+    pub async fn suggest(
+        &mut self,
+        typed: &str,
+        commands: &[BackgroundCommand],
+    ) -> Vec<Suggestion> {
         let query = Query::parse(typed);
         if !matches!(query, Some(Query::File(_))) {
             self.files = None;
@@ -85,6 +93,7 @@ impl<'a> Completer<'a> {
         match query {
             None => Vec::new(),
             Some(Query::Command(typed)) => matching_commands(typed),
+            Some(Query::BackgroundCommand(typed)) => matching_background_commands(commands, typed),
             Some(Query::Session(typed)) => {
                 if self.sessions.is_none() {
                     self.sessions = self.client.sessions().await.ok();
@@ -113,6 +122,22 @@ fn matching_commands(typed: &str) -> Vec<Suggestion> {
         .map(|&(command, note)| Suggestion {
             text: command.into(),
             note: note.into(),
+        })
+        .collect()
+}
+
+fn matching_background_commands(commands: &[BackgroundCommand], typed: &str) -> Vec<Suggestion> {
+    let typed = typed.to_lowercase();
+    commands
+        .iter()
+        .filter(|command| {
+            command.number.to_string().starts_with(&typed)
+                || command.script.to_lowercase().contains(&typed)
+        })
+        .take(MAX_SUGGESTIONS)
+        .map(|command| Suggestion {
+            text: command.number.to_string(),
+            note: describe_background_command(command),
         })
         .collect()
 }
@@ -213,6 +238,8 @@ mod tests {
             ("/", Some(Query::Command("/"))),
             ("/re", Some(Query::Command("/re"))),
             ("/resume 1", Some(Query::Session("1"))),
+            ("/stop 2", Some(Query::BackgroundCommand("2"))),
+            ("/stop", Some(Query::Command("/stop"))),
             ("/skill re", Some(Query::Skill("re"))),
             ("/skill review @src", Some(Query::File("src"))),
             ("look in /etc", None),
@@ -248,6 +275,30 @@ mod tests {
         assert_eq!(
             matching_sessions(&sessions, "12")[0].note,
             "working      explain this"
+        );
+    }
+
+    #[test]
+    fn background_commands_match_by_number_or_script() {
+        let commands = [(2, "npm run dev", false), (12, "cargo\ntest", true)].map(
+            |(number, script, is_awaited)| BackgroundCommand {
+                number,
+                script: script.into(),
+                is_awaited,
+            },
+        );
+        assert_eq!(
+            texts(&matching_background_commands(&commands, "")),
+            ["2", "12"]
+        );
+        assert_eq!(texts(&matching_background_commands(&commands, "1")), ["12"]);
+        assert_eq!(
+            texts(&matching_background_commands(&commands, "DEV")),
+            ["2"]
+        );
+        assert_eq!(
+            matching_background_commands(&commands, "12")[0].note,
+            "cargo test  · the agent waits for it"
         );
     }
 

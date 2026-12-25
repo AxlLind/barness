@@ -501,7 +501,7 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     newer.build += 1;
     let mut again = newer.resume(session).await.unwrap();
     assert!(again.is_server_outdated());
-    again.stop_commands().await.unwrap();
+    again.stop_command(1).await.unwrap();
     while !matches!(
         next(&mut again).await,
         Update::Progress(Event::CommandEnded { .. })

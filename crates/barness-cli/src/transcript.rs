@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use barness_server::{ContextUsage, Delta, Event, FoundSkills, ListedSession, Outcome, ToolOutput};
+use barness_server::{
+    BackgroundCommand, ContextUsage, Delta, Event, FoundSkills, ListedSession, Outcome, ToolOutput,
+};
 use ratatui::style::{Color, Style};
 use serde_json::Value;
 
@@ -328,6 +330,24 @@ pub fn describe_skills(found: &FoundSkills) -> String {
         )));
     }
     described + "/skill <name> uses one"
+}
+
+pub fn describe_background_commands(commands: &[BackgroundCommand]) -> String {
+    let mut described = String::new();
+    for command in commands {
+        let command_line = describe_background_command(command);
+        described.push_str(&format!("{:>5}  {command_line}\n", command.number));
+    }
+    described + "/stop <number> stops one"
+}
+
+pub fn describe_background_command(command: &BackgroundCommand) -> String {
+    let waiting = if command.is_awaited {
+        "  · the agent waits for it"
+    } else {
+        ""
+    };
+    format!("{}{waiting}", prompt_preview(&command.script))
 }
 
 pub fn describe_state(session: &ListedSession) -> &'static str {
@@ -697,6 +717,24 @@ mod tests {
         assert_eq!(
             describe_all_sessions(&[], Path::new("/")),
             "no sessions yet"
+        );
+    }
+
+    #[test]
+    fn background_commands_are_listed_with_their_numbers() {
+        let command = |number, script: &str, is_awaited| BackgroundCommand {
+            number,
+            script: script.into(),
+            is_awaited,
+        };
+        let commands = [
+            command(2, "npm run\ndev", false),
+            command(5, "cargo test", true),
+        ];
+        assert_eq!(
+            describe_background_commands(&commands),
+            "    2  npm run dev\n    5  cargo test  · the agent waits for it\n\
+             /stop <number> stops one"
         );
     }
 

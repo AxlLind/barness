@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures_util::future::select_all;
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::{Child, Command};
@@ -25,17 +26,30 @@ pub enum Exit {
     Stopped,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundCommand {
+    pub number: u64,
+    pub script: String,
+    pub is_awaited: bool,
+}
+
 #[derive(Debug)]
 pub struct RunningCommand {
     pub number: u64,
     pub is_awaited: bool,
+    script: String,
     file: PathBuf,
     output: Arc<Mutex<Output>>,
     exit: AbortOnDropHandle<io::Result<Exit>>,
 }
 
 impl RunningCommand {
-    pub fn start(mut command: Command, folder: &Path, max_shown_bytes: usize) -> io::Result<Self> {
+    pub fn start(
+        mut command: Command,
+        script: &str,
+        folder: &Path,
+        max_shown_bytes: usize,
+    ) -> io::Result<Self> {
         let (number, path, file) = create_output_file(folder)?;
         let (reader, writer) = io::pipe()?;
         let child = command
@@ -50,6 +64,7 @@ impl RunningCommand {
         Ok(Self {
             number,
             is_awaited: false,
+            script: script.into(),
             file: path,
             output,
             exit: AbortOnDropHandle::new(work),
@@ -126,15 +141,15 @@ fn create_output_file(folder: &Path) -> io::Result<(u64, PathBuf, File)> {
 }
 
 #[derive(Clone, Default)]
-pub struct CommandStopper(Arc<Mutex<Vec<AbortHandle>>>);
+pub struct CommandStopper(Arc<Mutex<HashMap<u64, AbortHandle>>>);
 
 impl CommandStopper {
     fn add(&self, command: &RunningCommand) {
-        lock(&self.0).push(command.exit.abort_handle());
+        lock(&self.0).insert(command.number, command.exit.abort_handle());
     }
 
-    pub fn stop_all(&self) {
-        for command in lock(&self.0).drain(..) {
+    pub fn stop(&self, number: u64) {
+        if let Some(command) = lock(&self.0).remove(&number) {
             command.abort();
         }
     }
@@ -151,11 +166,15 @@ impl Commands {
         self.running.len()
     }
 
-    pub fn awaited(&self) -> usize {
+    pub fn listed(&self) -> Vec<BackgroundCommand> {
         self.running
             .iter()
-            .filter(|command| command.is_awaited)
-            .count()
+            .map(|command| BackgroundCommand {
+                number: command.number,
+                script: command.script.clone(),
+                is_awaited: command.is_awaited,
+            })
+            .collect()
     }
 
     pub fn stopper(&self) -> CommandStopper {

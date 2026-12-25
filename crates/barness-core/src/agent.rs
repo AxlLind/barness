@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
-use crate::commands::{CommandStopper, Commands, Exit, RunningCommand};
+use crate::commands::{BackgroundCommand, CommandStopper, Commands, Exit, RunningCommand};
 use crate::compaction;
 use crate::mode::{Incoming, Mode, NeedsInput, Prompt};
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
@@ -75,10 +75,7 @@ pub enum Event {
         arguments: String,
     },
     ToolFinished(ToolOutput),
-    CommandsRunning {
-        count: usize,
-        awaited: usize,
-    },
+    CommandsRunning(Vec<BackgroundCommand>),
     CommandEnded {
         command: u64,
         output: ToolOutput,
@@ -467,10 +464,7 @@ impl<M: Model> Agent<M> {
     }
 
     fn commands_running(&self) -> Event {
-        Event::CommandsRunning {
-            count: self.commands.count(),
-            awaited: self.commands.awaited(),
-        }
+        Event::CommandsRunning(self.commands.listed())
     }
 
     fn stop_command(&self, arguments: &stop_command::Arguments) -> ToolOutput {
@@ -1287,15 +1281,16 @@ pub(crate) mod tests {
             .send(
                 "go",
                 |event| {
-                    if let Event::CommandsRunning { count, awaited } = event {
-                        running.push((count, awaited));
+                    if let Event::CommandsRunning(commands) = event {
+                        let awaited = commands.iter().map(|command| command.is_awaited);
+                        running.push(awaited.collect::<Vec<_>>());
                     }
                 },
                 &mut no_messages(),
             )
             .await
             .unwrap();
-        assert_eq!(running, [(1, 0), (2, 1)]);
+        assert_eq!(running, [vec![false], vec![false, true]]);
     }
 
     #[tokio::test]

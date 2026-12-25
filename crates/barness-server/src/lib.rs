@@ -6,8 +6,8 @@ mod server;
 mod tests;
 
 pub use barness_core::{
-    Choice, ContextUsage, Delta, Event, FoundSkills, Mode, NeedsInput, Outcome, Prompt, Question,
-    SessionSummary, Skill, ToolOutput, Update,
+    BackgroundCommand, Choice, ContextUsage, Delta, Event, FoundSkills, Mode, NeedsInput, Outcome,
+    Prompt, Question, SessionSummary, Skill, ToolOutput, Update,
 };
 pub use client::{Client, ClientError, Conversation};
 pub use protocol::{Joined, ListedSession, Project};

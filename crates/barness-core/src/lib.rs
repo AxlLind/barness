@@ -16,6 +16,7 @@ mod subagent;
 mod tools;
 
 pub use agent::{ContextUsage, Event};
+pub use commands::BackgroundCommand;
 pub use conversation::{Conversation, Update};
 pub use harness::{Harness, HarnessError, all_sessions, project_of};
 pub use mode::{Mode, NeedsInput, Prompt};

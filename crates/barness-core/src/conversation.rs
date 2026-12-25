@@ -14,7 +14,7 @@ use crate::tools::ToolOutput;
 enum Command {
     Message(Incoming, Arc<()>),
     Cancel,
-    StopCommands,
+    StopBackground(u64),
     Answer(Vec<String>),
     Attend(bool),
 }
@@ -102,8 +102,8 @@ impl Conversation {
         let _ = self.commands.send(Command::Cancel);
     }
 
-    pub fn stop_commands(&self) {
-        let _ = self.commands.send(Command::StopCommands);
+    pub fn stop_command(&self, number: u64) {
+        let _ = self.commands.send(Command::StopBackground(number));
     }
 
     pub fn answer(&self, answers: Vec<String>) {
@@ -136,8 +136,8 @@ async fn serve<M: Model>(
                     handled.push(unhandled);
                     Input::Incoming(incoming)
                 }
-                Some(Command::StopCommands) => {
-                    stopper.stop_all();
+                Some(Command::StopBackground(number)) => {
+                    stopper.stop(number);
                     continue;
                 }
                 Some(Command::Attend(is_attended)) => {
@@ -192,7 +192,7 @@ async fn serve<M: Model>(
                             }
                             let _ = queue.send(message);
                         }
-                        Some(Command::StopCommands) => stopper.stop_all(),
+                        Some(Command::StopBackground(number)) => stopper.stop(number),
                         Some(Command::Answer(answers)) => {
                             if asker.answer(answers) {
                                 report(Update::Progress(Event::Answered));
@@ -504,14 +504,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_keeps_background_commands_until_they_are_stopped() {
+    async fn cancelling_keeps_background_commands_until_each_is_stopped() {
         let fixture = Fixture::new();
         let file = fixture.project().join("ticks");
         let ticking = background("while sleep 0.1; do echo >> ticks; done");
-        let mut conversation = start(&fixture, [ticking, calls("shell", WAIT)]);
+        let turns = [ticking, background("sleep 60"), calls("shell", WAIT)];
+        let mut conversation = start(&fixture, turns);
         conversation.send("go");
-        wait_for_tool(&mut conversation).await;
-        wait_for_tool(&mut conversation).await;
+        for _ in 0..3 {
+            wait_for_tool(&mut conversation).await;
+        }
         conversation.cancel();
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Cancelled, &[]));
@@ -520,9 +522,21 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(ticks() > before);
 
-        conversation.stop_commands();
-        let output = wait_for_command(&mut conversation).await;
-        assert_eq!(output, "[stopped on request]");
+        conversation.stop_command(1);
+        let mut still_running = Vec::new();
+        let (stopped, output) = loop {
+            match next(&mut conversation).await {
+                Update::Progress(Event::CommandsRunning(commands)) => {
+                    still_running = commands.iter().map(|command| command.number).collect();
+                }
+                Update::Progress(Event::CommandEnded { command, output }) => {
+                    break (command, output.content);
+                }
+                _ => {}
+            }
+        };
+        assert_eq!((stopped, output.as_str()), (1, "[stopped on request]"));
+        assert_eq!(still_running, [2]);
         let before = ticks();
         let woken = tokio::time::timeout(Duration::from_secs(1), conversation.next());
         assert!(woken.await.is_err());

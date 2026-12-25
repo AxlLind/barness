@@ -5,7 +5,8 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
 use barness_server::{
-    Client, ClientError, Conversation, Event as AgentEvent, Mode, Outcome, Prompt, Update,
+    BackgroundCommand, Client, ClientError, Conversation, Event as AgentEvent, Mode, Outcome,
+    Prompt, Update,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
@@ -32,7 +33,8 @@ use crate::spinner;
 use crate::status::{self, Status};
 use crate::subagents::Subagents;
 use crate::transcript::{
-    Piece, Tone, Transcript, describe_sessions, describe_skills, describe_usage, printable, replay,
+    Piece, Tone, Transcript, describe_background_commands, describe_sessions, describe_skills,
+    describe_usage, printable, replay,
 };
 
 const MAX_INPUT_HEIGHT: u16 = 10;
@@ -46,6 +48,7 @@ const MODE_HINT: &str = "the new mode applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
 const FORM_STATUS: &str = "↑↓ choose · enter to answer · esc to stop";
 const NO_COMMANDS: &str = "no background commands are running";
+const NO_SUCH_COMMAND: &str = "no background command with that number is running";
 const OUTDATED_SERVER: &str = "the server is from an older build and will be replaced \
                                once no agent or background command is running";
 const INTERRUPTED: &str = "the last run was interrupted; tell the agent to continue";
@@ -173,11 +176,15 @@ pub async fn converse(
                     Some(SessionCommand::Copy) => screen.copy_answer()?,
                     Some(SessionCommand::List) => screen.list_sessions(client).await,
                     Some(SessionCommand::ListSkills) => screen.list_skills(client).await,
-                    Some(SessionCommand::Stop) => match &mut conversation {
-                        Some(conversation) if screen.commands > 0 => {
-                            let _ = conversation.stop_commands().await;
+                    Some(SessionCommand::ListCommands) => match screen.commands.as_slice() {
+                        [] => screen.notify(NO_COMMANDS),
+                        commands => screen.print_note(&describe_background_commands(commands)),
+                    },
+                    Some(SessionCommand::Stop(number)) => match &mut conversation {
+                        Some(conversation) if screen.is_running(number) => {
+                            let _ = conversation.stop_command(number).await;
                         }
-                        _ => screen.notify(NO_COMMANDS),
+                        _ => screen.notify(NO_SUCH_COMMAND),
                     },
                     Some(SessionCommand::New) => {
                         conversation = None;
@@ -204,11 +211,13 @@ pub async fn converse(
                 None => {}
             }
             let typed = screen.input.typed();
-            screen.input.offer(completer.suggest(&typed).await);
+            screen
+                .input
+                .offer(completer.suggest(&typed, &screen.commands).await);
         }
     }
     let is_working = screen.run.is_some();
-    let commands = screen.commands;
+    let commands = screen.commands.len();
     drop(screen);
     if is_working {
         println!("the agent keeps working");
@@ -255,7 +264,8 @@ enum SessionCommand {
     Copy,
     List,
     New,
-    Stop,
+    ListCommands,
+    Stop(u64),
     Resume(i64),
     ListSkills,
     UseSkill(String),
@@ -269,7 +279,8 @@ impl SessionCommand {
             ["/new"] => Some(Self::New),
             ["/skill"] => Some(Self::ListSkills),
             ["/skill", name, ..] => Some(Self::UseSkill((*name).into())),
-            ["/stop"] => Some(Self::Stop),
+            ["/stop"] => Some(Self::ListCommands),
+            ["/stop", number] => Some(Self::Stop(number.parse().ok()?)),
             ["/resume", number] => Some(Self::Resume(number.parse().ok()?)),
             _ => None,
         }
@@ -350,7 +361,7 @@ struct Screen {
     run: Option<Run>,
     form: Option<Form>,
     subagents: Subagents,
-    commands: usize,
+    commands: Vec<BackgroundCommand>,
     mode: Mode,
 }
 
@@ -375,7 +386,7 @@ impl Screen {
             run: None,
             form: None,
             subagents: Subagents::default(),
-            commands: 0,
+            commands: Vec::new(),
             mode: Mode::default(),
         })
     }
@@ -387,7 +398,7 @@ impl Screen {
         self.run = None;
         self.form = None;
         self.subagents = Subagents::default();
-        self.commands = 0;
+        self.commands.clear();
         self.mode = conversation
             .map(|conversation| conversation.joined.mode())
             .unwrap_or_default();
@@ -510,6 +521,10 @@ impl Screen {
         }
     }
 
+    fn is_running(&self, number: u64) -> bool {
+        self.commands.iter().any(|command| command.number == number)
+    }
+
     fn notify(&mut self, notice: &'static str) {
         self.notice = Some((Instant::now(), notice));
     }
@@ -583,8 +598,8 @@ impl Screen {
                 if let AgentEvent::ContextUsed(usage) = event {
                     self.usage = describe_usage(usage);
                 }
-                if let AgentEvent::CommandsRunning { count, .. } = event {
-                    self.commands = count;
+                if let AgentEvent::CommandsRunning(commands) = &event {
+                    self.commands = commands.clone();
                 }
                 let Some(run) = &mut self.run else {
                     self.page.print(replay(&[event]));
@@ -636,9 +651,9 @@ impl Screen {
             (Some((_, notice)), _, _) => notice.into(),
             _ if self.form.is_some() => FORM_STATUS.into(),
             (None, Some(watching), _) => watching.into(),
-            (None, None, Some(run)) => run.status(self.subagents.working(), self.commands),
-            (None, None, None) if self.commands > 0 => {
-                let commands = describe_commands(self.commands);
+            (None, None, Some(run)) => run.status(self.subagents.working(), self.commands.len()),
+            (None, None, None) if !self.commands.is_empty() => {
+                let commands = describe_commands(self.commands.len());
                 format!("{commands} running, /stop to end · enter to send · ctrl-c to leave").into()
             }
             (None, None, None) => IDLE_STATUS.into(),
@@ -792,7 +807,21 @@ mod tests {
             SessionCommand::parse("/skill"),
             Some(SessionCommand::ListSkills)
         );
-        for prompt in ["/etc/passwd", "/new idea: use threads", "/resume it", "new"] {
+        assert_eq!(
+            SessionCommand::parse("/stop"),
+            Some(SessionCommand::ListCommands)
+        );
+        assert_eq!(
+            SessionCommand::parse("/stop 3"),
+            Some(SessionCommand::Stop(3))
+        );
+        for prompt in [
+            "/etc/passwd",
+            "/new idea: use threads",
+            "/resume it",
+            "/stop it",
+            "new",
+        ] {
             assert_eq!(SessionCommand::parse(prompt), None);
         }
     }

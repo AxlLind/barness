@@ -38,7 +38,7 @@ pub enum Action {
 pub enum Command {
     Send(Prompt),
     Cancel,
-    StopCommands,
+    StopBackground(u64),
     Attend,
     Answer(Vec<String>),
 }
