@@ -16,10 +16,11 @@ use tokio::task::AbortHandle;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::sandbox::OUTPUT_FOLDER;
+use crate::tools::Ending;
 
 const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Exit {
     Code(i32),
     Signal(i32),
@@ -31,6 +32,7 @@ pub struct BackgroundCommand {
     pub number: u64,
     pub script: String,
     pub is_awaited: bool,
+    pub ending: Option<Ending>,
 }
 
 #[derive(Debug)]
@@ -158,21 +160,29 @@ impl CommandStopper {
 #[derive(Default)]
 pub struct Commands {
     running: Vec<RunningCommand>,
+    exited: VecDeque<(RunningCommand, io::Result<Exit>)>,
     stopper: CommandStopper,
 }
 
 impl Commands {
     pub fn count(&self) -> usize {
-        self.running.len()
+        self.running.len() + self.exited.len()
     }
 
     pub fn listed(&self) -> Vec<BackgroundCommand> {
+        let exited = self
+            .exited
+            .iter()
+            .map(|(command, exit)| (command, Some(Ending::from(exit))));
         self.running
             .iter()
-            .map(|command| BackgroundCommand {
+            .map(|command| (command, None))
+            .chain(exited)
+            .map(|(command, ending)| BackgroundCommand {
                 number: command.number,
                 script: command.script.clone(),
                 is_awaited: command.is_awaited,
+                ending,
             })
             .collect()
     }
@@ -187,21 +197,31 @@ impl Commands {
     }
 
     pub fn has_ended(&self) -> bool {
-        self.running
-            .iter()
-            .any(|command| command.exit.is_finished())
+        let is_finished = |command: &RunningCommand| command.exit.is_finished();
+        !self.exited.is_empty() || self.running.iter().any(is_finished)
     }
 
     pub async fn next(&mut self) -> Option<(RunningCommand, io::Result<Exit>)> {
-        if self.running.is_empty() {
+        if self.count() == 0 {
             return None;
+        }
+        if self.exited.is_empty() {
+            self.next_exit().await;
+        }
+        self.exited.pop_front()
+    }
+
+    pub async fn next_exit(&mut self) {
+        if self.running.is_empty() {
+            return std::future::pending().await;
         }
         let waiting = self
             .running
             .iter_mut()
             .map(|command| Box::pin(command.wait()));
         let (exit, index, _) = select_all(waiting).await;
-        Some((self.running.swap_remove(index), exit))
+        self.exited
+            .push_back((self.running.swap_remove(index), exit));
     }
 
     pub fn stop(&self, number: u64) -> bool {

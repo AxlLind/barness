@@ -96,10 +96,14 @@ fn transcript(messages: &[Message], limit: usize) -> String {
             Message::SessionNeedsInput(needs_input) => {
                 add("barness", &describe(needs_input), limit)
             }
-            Message::Report { session, content } => {
+            Message::Report {
+                session, content, ..
+            } => {
                 add(&format!("report from subagent {session}"), content, limit);
             }
-            Message::CommandEnded { command, content } => {
+            Message::CommandEnded {
+                command, content, ..
+            } => {
                 add(
                     &format!("background command {command} ended"),
                     content,
@@ -158,7 +162,7 @@ mod tests {
                 reasoning: Some("private".into()),
                 tool_calls: vec![call(id)],
             },
-            Message::tool_result(&call(id), output),
+            Message::tool_result(&call(id), &crate::tools::success(output.into())),
         ]
     }
 

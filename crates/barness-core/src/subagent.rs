@@ -1,6 +1,9 @@
 use tokio::task::JoinError;
 use tokio_util::task::JoinMap;
 
+pub(crate) const STOPPED: &str = "the work was stopped before this report was delivered; \
+                                  any changes the subagent made are still there";
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Finished {
     pub(crate) session: i64,
@@ -35,8 +38,13 @@ impl Subagents {
         self.running.join_next().await.map(finished)
     }
 
-    pub(crate) async fn stop(&mut self) {
-        self.running.shutdown().await;
+    pub(crate) async fn stop(&mut self) -> Vec<Finished> {
+        self.running.abort_all();
+        let mut stopped = Vec::new();
+        while let Some(finished) = self.next().await {
+            stopped.push(finished);
+        }
+        stopped
     }
 }
 
@@ -46,7 +54,10 @@ fn finished(
     Finished {
         session,
         description,
-        result: joined.unwrap_or_else(|_| Err("it crashed".into())),
+        result: joined.unwrap_or_else(|error| match error.is_cancelled() {
+            true => Err(STOPPED.into()),
+            false => Err("it crashed".into()),
+        }),
     }
 }
 
@@ -66,5 +77,20 @@ mod tests {
         assert!(finished.result.is_err());
         assert_eq!(subagents.count(), 0);
         assert_eq!(subagents.next().await, None);
+    }
+
+    #[tokio::test]
+    async fn stopping_keeps_the_reports_that_were_already_finished() {
+        let mut subagents = Subagents::default();
+        subagents.start(7, "done".into(), async { Ok("found".into()) });
+        subagents.start(8, "slow".into(), std::future::pending());
+        tokio::task::yield_now().await;
+        let mut stopped = subagents.stop().await;
+        stopped.sort_by_key(|finished| finished.session);
+        let results: Vec<_> = stopped
+            .into_iter()
+            .map(|finished| finished.result)
+            .collect();
+        assert_eq!(results, [Ok("found".into()), Err(STOPPED.into())]);
     }
 }

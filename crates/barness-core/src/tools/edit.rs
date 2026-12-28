@@ -76,9 +76,9 @@ mod tests {
     async fn creates_edits_and_reads_a_file() {
         let (_root, tools) = fixture();
         let created = call(&tools, "edit", edit("src/a.txt", "", "one\ntwo\n")).await;
-        assert!(!created.is_error, "{created:?}");
+        assert!(!created.ending.is_error(), "{created:?}");
         let edited = call(&tools, "edit", edit("src/a.txt", "two", "2")).await;
-        assert!(!edited.is_error, "{edited:?}");
+        assert!(!edited.ending.is_error(), "{edited:?}");
         let from_start = json!({ "path": "src/a.txt", "start_line": 1 });
         assert_eq!(call(&tools, "read", from_start).await.content, "one\n2\n");
         let absolute = json!({ "path": tools.project().join("src/a.txt"), "start_line": 2 });
@@ -96,7 +96,7 @@ mod tests {
             ("", "already exists"),
         ] {
             let output = call(&tools, "edit", edit("a.txt", old_text, "z")).await;
-            assert!(output.is_error, "{output:?}");
+            assert!(output.ending.is_error(), "{output:?}");
             assert!(output.content.contains(expected), "{output:?}");
         }
         assert_eq!(fs::read_to_string(file).unwrap(), "x x");

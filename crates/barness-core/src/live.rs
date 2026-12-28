@@ -46,7 +46,9 @@ async fn answer_to_tool_result(prompt: &str, result: &str) -> Turn {
     let first = send(&request).await;
     request.messages.push(first.to_message());
     for call in &first.tool_calls {
-        request.messages.push(Message::tool_result(call, result));
+        request
+            .messages
+            .push(Message::tool_result(call, &tools::success(result.into())));
     }
     assert!(!first.tool_calls.is_empty(), "{first:?}");
     send(&request).await

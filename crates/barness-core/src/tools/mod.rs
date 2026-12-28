@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::RunningCommand;
+use crate::commands::{Exit, RunningCommand};
 use crate::model::{FunctionCall, ToolSpec};
 use crate::sandbox::{Access, Sandbox, ServerAccess};
 
@@ -22,7 +22,30 @@ const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolOutput {
     pub content: String,
-    pub is_error: bool,
+    pub ending: Ending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ending {
+    Succeeded,
+    Failed,
+    Exited(Exit),
+}
+
+impl From<&io::Result<Exit>> for Ending {
+    fn from(exit: &io::Result<Exit>) -> Self {
+        exit.as_ref()
+            .map_or(Self::Failed, |exit| Self::Exited(*exit))
+    }
+}
+
+impl Ending {
+    pub fn is_error(self) -> bool {
+        !matches!(
+            self,
+            Self::Succeeded | Self::Exited(Exit::Code(0) | Exit::Stopped)
+        )
+    }
 }
 
 pub enum Started {
@@ -194,14 +217,14 @@ fn spec(name: &str, description: &str, properties: Value) -> ToolSpec {
 pub fn success(content: String) -> ToolOutput {
     ToolOutput {
         content,
-        is_error: false,
+        ending: Ending::Succeeded,
     }
 }
 
 pub fn failure(error: impl std::fmt::Display) -> ToolOutput {
     ToolOutput {
         content: format!("error: {error}"),
-        is_error: true,
+        ending: Ending::Failed,
     }
 }
 
@@ -256,13 +279,13 @@ mod tests {
         assert_eq!(names, ["read", "shell", "stop_command"]);
 
         for arguments in [edit("a.txt", "x", "y"), edit("new.txt", "", "y")] {
-            assert!(call(&tools, "edit", arguments).await.is_error);
+            assert!(call(&tools, "edit", arguments).await.ending.is_error());
         }
         let command = "cat a.txt; echo y > /tmp/b && cat /tmp/b; echo y > a.txt";
         let arguments = json!({ "command": command, "background": false });
         let output = call(&tools, "shell", arguments).await;
         assert!(
-            output.is_error && output.content.starts_with("xy\n"),
+            output.ending.is_error() && output.content.starts_with("xy\n"),
             "{output:?}"
         );
         assert_eq!(fs::read_to_string(file).unwrap(), "x");
@@ -301,7 +324,7 @@ mod tests {
             ("read", json!({ "path": "missing", "start_line": 1 })),
         ] {
             let output = call(&tools, name, arguments).await;
-            assert!(output.is_error, "{output:?}");
+            assert!(output.ending.is_error(), "{output:?}");
             assert!(output.content.starts_with("error: "), "{output:?}");
         }
     }

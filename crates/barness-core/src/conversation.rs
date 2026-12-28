@@ -208,7 +208,9 @@ async fn serve<M: Model>(
                 }
             }
         };
-        let stopped = agent.stop_work().await;
+        let stopped = agent
+            .stop_work(&mut |event| report(Update::Progress(event)))
+            .await;
         while let Ok((session, event)) = from_subagents.try_recv() {
             report(Update::SubagentProgress { session, event });
         }
@@ -258,34 +260,51 @@ fn events_of(message: &Message) -> Vec<Event> {
             ..
         } => {
             let calls = tool_calls.iter().map(|call| Event::ToolStarted {
+                id: call.id.clone(),
+                at: None,
                 name: call.function.name.clone(),
                 arguments: call.function.unvalidated_arguments.clone(),
             });
             let text = Event::Delta(Delta::Text(content.clone()));
             std::iter::once(text).chain(calls).collect()
         }
-        Message::Tool { content, .. } => vec![Event::ToolFinished(ToolOutput {
-            content: content.clone(),
-            is_error: false,
-        })],
-        Message::CommandEnded { command, content } => vec![Event::CommandEnded {
+        Message::Tool {
+            tool_call_id,
+            content,
+            ending,
+            background_command,
+        } => vec![Event::ToolFinished {
+            id: tool_call_id.clone(),
+            output: ToolOutput {
+                content: content.clone(),
+                ending: *ending,
+            },
+            background_command: *background_command,
+        }],
+        Message::CommandEnded {
+            command,
+            content,
+            ending,
+        } => vec![Event::CommandEnded {
             command: *command,
             output: ToolOutput {
                 content: content.clone(),
-                is_error: false,
+                ending: *ending,
             },
         }],
         Message::SessionNeedsInput(needs_input) => {
             vec![Event::SessionNeedsInput(needs_input.clone())]
         }
-        Message::Report { session, content } => {
-            let task = content.lines().next().unwrap_or_default();
-            vec![Event::SubagentFinished {
-                session: *session,
-                description: task.trim_start_matches("Task: ").into(),
-                problem: None,
-            }]
-        }
+        Message::Report {
+            session,
+            description,
+            problem,
+            ..
+        } => vec![Event::SubagentFinished {
+            session: *session,
+            description: description.clone(),
+            problem: problem.clone(),
+        }],
     }
 }
 
@@ -295,7 +314,9 @@ mod tests {
     use crate::agent::tests::{
         Fixture, ScriptedModel, calls, says, shell, starts, wait_until, within_limit,
     };
+    use crate::commands::Exit;
     use crate::model::Turn;
+    use crate::tools::Ending;
     use std::time::Duration;
 
     const WAIT: &str = r#"{"command":"sleep 30","background":false}"#;
@@ -391,8 +412,21 @@ mod tests {
         let expected = Update::Progress(Event::UserMessage("how is it going?".into()));
         while next(&mut conversation).await != expected {}
         conversation.cancel();
-        let update = wait_for_stop(&mut conversation).await;
-        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
+        let mut reported = None;
+        loop {
+            match next(&mut conversation).await {
+                Update::Progress(event @ Event::SubagentFinished { .. }) => reported = Some(event),
+                Update::Stopped { .. } => break,
+                _ => {}
+            }
+        }
+        let reported = reported.unwrap();
+        assert!(
+            matches!(&reported, Event::SubagentFinished { description, problem: Some(problem), .. }
+                if description == "look" && problem.contains("stopped before"))
+        );
+        let reopened = Conversation::start(fixture.agent(ScriptedModel::new([]))).unwrap();
+        assert!(reopened.history().contains(&reported));
 
         conversation.send("again");
         let update = wait_for_stop(&mut conversation).await;
@@ -424,7 +458,7 @@ mod tests {
                 }
                 Update::SubagentProgress { session, event } => match event {
                     Event::ToolStarted { .. } => steps.push((session, "calls a tool")),
-                    Event::ToolFinished(_) => steps.push((session, "has the result")),
+                    Event::ToolFinished { .. } => steps.push((session, "has the result")),
                     Event::ContextUsed(_) => steps.push((session, "answered")),
                     _ => {}
                 },
@@ -544,6 +578,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn results_are_told_the_same_when_the_session_is_opened_again() {
+        let fixture = Fixture::new();
+        let turns = [
+            shell("exit 3"),
+            background("exit 4"),
+            says("ok"),
+            shell("sleep 60"),
+        ];
+        let mut conversation = start(&fixture, turns);
+        let result_of = |event: &Event| match event {
+            Event::ToolFinished { output, .. } | Event::CommandEnded { output, .. } => {
+                Some((output.content.clone(), output.ending))
+            }
+            _ => None,
+        };
+        let mut told = Vec::new();
+        conversation.send("go");
+        loop {
+            match next(&mut conversation).await {
+                Update::Progress(Event::ToolStarted { arguments, .. })
+                    if arguments.contains("sleep 60") =>
+                {
+                    conversation.cancel();
+                }
+                Update::Progress(event) => told.extend(result_of(&event)),
+                Update::Stopped {
+                    outcome: Outcome::Cancelled,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            told[0],
+            ("[exit code 3]".into(), Ending::Exited(Exit::Code(3)))
+        );
+        assert!(told.contains(&("[exit code 4]".into(), Ending::Exited(Exit::Code(4)))));
+        assert!(told.last().unwrap().0.contains("interrupted"));
+        drop(conversation);
+
+        let again = start(&fixture, []);
+        let history: Vec<_> = again.history().iter().filter_map(result_of).collect();
+        assert_eq!(history, told);
+    }
+
+    #[tokio::test]
+    async fn the_exit_of_a_background_command_is_told_while_other_tools_run() {
+        let fixture = Fixture::new();
+        let mut both = background("exit 3");
+        both.tool_calls.extend(calls("shell", WAIT).tool_calls);
+        let mut conversation = start(&fixture, [both, says("seen"), says("done")]);
+        conversation.send("go");
+        loop {
+            if let Update::Progress(Event::CommandsRunning(commands)) =
+                next(&mut conversation).await
+                && let Some(ending) = commands[0].ending
+            {
+                assert_eq!(ending, Ending::Exited(Exit::Code(3)));
+                break;
+            }
+        }
+        conversation.cancel();
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
+        assert_eq!(wait_for_command(&mut conversation).await, "[exit code 3]");
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Finished, &[]));
+    }
+
+    #[tokio::test]
     async fn commands_lost_with_the_server_are_reported_once() {
         let fixture = Fixture::new();
         let mut conversation = start(&fixture, [background("sleep 60"), says("started")]);
@@ -598,7 +702,7 @@ mod tests {
         let text = |text: &str| Event::Delta(Delta::Text(text.into()));
         assert!(matches!(
             again.history(),
-            [prompt, nothing, Event::ToolStarted { .. }, Event::ToolFinished(output), answer]
+            [prompt, nothing, Event::ToolStarted { .. }, Event::ToolFinished { output, .. }, answer]
                 if *prompt == Event::UserMessage("go".into())
                     && *nothing == text("")
                     && output.content.starts_with("hi")
@@ -618,7 +722,7 @@ mod tests {
 
     async fn tool_output(conversation: &mut Conversation) -> ToolOutput {
         loop {
-            if let Update::Progress(Event::ToolFinished(output)) = next(conversation).await {
+            if let Update::Progress(Event::ToolFinished { output, .. }) = next(conversation).await {
                 return output;
             }
         }
@@ -697,12 +801,14 @@ mod tests {
     fn reports_name_their_task_and_the_system_prompt_is_hidden() {
         let report = Message::Report {
             session: 7,
+            description: "look".into(),
             content: "Task: look\n\nfound".into(),
+            problem: Some("cut off".into()),
         };
         let expected = Event::SubagentFinished {
             session: 7,
             description: "look".into(),
-            problem: None,
+            problem: Some("cut off".into()),
         };
         assert_eq!(events_of(&report), [expected]);
         assert_eq!(events_of(&Message::system("hidden")), []);

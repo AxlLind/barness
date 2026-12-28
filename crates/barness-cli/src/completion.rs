@@ -285,6 +285,7 @@ mod tests {
                 number,
                 script: script.into(),
                 is_awaited,
+                ending: None,
             },
         );
         assert_eq!(

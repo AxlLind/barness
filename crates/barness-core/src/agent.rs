@@ -1,10 +1,11 @@
 use std::io;
-use std::time::Duration;
+use std::pin::pin;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
-use futures_util::stream::FuturesOrdered;
+use futures_util::stream::FuturesUnordered;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 
@@ -14,12 +15,12 @@ use crate::mode::{Incoming, Mode, NeedsInput, Prompt};
 use crate::model::{Delta, Message, Model, ModelError, Request, ToolCall, ToolSpec, Turn};
 use crate::session::{Session, SessionError};
 use crate::skills::SkillFinder;
-use crate::subagent::{Finished, Subagents};
+use crate::subagent::{Finished, STOPPED, Subagents};
 use crate::tools::question::{self, Asker, Question};
 use crate::tools::shell::{command_result, still_running, wait_in_foreground};
 use crate::tools::subagent::Kind;
 use crate::tools::{
-    self, Call, Started, ToolOutput, Tools, failure, stop_command, subagent, success,
+    self, Call, Ending, Started, ToolOutput, Tools, failure, stop_command, subagent, success,
 };
 
 const ASSUMED_WINDOW: u32 = 128_000;
@@ -40,11 +41,9 @@ const CUT_OFF: &str = "length";
 const MAX_CUT_OFF_ANSWERS: usize = 3;
 const CONTINUE_CUT_OFF: &str = "Your last answer was cut off by the output limit. \
                                 Continue exactly where it stopped, without repeating anything.";
-const INTERRUPTED: &str = "error: interrupted before this tool finished; its effects are unknown";
+const INTERRUPTED: &str = "interrupted before this tool finished; its effects are unknown";
 const UNFINISHED_ANSWER: &str = "[interrupted before this answer was finished]";
 const LOST: &str = "[killed, because the barness server stopped while it was running]";
-const NO_REPORT: &str = "The work was stopped before this report was delivered. \
-                         Any changes the subagent made are still there.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextUsage {
@@ -71,10 +70,16 @@ pub enum Event {
         delay: Duration,
     },
     ToolStarted {
+        id: String,
         name: String,
         arguments: String,
+        at: Option<SystemTime>,
     },
-    ToolFinished(ToolOutput),
+    ToolFinished {
+        id: String,
+        output: ToolOutput,
+        background_command: Option<u64>,
+    },
     CommandsRunning(Vec<BackgroundCommand>),
     CommandEnded {
         command: u64,
@@ -296,10 +301,8 @@ impl<M: Model> Agent<M> {
                 messages,
                 tools: self.tool_specs(),
             };
-            let turn = respond(&self.model, &request, &mut on_event, |on_event, delta| {
-                on_event(Event::Delta(delta));
-            })
-            .await?;
+            let mut turn = self.respond_to(&request, &mut on_event).await?;
+            make_ids_unique(&mut turn.tool_calls);
 
             let tokens = turn.prompt_tokens + turn.completion_tokens;
             self.measurement = Some(Measurement {
@@ -325,8 +328,7 @@ impl<M: Model> Agent<M> {
                 continue;
             }
             empty_answers = 0;
-            self.session
-                .append(message_with_parseable_arguments(&turn))?;
+            self.session.append(turn.to_message())?;
             if let Some(measurement) = &mut self.measurement {
                 measurement.messages = self.session.messages().len();
             }
@@ -343,11 +345,13 @@ impl<M: Model> Agent<M> {
             let max_output_bytes = self.max_output_bytes(turn.tool_calls.len());
             for call in &turn.tool_calls {
                 on_event(Event::ToolStarted {
+                    id: call.id.clone(),
                     name: call.function.name.clone(),
                     arguments: call.function.unvalidated_arguments.clone(),
+                    at: Some(SystemTime::now()),
                 });
             }
-            let mut running = FuturesOrdered::new();
+            let mut running = FuturesUnordered::new();
             let tools = self.allowed_tools();
             for call in &turn.tool_calls {
                 let parsed = Call::parse(&call.function, tools.access(), self.is_subagent);
@@ -371,7 +375,7 @@ impl<M: Model> Agent<M> {
                     },
                     Err(error) => Step::Done(failure(error), None),
                 };
-                running.push_back(async move {
+                running.push(async move {
                     match step {
                         Step::Done(output, background) => (call, output, background, None),
                         Step::Foreground(command) => {
@@ -389,16 +393,57 @@ impl<M: Model> Agent<M> {
                     }
                 });
             }
-            while let Some((call, output, background_command, command)) = running.next().await {
+            loop {
+                let (call, output, background_command, command) = tokio::select! {
+                    biased;
+                    finished = running.next() => match finished {
+                        Some(finished) => finished,
+                        None => break,
+                    },
+                    () = self.commands.next_exit() => {
+                        on_event(self.commands_running());
+                        continue;
+                    }
+                };
                 if let Some(command) = command {
                     self.keep_running(command, true, &mut on_event);
                 }
                 self.session.append(Message::Tool {
                     tool_call_id: call.id.clone(),
                     content: output.content.clone(),
+                    ending: output.ending,
                     background_command,
                 })?;
-                on_event(Event::ToolFinished(output));
+                on_event(Event::ToolFinished {
+                    id: call.id.clone(),
+                    output,
+                    background_command,
+                });
+            }
+        }
+    }
+
+    async fn respond_to(
+        &mut self,
+        request: &Request,
+        on_event: &mut (impl FnMut(Event) + Send),
+    ) -> Result<Turn, ModelError> {
+        let on_event = Mutex::new(on_event);
+        let tell = |event| (on_event.lock().unwrap_or_else(PoisonError::into_inner))(event);
+        let mut tell_progress = tell;
+        let mut responding = pin!(respond(
+            &self.model,
+            request,
+            &mut tell_progress,
+            |tell, delta| tell(Event::Delta(delta)),
+        ));
+        loop {
+            tokio::select! {
+                biased;
+                turn = &mut responding => return turn,
+                () = self.commands.next_exit() => {
+                    tell(Event::CommandsRunning(self.commands.listed()));
+                }
             }
         }
     }
@@ -427,17 +472,33 @@ impl<M: Model> Agent<M> {
         })
     }
 
-    pub async fn stop_work(&mut self) -> Result<(), SessionError> {
-        self.subagents.stop().await;
-        self.answer_interrupted_calls()
+    pub async fn stop_work(
+        &mut self,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        let stopped = self.subagents.stop().await;
+        self.answer_interrupted_calls(on_event)?;
+        for finished in stopped {
+            self.receive_report(finished, on_event)?;
+        }
+        Ok(())
     }
 
     pub fn recover(&mut self) -> Result<(), SessionError> {
-        self.answer_interrupted_calls()?;
+        self.answer_interrupted_calls(&mut |_| {})?;
+        for (session, description) in self.session.unreported_children()? {
+            let lost = Finished {
+                session,
+                description,
+                result: Err(STOPPED.into()),
+            };
+            self.receive_report(lost, &mut |_| {})?;
+        }
         for command in self.session.unended_commands() {
             self.session.append(Message::CommandEnded {
                 command,
                 content: LOST.into(),
+                ending: Ending::Failed,
             })?;
         }
         Ok(())
@@ -485,6 +546,7 @@ impl<M: Model> Agent<M> {
         self.session.append(Message::CommandEnded {
             command: number,
             content: output.content.clone(),
+            ending: output.ending,
         })?;
         on_event(self.commands_running());
         on_event(Event::CommandEnded {
@@ -494,10 +556,18 @@ impl<M: Model> Agent<M> {
         Ok(())
     }
 
-    fn answer_interrupted_calls(&mut self) -> Result<(), SessionError> {
+    fn answer_interrupted_calls(
+        &mut self,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
         for call in self.session.unanswered_tool_calls() {
-            self.session
-                .append(Message::tool_result(&call, INTERRUPTED))?;
+            let output = failure(INTERRUPTED);
+            self.session.append(Message::tool_result(&call, &output))?;
+            on_event(Event::ToolFinished {
+                id: call.id,
+                output,
+                background_command: None,
+            });
         }
         Ok(())
     }
@@ -545,7 +615,9 @@ impl<M: Model> Agent<M> {
             Mode::Plan => Kind::Explore,
             Mode::Build => kind,
         };
-        let session = self.session.create_child(self.tools.project())?;
+        let session = self
+            .session
+            .create_child(self.tools.project(), &description)?;
         let id = session.id();
         let tools = match kind {
             Kind::Explore => self.tools.read_only(),
@@ -652,7 +724,9 @@ impl<M: Model> Agent<M> {
         let content = compaction::shorten(&outcome, self.max_output_bytes(1));
         self.session.append(Message::Report {
             session,
+            description: description.clone(),
             content: format!("Task: {description}\n\n{content}"),
+            problem: result.as_ref().err().cloned(),
         })?;
         on_event(Event::SubagentFinished {
             session,
@@ -743,13 +817,7 @@ impl<M: Model> Agent<M> {
             }
             self.session.append(Message::system(prompt))?;
         }
-        self.answer_interrupted_calls()?;
-        for session in self.session.unreported_children()? {
-            self.session.append(Message::Report {
-                session,
-                content: NO_REPORT.into(),
-            })?;
-        }
+        self.answer_interrupted_calls(&mut |_| {})?;
         Ok(())
     }
 }
@@ -827,17 +895,17 @@ async fn respond<M: Model, F: FnMut(Event) + Send>(
     }
 }
 
-fn message_with_parseable_arguments(turn: &Turn) -> Message {
-    let mut message = turn.to_message();
-    if let Message::Assistant { tool_calls, .. } = &mut message {
-        for ToolCall { function, .. } in tool_calls {
-            if serde_json::from_str::<Map<String, Value>>(&function.unvalidated_arguments).is_err()
-            {
-                function.unvalidated_arguments = "{}".into();
-            }
+fn make_ids_unique(calls: &mut [ToolCall]) {
+    for index in 0..calls.len() {
+        let id = &calls[index].id;
+        if !id.is_empty() && calls[..index].iter().all(|earlier| earlier.id != *id) {
+            continue;
         }
+        let unused = (0..)
+            .map(|number| format!("call_{number}"))
+            .find(|id| calls.iter().all(|call| call.id != *id));
+        calls[index].id = unused.unwrap_or_default();
     }
-    message
 }
 
 #[cfg(test)]
@@ -1207,7 +1275,7 @@ pub(crate) mod tests {
         let (sender, mut messages) = unbounded_channel();
         let mut later = Some(needs_input(4));
         let follow = |event| {
-            if matches!(event, Event::ToolFinished(_))
+            if matches!(event, Event::ToolFinished { .. })
                 && let Some(later) = later.take()
             {
                 sender.send(Incoming::NeedsInput(later)).unwrap();
@@ -1229,7 +1297,7 @@ pub(crate) mod tests {
         let (sender, mut messages) = unbounded_channel();
         let mut later = Some(planning("only plan"));
         let follow = |event| {
-            if matches!(event, Event::ToolFinished(_))
+            if matches!(event, Event::ToolFinished { .. })
                 && let Some(prompt) = later.take()
             {
                 sender.send(Incoming::Prompt(prompt)).unwrap();
@@ -1257,7 +1325,7 @@ pub(crate) mod tests {
         agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         assert!(matches!(
             model.last_history().as_slice(),
-            [.., Message::Tool { content: started, .. }, _, Message::CommandEnded { command: 1, content }]
+            [.., Message::Tool { content: started, .. }, _, Message::CommandEnded { command: 1, content, ending: Ending::Exited(Exit::Code(3)) }]
                 if started.contains("background command 1") && content == "found\n[exit code 3]"
         ));
     }
@@ -1294,6 +1362,58 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn parallel_results_are_shown_as_they_finish_and_read_in_the_order_of_the_calls() {
+        let fixture = Fixture::new();
+        let call = |id: &str, turn: Turn| ToolCall {
+            id: id.into(),
+            ..turn.tool_calls[0].clone()
+        };
+        let model = ScriptedModel::new([
+            Turn {
+                tool_calls: vec![
+                    call("slow", shell("sleep 1")),
+                    call("fast", shell("true")),
+                    call("server", background("sleep 30")),
+                ],
+                ..says("")
+            },
+            says("done"),
+        ]);
+        let mut finished = Vec::new();
+        fixture
+            .agent(model)
+            .send(
+                "go",
+                |event| {
+                    if let Event::ToolFinished {
+                        id,
+                        background_command,
+                        ..
+                    } = event
+                    {
+                        finished.push((id, background_command.is_some()));
+                    }
+                },
+                &mut no_messages(),
+            )
+            .await
+            .unwrap();
+        let slow = finished.pop();
+        assert_eq!(slow, Some(("slow".into(), false)));
+        finished.sort();
+        assert_eq!(finished, [("fast".into(), false), ("server".into(), true)]);
+        let read: Vec<String> = model
+            .last_history()
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Tool { tool_call_id, .. } => Some(tool_call_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read, ["slow", "fast", "server"]);
+    }
+
+    #[tokio::test]
     async fn the_agent_can_stop_a_background_command() {
         let fixture = Fixture::new();
         let stop = |number| calls("stop_command", &format!(r#"{{"command":{number}}}"#));
@@ -1311,6 +1431,7 @@ pub(crate) mod tests {
         let ended = Message::CommandEnded {
             command: 1,
             content: "output\n[stopped on request]".into(),
+            ending: Ending::Exited(Exit::Stopped),
         };
         assert!(history.contains(&ended), "{history:?}");
         assert!(history.iter().any(|message| matches!(message,
@@ -1345,10 +1466,14 @@ pub(crate) mod tests {
             [
                 Event::ContextUsed(_),
                 Event::ToolStarted { .. },
-                Event::ToolFinished(ToolOutput {
-                    is_error: false,
+                Event::ToolFinished {
+                    output: ToolOutput {
+                        ending: Ending::Exited(Exit::Code(0)),
+                        ..
+                    },
+                    background_command: None,
                     ..
-                }),
+                },
                 Event::ContextUsed(_),
             ]
         ));
@@ -1733,6 +1858,19 @@ pub(crate) mod tests {
         ));
     }
 
+    #[test]
+    fn missing_and_repeated_call_ids_are_replaced() {
+        let mut calls: Vec<ToolCall> = ["", "a", "a", "", "call_0"]
+            .map(|id| ToolCall {
+                id: id.into(),
+                ..shell("true").tool_calls[0].clone()
+            })
+            .into();
+        make_ids_unique(&mut calls);
+        let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids, ["call_1", "a", "call_2", "call_3", "call_0"]);
+    }
+
     #[tokio::test]
     async fn failed_subagents_are_reported() {
         let fixture = Fixture::new();
@@ -1771,7 +1909,7 @@ pub(crate) mod tests {
             .send(
                 "go",
                 |event| {
-                    if matches!(event, Event::ToolFinished(_)) {
+                    if matches!(event, Event::ToolFinished { .. }) {
                         sender.send(Incoming::Prompt("wrong file".into())).unwrap();
                     }
                     if events.contains(&Event::UserMessage("wrong file".into()))
@@ -1799,7 +1937,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unparseable_arguments_are_reported_and_kept_out_of_history() {
+    async fn unparseable_arguments_are_reported() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([calls("shell", r#"{"command":"#), says("sorry")]);
         fixture
@@ -1809,15 +1947,9 @@ pub(crate) mod tests {
             .unwrap();
 
         let history = model.history(1);
-        let [
-            ..,
-            Message::Assistant { tool_calls, .. },
-            Message::Tool { content, .. },
-        ] = history.as_slice()
-        else {
+        let [.., Message::Tool { content, .. }] = history.as_slice() else {
             panic!("unexpected history {history:?}");
         };
-        assert_eq!(tool_calls[0].function.unvalidated_arguments, "{}");
         assert!(content.contains("invalid arguments"));
     }
 
@@ -1849,7 +1981,7 @@ pub(crate) mod tests {
         let [.., Message::Tool { content, .. }, Message::User { .. }] = history.as_slice() else {
             panic!("unexpected history {history:?}");
         };
-        assert_eq!(content, INTERRUPTED);
+        assert_eq!(*content, failure(INTERRUPTED).content);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!fixture.tools.project().join("late.txt").exists());
     }

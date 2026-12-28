@@ -96,7 +96,7 @@ pub fn command_result(command: &RunningCommand, exit: &io::Result<Exit>) -> Tool
     };
     ToolOutput {
         content: with_status(command.shown_output(), &status),
-        is_error: !matches!(exit, Ok(Exit::Code(0) | Exit::Stopped)),
+        ending: exit.into(),
     }
 }
 
@@ -131,7 +131,7 @@ mod tests {
         )
         .await;
         assert_eq!(output.content, "hi\n[exit code 2]");
-        assert!(output.is_error);
+        assert!(output.ending.is_error());
     }
 
     #[tokio::test]
@@ -144,9 +144,9 @@ mod tests {
         let page = call(&tools, "read", read("/output/1.txt")).await;
         assert!(page.content.starts_with("50000\n50001\n"), "{page:?}");
         let outside = call(&tools, "read", read("/output/../../../../../secret")).await;
-        assert!(outside.is_error, "{outside:?}");
+        assert!(outside.ending.is_error(), "{outside:?}");
         let changed = call(&tools, "edit", edit("/output/1.txt", "", "x")).await;
-        assert!(changed.is_error, "{changed:?}");
+        assert!(changed.ending.is_error(), "{changed:?}");
 
         let arguments = json!({ "command": "echo short", "background": false });
         call(&tools, "shell", arguments).await;

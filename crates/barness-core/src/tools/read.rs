@@ -91,7 +91,10 @@ mod tests {
         let shown = call(&tools, "read", read("SKILL.md")).await;
         assert_eq!(shown.content, "instructions");
         for file in ["leak", "../../../secret"] {
-            assert!(call(&tools, "read", read(file)).await.is_error, "{file}");
+            assert!(
+                call(&tools, "read", read(file)).await.ending.is_error(),
+                "{file}"
+            );
         }
 
         let folder = skill.display();
@@ -99,10 +102,10 @@ mod tests {
         let arguments = json!({ "command": command, "background": false });
         let output = call(&tools, "shell", arguments).await;
         assert!(output.content.starts_with("ran\n"), "{output:?}");
-        assert!(output.is_error && !source.join("new").exists());
+        assert!(output.ending.is_error() && !source.join("new").exists());
         let path = skill.join("SKILL.md").display().to_string();
         let changed = call(&tools, "edit", edit(&path, "instructions", "x")).await;
-        assert!(changed.is_error, "{changed:?}");
+        assert!(changed.ending.is_error(), "{changed:?}");
     }
 
     #[tokio::test]
@@ -115,7 +118,7 @@ mod tests {
         loop {
             let arguments = json!({ "path": "long.txt", "start_line": start_line });
             let page = call(&tools, "read", arguments).await;
-            assert!(!page.is_error, "{page:?}");
+            assert!(!page.ending.is_error(), "{page:?}");
             let Some((body, footer)) = page.content.rsplit_once("[lines ") else {
                 collected.push_str(&page.content);
                 break;

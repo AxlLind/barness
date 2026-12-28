@@ -9,6 +9,7 @@ mod spinner;
 mod status;
 mod subagents;
 mod table;
+mod tool_call;
 mod transcript;
 mod tui;
 

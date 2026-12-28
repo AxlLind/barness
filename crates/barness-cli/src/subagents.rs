@@ -33,7 +33,7 @@ impl Subagents {
 
     pub fn show(&mut self, session: i64, event: &Event) {
         if let Some(subagent) = self.find(session) {
-            subagent.page.print(subagent.transcript.render(event));
+            subagent.page.show(&mut subagent.transcript, event);
         }
     }
 
@@ -91,6 +91,7 @@ impl Subagents {
 impl Subagent {
     fn finish(&mut self, problem: Option<&str>) {
         self.is_working = false;
+        self.page.stop_calls();
         self.page.print(self.transcript.finish());
         if let Some(problem) = problem {
             let problem = format!("{}\n", printable(problem));

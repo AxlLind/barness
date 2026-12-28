@@ -1,12 +1,13 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::config::ModelConfig;
 use crate::mode::{Mode, NeedsInput};
 use crate::session::Outcome;
 use crate::sse::SseDecoder;
+use crate::tools::{Ending, ToolOutput};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -31,16 +32,20 @@ pub enum Message {
     Tool {
         tool_call_id: String,
         content: String,
+        ending: Ending,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         background_command: Option<u64>,
     },
     Report {
         session: i64,
+        description: String,
         content: String,
+        problem: Option<String>,
     },
     CommandEnded {
         command: u64,
         content: String,
+        ending: Ending,
     },
     ModeChanged {
         mode: Mode,
@@ -65,10 +70,11 @@ impl Message {
         }
     }
 
-    pub fn tool_result(call: &ToolCall, content: impl Into<String>) -> Self {
+    pub fn tool_result(call: &ToolCall, output: &ToolOutput) -> Self {
         Self::Tool {
             tool_call_id: call.id.clone(),
-            content: content.into(),
+            content: output.content.clone(),
+            ending: output.ending,
             background_command: None,
         }
     }
@@ -221,7 +227,9 @@ impl ModelClient {
 
 fn wire_message(message: &Message) -> Value {
     match message {
-        Message::Report { session, content } => json!(Message::user(format!(
+        Message::Report {
+            session, content, ..
+        } => json!(Message::user(format!(
             "Report from subagent {session}, not written by the user:\n\n{content}"
         ))),
         Message::SessionNeedsInput(NeedsInput {
@@ -240,7 +248,9 @@ fn wire_message(message: &Message) -> Value {
                 project.display()
             )))
         }
-        Message::CommandEnded { command, content } => json!(Message::user(format!(
+        Message::CommandEnded {
+            command, content, ..
+        } => json!(Message::user(format!(
             "Background command {command} ended. This was not written by the user:\n\n{content}"
         ))),
         Message::ModeChanged { mode } => json!(Message::user(mode.note())),
@@ -260,8 +270,26 @@ fn wire_message(message: &Message) -> Value {
             content,
             ..
         } => json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content }),
+        Message::Assistant {
+            content,
+            reasoning,
+            tool_calls,
+        } => json!(Message::Assistant {
+            content: content.clone(),
+            reasoning: reasoning.clone(),
+            tool_calls: tool_calls.iter().map(with_parseable_arguments).collect(),
+        }),
         message => json!(message),
     }
+}
+
+fn with_parseable_arguments(call: &ToolCall) -> ToolCall {
+    let mut call = call.clone();
+    let arguments = &mut call.function.unvalidated_arguments;
+    if serde_json::from_str::<Map<String, Value>>(arguments).is_err() {
+        *arguments = "{}".into();
+    }
+    call
 }
 
 impl Model for ModelClient {
@@ -496,7 +524,9 @@ mod tests {
     fn subagent_reports_are_sent_as_labelled_user_messages() {
         let report = Message::Report {
             session: 7,
+            description: "look".into(),
             content: "found it".into(),
+            problem: None,
         };
         let sent = wire_message(&report);
         assert_eq!(sent["role"], "user");
@@ -505,6 +535,26 @@ mod tests {
 
         let stored = serde_json::to_string(&report).unwrap();
         assert_eq!(serde_json::from_str::<Message>(&stored).unwrap(), report);
+    }
+
+    #[test]
+    fn unparseable_arguments_are_replaced_only_when_sent() {
+        for (arguments, expected) in [(r#"{"command":"#, "{}"), (r#"{"a":1}"#, r#"{"a":1}"#)] {
+            let turn = Turn {
+                tool_calls: vec![ToolCall {
+                    id: "a".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "shell".into(),
+                        unvalidated_arguments: arguments.into(),
+                    },
+                }],
+                ..Turn::default()
+            };
+            let sent = wire_message(&turn.to_message());
+            assert_eq!(sent["role"], "assistant");
+            assert_eq!(sent["tool_calls"][0]["function"]["arguments"], expected);
+        }
     }
 
     #[test]

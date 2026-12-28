@@ -36,6 +36,8 @@ mod tests {
     fn the_last_answer_starts_again_after_a_tool_call_retry_or_prompt() {
         let text = |text: &str| Event::Delta(Delta::Text(text.into()));
         let call = || Event::ToolStarted {
+            id: "a".into(),
+            at: None,
             name: "shell".into(),
             arguments: "{}".into(),
         };

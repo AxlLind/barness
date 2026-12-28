@@ -488,7 +488,7 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     fixture.allowed_words.add_permits(1);
     while !matches!(
         next(&mut conversation).await,
-        Update::Progress(Event::ToolFinished(_))
+        Update::Progress(Event::ToolFinished { .. })
     ) {}
     conversation.cancel().await.unwrap();
     read_to_stop(&mut conversation).await;
@@ -717,7 +717,7 @@ async fn an_earlier_orchestrator_is_not_reported() {
 
 async fn tool_output(conversation: &mut Conversation) -> ToolOutput {
     loop {
-        if let Update::Progress(Event::ToolFinished(output)) = next(conversation).await {
+        if let Update::Progress(Event::ToolFinished { output, .. }) = next(conversation).await {
             return output;
         }
     }

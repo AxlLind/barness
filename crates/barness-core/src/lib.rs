@@ -16,7 +16,7 @@ mod subagent;
 mod tools;
 
 pub use agent::{ContextUsage, Event};
-pub use commands::BackgroundCommand;
+pub use commands::{BackgroundCommand, Exit};
 pub use conversation::{Conversation, Update};
 pub use harness::{Harness, HarnessError, all_sessions, project_of};
 pub use mode::{Mode, NeedsInput, Prompt};
@@ -24,5 +24,5 @@ pub use model::Delta;
 pub use sandbox::{SOCKET, ServerAccess};
 pub use session::{Outcome, SessionSummary};
 pub use skills::{FoundSkills, Skill};
-pub use tools::ToolOutput;
 pub use tools::question::{Choice, Question};
+pub use tools::{Ending, ToolOutput};

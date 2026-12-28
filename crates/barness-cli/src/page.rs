@@ -1,3 +1,6 @@
+use std::time::SystemTime;
+
+use barness_server::{Ending, Event};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
@@ -8,9 +11,11 @@ use ratatui::widgets::{
 
 use crate::markdown::Markdown;
 use crate::table::{self, is_table_row};
-use crate::transcript::{Piece, Tone, style};
+use crate::tool_call::ToolCall;
+use crate::transcript::{Piece, Tone, Transcript, style};
 
-const TAB: &str = "    ";
+pub const TAB: &str = "    ";
+const MAX_REPLAYED_EVENTS: usize = 100;
 pub const BANNER: [(&str, u8); 2] = [
     ("█▄▄ ▄▀█ █▀█ █▄ █ █▀▀ █▀ █▀", 45),
     ("█▄█ █▀█ █▀▄ █ ▀█ ██▄ ▄█ ▄█", 63),
@@ -19,6 +24,7 @@ pub const BANNER: [(&str, u8); 2] = [
 enum Entry {
     Line(Line<'static>),
     Table(String),
+    Call(ToolCall),
 }
 
 impl Entry {
@@ -26,6 +32,7 @@ impl Entry {
         let text = match self {
             Self::Line(line) => line.clone().into(),
             Self::Table(source) => table::render(source, width),
+            Self::Call(call) => call.text(width, SystemTime::now()),
         };
         Paragraph::new(text).wrap(Wrap { trim: false })
     }
@@ -39,6 +46,7 @@ impl Entry {
 pub struct Page {
     entries: Vec<Entry>,
     heights: Vec<usize>,
+    changing_calls: Vec<usize>,
     unfinished: Line<'static>,
     markdown: Markdown,
     width: u16,
@@ -58,6 +66,82 @@ impl Page {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    pub fn show(&mut self, transcript: &mut Transcript, event: &Event) {
+        self.print(transcript.render(event));
+        match event {
+            Event::ToolStarted {
+                id,
+                name,
+                arguments,
+                at,
+            } => {
+                self.markdown.leave_code();
+                self.changing_calls.push(self.entries.len());
+                let call = ToolCall::new(id, name, arguments, *at);
+                self.entries.push(Entry::Call(call));
+            }
+            Event::ToolFinished {
+                id,
+                output,
+                background_command,
+            } => {
+                let call = self
+                    .changing_calls()
+                    .find(|call| call.is_running() && call.id == *id);
+                if let Some(call) = call {
+                    call.finish(output, *background_command);
+                }
+            }
+            Event::CommandsRunning(commands) => {
+                for command in commands {
+                    if let Some(ending) = command.ending {
+                        self.end_background_call(command.number, ending);
+                    }
+                }
+            }
+            Event::CommandEnded { command, output } => {
+                self.end_background_call(*command, output.ending);
+            }
+            _ => {}
+        }
+    }
+
+    fn end_background_call(&mut self, number: u64, ending: Ending) {
+        self.changing_calls()
+            .filter(|call| call.is_background_command(number))
+            .for_each(|call| call.end_in_background(ending));
+    }
+
+    pub fn replay(&mut self, events: &[Event]) {
+        let hidden = events.len().saturating_sub(MAX_REPLAYED_EVENTS);
+        if hidden > 0 {
+            let note = "earlier messages are not shown\n";
+            self.print(vec![Piece::new(Tone::Output, note)]);
+        }
+        let mut transcript = Transcript::new();
+        for event in &events[hidden..] {
+            self.show(&mut transcript, event);
+        }
+        self.print(transcript.finish());
+    }
+
+    pub fn stop_calls(&mut self) {
+        self.changing_calls().for_each(ToolCall::stop);
+    }
+
+    pub fn has_changing_calls(&self) -> bool {
+        !self.changing_calls.is_empty()
+    }
+
+    fn changing_calls(&mut self) -> impl Iterator<Item = &mut ToolCall> {
+        let oldest = self.changing_calls.first().copied();
+        let entries = &mut self.entries[oldest.unwrap_or_default()..];
+        entries.iter_mut().filter_map(|entry| match entry {
+            Entry::Call(call) if call.can_change() => Some(call),
+            _ => None,
+        })
     }
 
     pub fn print(&mut self, pieces: Vec<Piece>) {
@@ -140,6 +224,23 @@ impl Page {
             self.scrolled_to = first_shown.map(|entry| self.heights[..entry].iter().sum());
         }
         self.measure_new_entries();
+        self.measure_changing_calls();
+    }
+
+    fn measure_changing_calls(&mut self) {
+        for &index in &self.changing_calls {
+            let height = self.entries[index].height(self.width);
+            let earlier = std::mem::replace(&mut self.heights[index], height);
+            if let Some(top) = &mut self.scrolled_to
+                && height != earlier
+                && self.heights[..index].iter().sum::<usize>() + earlier <= *top
+            {
+                *top = *top - earlier + height;
+            }
+        }
+        let entries = &self.entries;
+        self.changing_calls
+            .retain(|&index| matches!(&entries[index], Entry::Call(call) if call.can_change()));
     }
 
     fn measure_new_entries(&mut self) {
@@ -219,6 +320,8 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    use barness_server::{BackgroundCommand, Exit, ToolOutput};
 
     fn print(page: &mut Page, text: &str) {
         page.print(vec![Piece::new(Tone::Answer, text)]);
@@ -337,6 +440,122 @@ mod tests {
             shown(&mut page, 20, 4),
             ["```", "note", "- one two", "- three"]
         );
+    }
+
+    fn started(id: &str) -> Event {
+        Event::ToolStarted {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: format!(r#"{{"command":"{id}"}}"#),
+            at: None,
+        }
+    }
+
+    fn finished(id: &str, content: &str, background_command: Option<u64>) -> Event {
+        Event::ToolFinished {
+            id: id.into(),
+            output: ToolOutput {
+                content: content.into(),
+                ending: Ending::Succeeded,
+            },
+            background_command,
+        }
+    }
+
+    #[test]
+    fn results_appear_under_their_own_call() {
+        let mut page = Page::default();
+        let mut transcript = Transcript::new();
+        for event in [started("a"), started("b"), finished("b", "2", None)] {
+            page.show(&mut transcript, &event);
+        }
+        assert_eq!(shown(&mut page, 20, 4), ["● $ a", "", "● $ b", "  2"]);
+        page.show(&mut transcript, &finished("a", "1", None));
+        let rows = ["● $ a", "  1", "", "● $ b", "  2"];
+        assert_eq!(shown(&mut page, 20, 5), rows);
+        assert!(!page.has_changing_calls());
+    }
+
+    #[test]
+    fn an_ended_background_command_updates_its_call_and_is_shown_at_the_end() {
+        let mut page = Page::default();
+        let output = "[running as background command 3]";
+        page.replay(&[started("a"), finished("a", output, Some(3))]);
+        assert_eq!(shown(&mut page, 30, 1), ["● $ a             background 3"]);
+        page.replay(&[Event::CommandEnded {
+            command: 3,
+            output: ToolOutput {
+                content: "bye".into(),
+                ending: Ending::Succeeded,
+            },
+        }]);
+        assert_eq!(
+            shown(&mut page, 30, 3),
+            [
+                "● $ a     background 3 · ended",
+                "● background command 3 ended",
+                "  bye"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_background_call_ends_before_its_output_is_shown() {
+        let mut page = Page::default();
+        let output = "[running as background command 3]";
+        page.replay(&[
+            started("a"),
+            finished("a", output, Some(3)),
+            Event::CommandsRunning(vec![BackgroundCommand {
+                number: 3,
+                script: "a".into(),
+                is_awaited: false,
+                ending: Some(Ending::Exited(Exit::Code(1))),
+            }]),
+        ]);
+        let row = "✗ $ a    background 3 · exit code 1";
+        assert_eq!(shown(&mut page, 35, 2), [row, ""]);
+    }
+
+    #[test]
+    fn calls_without_a_result_can_be_stopped() {
+        let mut page = Page::default();
+        page.replay(&[started("a")]);
+        page.stop_calls();
+        assert_eq!(shown(&mut page, 20, 1), ["● $ a        stopped"]);
+    }
+
+    #[test]
+    fn a_call_that_grows_above_the_view_does_not_move_it() {
+        let mut page = Page::default();
+        page.replay(&[started("a")]);
+        for number in 1..=9 {
+            print(&mut page, &format!("line {number}\n"));
+        }
+        shown(&mut page, 20, 2);
+        page.scroll(-3);
+        assert_eq!(shown(&mut page, 20, 2), ["line 5", "line 6"]);
+        page.replay(&[finished("a", "1\n2\n3", None)]);
+        assert_eq!(shown(&mut page, 20, 2), ["line 5", "line 6"]);
+    }
+
+    #[test]
+    fn a_long_conversation_is_shown_again_without_its_oldest_events() {
+        let events: Vec<Event> = (0..=MAX_REPLAYED_EVENTS)
+            .map(|number| Event::UserMessage(format!("prompt {number}")))
+            .collect();
+        let first_rows = |events: &[Event]| {
+            let mut page = Page::default();
+            page.replay(events);
+            shown(&mut page, 40, 2);
+            page.scroll(isize::MIN);
+            shown(&mut page, 40, 2)
+        };
+        assert_eq!(
+            first_rows(&events),
+            ["earlier messages are not shown", "> prompt 1"]
+        );
+        assert_eq!(first_rows(&events[1..])[0], "> prompt 1");
     }
 
     #[test]

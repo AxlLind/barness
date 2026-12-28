@@ -12,7 +12,7 @@ use crate::mode::Mode;
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -107,8 +107,13 @@ impl Session {
         )?)
     }
 
-    pub fn create_child(&self, project: &Path) -> Result<Self, SessionError> {
-        Self::create(&self.path, project, Some(self.id))
+    pub fn create_child(&self, project: &Path, description: &str) -> Result<Self, SessionError> {
+        let child = Self::create(&self.path, project, Some(self.id))?;
+        child.database.execute(
+            "UPDATE sessions SET description = ?2 WHERE id = ?1",
+            params![child.id, description],
+        )?;
+        Ok(child)
     }
 
     pub fn list(path: &Path, project: Option<&Path>) -> Result<Vec<SessionSummary>, SessionError> {
@@ -254,7 +259,9 @@ impl Session {
 
     pub fn context(&self) -> Vec<Message> {
         let Some(Summary { text, first_kept }) = &self.summary else {
-            return self.messages.clone();
+            let mut context = self.messages.clone();
+            order_results_like_their_calls(&mut context);
+            return context;
         };
         let (summarized, kept) = self.messages.split_at(*first_kept);
         let (last_prompt, kept) = match kept {
@@ -281,6 +288,7 @@ impl Session {
             context.push(Message::ModeChanged { mode });
         }
         context.extend_from_slice(kept);
+        order_results_like_their_calls(&mut context);
         context
     }
 
@@ -315,13 +323,13 @@ impl Session {
         Ok(prompts)
     }
 
-    pub fn unreported_children(&self) -> Result<Vec<i64>, SessionError> {
+    pub fn unreported_children(&self) -> Result<Vec<(i64, String)>, SessionError> {
         let mut children = self
             .database
-            .prepare("SELECT id FROM sessions WHERE parent_id = ?1 ORDER BY id")?
-            .query_map([self.id], |row| row.get(0))?
-            .collect::<Result<Vec<i64>, _>>()?;
-        children.retain(|child| {
+            .prepare("SELECT id, description FROM sessions WHERE parent_id = ?1 ORDER BY id")?
+            .query_map([self.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<(i64, String)>, _>>()?;
+        children.retain(|(child, _)| {
             !self.messages.iter().any(
                 |message| matches!(message, Message::Report { session, .. } if session == child),
             )
@@ -360,6 +368,24 @@ impl Session {
             }
         }
         Vec::new()
+    }
+}
+
+fn order_results_like_their_calls(messages: &mut [Message]) {
+    let mut rest = messages;
+    while let Some((message, after)) = rest.split_first_mut() {
+        if let Message::Assistant { tool_calls, .. } = message {
+            let results = after
+                .iter()
+                .take_while(|message| matches!(message, Message::Tool { .. }))
+                .count();
+            after[..results].sort_by_key(|result| {
+                tool_calls.iter().position(|call| {
+                    matches!(result, Message::Tool { tool_call_id, .. } if *tool_call_id == call.id)
+                })
+            });
+        }
+        rest = after;
     }
 }
 
@@ -424,6 +450,7 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::model::FunctionCall;
+    use crate::tools::success;
 
     const PROJECT: &str = "/a";
 
@@ -531,7 +558,7 @@ mod tests {
             Session::project_of(&fixture.database, elsewhere.id()).unwrap(),
             Path::new("/b")
         );
-        let child = elsewhere.create_child(Path::new("/b")).unwrap();
+        let child = elsewhere.create_child(Path::new("/b"), "look").unwrap();
         assert!(matches!(
             Session::project_of(&fixture.database, child.id()),
             Err(SessionError::Unknown(_))
@@ -615,7 +642,7 @@ mod tests {
         let fixture = Fixture::new();
         let mut parent = fixture.create();
         parent.append(Message::user("from me")).unwrap();
-        let mut child = parent.create_child(Path::new(PROJECT)).unwrap();
+        let mut child = parent.create_child(Path::new(PROJECT), "look").unwrap();
         std::thread::sleep(Duration::from_millis(5));
         child.append(Message::user("from the parent")).unwrap();
         assert_eq!(
@@ -633,7 +660,9 @@ mod tests {
         let mut session = fixture.create();
         let report = |content: &str| Message::Report {
             session: 2,
+            description: "look".into(),
             content: content.into(),
+            problem: None,
         };
         for message in [
             Message::system("system"),
@@ -740,14 +769,14 @@ mod tests {
             })
             .unwrap();
         session
-            .append(Message::tool_result(&calls[0], "done"))
+            .append(Message::tool_result(&calls[0], &success("done".into())))
             .unwrap();
         drop(session);
 
         let mut resumed = fixture.resume().unwrap();
         assert_eq!(resumed.unanswered_tool_calls(), [calls[1].clone()]);
         resumed
-            .append(Message::tool_result(&calls[1], "done"))
+            .append(Message::tool_result(&calls[1], &success("done".into())))
             .unwrap();
         assert!(resumed.unanswered_tool_calls().is_empty());
     }

@@ -1,18 +1,16 @@
-use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use barness_server::{
-    BackgroundCommand, ContextUsage, Delta, Event, FoundSkills, ListedSession, Outcome, ToolOutput,
+    BackgroundCommand, ContextUsage, Delta, Ending, Event, Exit, FoundSkills, ListedSession,
+    Outcome, ToolOutput,
 };
 use ratatui::style::{Color, Style};
 use serde_json::Value;
 
-const SUCCESS: &str = "[exit code 0]";
 const MAX_SHOWN_LINES: usize = 12;
 const MAX_LISTED_SESSIONS: usize = 20;
 const MAX_PROMPT_PREVIEW: usize = 60;
-const MAX_REPLAYED_EVENTS: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tone {
@@ -64,8 +62,6 @@ enum Section {
 pub struct Transcript {
     section: Section,
     held_whitespace: String,
-    running: VecDeque<(Piece, bool)>,
-    are_parallel: bool,
 }
 
 impl Transcript {
@@ -73,8 +69,6 @@ impl Transcript {
         Self {
             section: Section::Start,
             held_whitespace: String::new(),
-            running: VecDeque::new(),
-            are_parallel: false,
         }
     }
 
@@ -84,39 +78,14 @@ impl Transcript {
                 self.stream(Section::Reasoning, Tone::Thinking, text)
             }
             Event::Delta(Delta::Text(text)) => self.stream(Section::Answer, Tone::Answer, text),
-            Event::ToolStarted { name, arguments } => {
-                let call = describe_call(name, arguments);
-                let is_shown = !starts_in_background(name, arguments);
-                self.are_parallel = !self.running.is_empty();
-                self.running
-                    .extend(call.first().cloned().map(|piece| (piece, is_shown)));
-                if !is_shown {
-                    return Vec::new();
-                }
-                let mut pieces = vec![self.enter(Section::Tool)];
-                pieces.extend(call);
-                pieces
-            }
-            Event::ToolFinished(output) => {
-                let mut pieces = Vec::new();
-                if let Some((call, is_shown)) = self.running.pop_front()
-                    && (self.are_parallel || !is_shown)
-                {
-                    pieces.push(self.enter(Section::Tool));
-                    pieces.push(call);
-                }
-                pieces.push(describe_output(output));
-                pieces
-            }
-            Event::ContextUsed(_)
+            Event::ToolStarted { .. } => vec![self.enter(Section::Tool)],
+            Event::ToolFinished { .. }
+            | Event::ContextUsed(_)
             | Event::SubagentStarted { .. }
             | Event::CommandsRunning { .. } => Vec::new(),
             Event::CommandEnded { command, output } => vec![
                 self.enter(Section::Tool),
-                Piece::new(
-                    Tone::Call,
-                    format!("● background command {command} ended\n"),
-                ),
+                Piece::new(Tone::Call, describe_command_end(*command, output.ending)),
                 describe_output(output),
             ],
             Event::SubagentFinished {
@@ -385,33 +354,6 @@ fn describe_age(age: Duration) -> String {
     }
 }
 
-pub fn replay(events: &[Event]) -> Vec<Piece> {
-    let shown = last_events(events, MAX_REPLAYED_EVENTS);
-    let mut transcript = Transcript::new();
-    let mut pieces = Vec::new();
-    if shown.len() < events.len() {
-        let note = "earlier messages are not shown\n";
-        pieces.push(Piece::new(Tone::Output, note));
-    }
-    for event in shown {
-        pieces.extend(transcript.render(event));
-    }
-    pieces.extend(transcript.finish());
-    pieces
-}
-
-fn last_events(events: &[Event], count: usize) -> &[Event] {
-    let is_started = |index: usize| matches!(events[index], Event::ToolStarted { .. });
-    let separates_calls_from_results = |index: usize| {
-        matches!(events[index], Event::ToolFinished(_))
-            || (index > 0 && is_started(index) && is_started(index - 1))
-    };
-    let start = (events.len().saturating_sub(count)..events.len())
-        .find(|&index| !separates_calls_from_results(index))
-        .unwrap_or(events.len());
-    &events[start..]
-}
-
 fn compact(count: u32) -> String {
     let (divisor, unit) = match count {
         0..1_000 => return count.to_string(),
@@ -422,12 +364,7 @@ fn compact(count: u32) -> String {
     format!("{}{unit}", number.trim_end_matches(".0"))
 }
 
-fn starts_in_background(name: &str, arguments: &str) -> bool {
-    let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
-    name == "shell" && parsed["background"] == true
-}
-
-fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
+pub fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
     let field = |key: &str| parsed[key].as_str().map(printable);
     let call = |text: String| Piece::new(Tone::Call, format!("● {text}\n"));
@@ -438,13 +375,12 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
             _ => vec![call(format!("read {path}"))],
         },
         ("stop_command", _, _) => vec![call(format!("stop command {}", parsed["command"]))],
-        ("question", _, _) => {
-            let questions = parsed["questions"].as_array().cloned().unwrap_or_default();
-            let asked = questions
-                .iter()
+        ("question", _, _) if parsed["questions"][0]["question"].is_string() => {
+            let questions = parsed["questions"].as_array().into_iter().flatten();
+            questions
                 .filter_map(|question| question["question"].as_str())
-                .map(|question| format!("asked: {}", printable(question)));
-            asked.map(call).collect()
+                .map(|question| call(format!("asked: {}", printable(question))))
+                .collect()
         }
         ("subagent", _, _) => {
             let [kind, description] =
@@ -473,15 +409,39 @@ fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     }
 }
 
-fn describe_output(output: &ToolOutput) -> Piece {
-    let tone = if output.is_error {
+fn describe_command_end(command: u64, ending: Ending) -> String {
+    let ending = describe_ending(ending)
+        .map(|ending| format!(": {ending}"))
+        .unwrap_or_default();
+    format!("● background command {command} ended{ending}\n")
+}
+
+pub fn describe_ending(ending: Ending) -> Option<String> {
+    match ending {
+        Ending::Exited(Exit::Code(0)) | Ending::Succeeded | Ending::Failed => None,
+        Ending::Exited(Exit::Code(code)) => Some(format!("exit code {code}")),
+        Ending::Exited(Exit::Signal(signal)) => Some(format!("killed by signal {signal}")),
+        Ending::Exited(Exit::Stopped) => Some("stopped".into()),
+    }
+}
+
+pub fn without_last_line(text: &str) -> &str {
+    text.rsplit_once('\n').map_or("", |(before, _)| before)
+}
+
+pub fn describe_output(output: &ToolOutput) -> Piece {
+    let tone = if output.ending.is_error() {
         Tone::Error
     } else {
         Tone::Output
     };
     let content = printable(&output.content);
-    let visible = match content.strip_suffix(SUCCESS).unwrap_or(&content) {
-        "" => "done",
+    let visible = match output.ending {
+        Ending::Exited(_) => without_last_line(&content),
+        Ending::Succeeded | Ending::Failed => &content,
+    };
+    let visible = match visible {
+        "" if describe_ending(output.ending).is_none() => "done",
         visible => visible,
     };
     let indented = shortened(visible)
@@ -539,14 +499,7 @@ mod tests {
             answer("\n\n"),
             answer("Hi"),
             answer(" there\n\n"),
-            Event::ToolStarted {
-                name: "shell".into(),
-                arguments: r#"{"command":"ls"}"#.into(),
-            },
-            Event::ToolFinished(ToolOutput {
-                content: "a.txt\n[exit code 0]".into(),
-                is_error: false,
-            }),
+            Event::UserMessage("more".into()),
             answer("\nDone.\n"),
         ] {
             pieces.extend(transcript.render(&event));
@@ -554,7 +507,7 @@ mod tests {
         pieces.extend(transcript.finish());
         assert_eq!(
             joined(&pieces),
-            "hmm\n\nok\n\nHi there\n\n● $ ls\n  a.txt\n\nDone.\n"
+            "hmm\n\nok\n\nHi there\n\n> more\n\nDone.\n"
         );
     }
 
@@ -570,6 +523,12 @@ mod tests {
             ),
             ("edit", edit, "● edit a.rs\n  - one\n  - two\n  + three\n"),
             ("shell", "{broken", "● shell {broken\n"),
+            ("question", "{broken", "● question {broken\n"),
+            (
+                "question",
+                r#"{"questions":[{"question":"A?"},{"question":"B?"}]}"#,
+                "● asked: A?\n● asked: B?\n",
+            ),
         ] {
             assert_eq!(joined(&describe_call(name, arguments)), expected);
         }
@@ -602,90 +561,6 @@ mod tests {
         assert!(shown.starts_with("1\n"));
         assert!(shown.ends_with("\n100"));
         assert!(shown.contains("88 more lines"));
-    }
-
-    #[test]
-    fn outputs_of_parallel_calls_are_labelled_with_their_call() {
-        let mut transcript = Transcript::new();
-        let start = |command: &str| Event::ToolStarted {
-            name: "shell".into(),
-            arguments: format!(r#"{{"command":"{command}"}}"#),
-        };
-        let finish = |content: &str| {
-            Event::ToolFinished(ToolOutput {
-                content: content.into(),
-                is_error: false,
-            })
-        };
-        let mut show = |events: &[Event]| -> String {
-            events
-                .iter()
-                .flat_map(|event| transcript.render(event))
-                .map(|piece| piece.text)
-                .collect()
-        };
-        assert_eq!(
-            show(&[start("a"), start("b"), finish("1"), finish("2")]),
-            "● $ a\n\n● $ b\n\n● $ a\n  1\n\n● $ b\n  2\n"
-        );
-        assert_eq!(show(&[start("c"), finish("3")]), "\n● $ c\n  3\n");
-    }
-
-    #[test]
-    fn background_commands_are_shown_once_with_their_number() {
-        let mut transcript = Transcript::new();
-        let start = |command: &str| Event::ToolStarted {
-            name: "shell".into(),
-            arguments: format!(r#"{{"command":"{command}","background":true}}"#),
-        };
-        let finish = |content: &str| {
-            Event::ToolFinished(ToolOutput {
-                content: content.into(),
-                is_error: false,
-            })
-        };
-        let shown: String = [start("a"), start("b"), finish("1"), finish("2")]
-            .iter()
-            .flat_map(|event| transcript.render(event))
-            .map(|piece| piece.text)
-            .collect();
-        assert_eq!(shown, "● $ a\n  1\n\n● $ b\n  2\n");
-    }
-
-    #[test]
-    fn a_long_conversation_is_shown_again_without_its_oldest_events() {
-        let events: Vec<Event> = (0..=MAX_REPLAYED_EVENTS)
-            .map(|number| Event::UserMessage(format!("prompt {number}")))
-            .collect();
-        let text = joined(&replay(&events));
-        assert!(text.starts_with("earlier messages are not shown"));
-        assert!(!text.contains("> prompt 0\n") && text.contains("> prompt 1\n"));
-        assert!(!joined(&replay(&events[1..])).contains("not shown"));
-    }
-
-    #[test]
-    fn replaying_never_starts_between_calls_and_their_results() {
-        let started = || Event::ToolStarted {
-            name: "shell".into(),
-            arguments: "{}".into(),
-        };
-        let finished = || {
-            Event::ToolFinished(ToolOutput {
-                content: "x".into(),
-                is_error: false,
-            })
-        };
-        let events = [
-            started(),
-            started(),
-            finished(),
-            finished(),
-            started(),
-            finished(),
-        ];
-        for (count, expected) in [(6, 6), (5, 2), (4, 2), (3, 2), (2, 2), (1, 0)] {
-            assert_eq!(last_events(&events, count).len(), expected, "{count}");
-        }
     }
 
     #[test]
@@ -758,6 +633,7 @@ mod tests {
             number,
             script: script.into(),
             is_awaited,
+            ending: None,
         };
         let commands = [
             command(2, "npm run\ndev", false),

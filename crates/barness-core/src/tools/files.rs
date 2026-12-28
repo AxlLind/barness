@@ -68,7 +68,7 @@ mod tests {
         }
         for path in ["../planted", "link/planted", "dangling", "link/new/planted"] {
             let output = call(&tools, "edit", edit(path, "", "x")).await;
-            assert!(output.is_error, "{path}: {output:?}");
+            assert!(output.ending.is_error(), "{path}: {output:?}");
         }
         assert!(!home.join("planted").exists());
         assert!(!home.join("new").exists());
@@ -79,7 +79,7 @@ mod tests {
         let (_root, tools) = fixture();
         let project = tools.project().to_str().unwrap().to_owned();
         let output = call(&tools, "read", json!({ "path": project, "start_line": 1 })).await;
-        assert!(output.is_error);
+        assert!(output.ending.is_error());
         assert!(output.content.contains("not a regular file"), "{output:?}");
     }
 }

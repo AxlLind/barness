@@ -34,13 +34,14 @@ use crate::status::{self, Status};
 use crate::subagents::Subagents;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_background_commands, describe_sessions, describe_skills,
-    describe_usage, printable, replay,
+    describe_usage, printable,
 };
 
 const MAX_INPUT_HEIGHT: u16 = 10;
 const MAX_SHOWN_SUGGESTIONS: usize = 10;
 const WHEEL_ROWS: isize = 3;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
+const ELAPSED_STEP: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(20);
 const IDLE_STATUS: &str =
     "enter to send · shift-tab plan/build · / commands · @ files · ctrl-c to leave";
@@ -71,7 +72,7 @@ pub async fn converse(
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_changed = true;
     'open: loop {
-        if is_changed || screen.run.is_some() {
+        if is_changed || screen.run.is_some() || screen.has_old_times() {
             screen.draw()?;
         }
         is_changed = false;
@@ -352,6 +353,7 @@ fn restore_terminal() {
 
 struct Screen {
     background_crashes: Receiver<String>,
+    drawn: Instant,
     terminal: DefaultTerminal,
     input: Input,
     page: Page,
@@ -377,6 +379,7 @@ impl Screen {
         )?;
         Ok(Self {
             background_crashes,
+            drawn: Instant::now(),
             terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
             input,
             page: Page::default(),
@@ -411,7 +414,7 @@ impl Screen {
         for event in &joined.history {
             self.last_answer.follow(event);
         }
-        self.page.print(replay(&joined.history));
+        self.page.replay(&joined.history);
         match &joined.last_outcome {
             None if joined.history.is_empty() => {}
             None => self.print_error(INTERRUPTED),
@@ -599,10 +602,14 @@ impl Screen {
                     self.usage = describe_usage(usage);
                 }
                 if let AgentEvent::CommandsRunning(commands) = &event {
-                    self.commands = commands.clone();
+                    self.commands = commands
+                        .iter()
+                        .filter(|command| command.ending.is_none())
+                        .cloned()
+                        .collect();
                 }
                 let Some(run) = &mut self.run else {
-                    self.page.print(replay(&[event]));
+                    self.page.replay(&[event]);
                     return;
                 };
                 if matches!(event, AgentEvent::UserMessage(_)) {
@@ -619,8 +626,7 @@ impl Screen {
                     } => self.subagents.finish(*session, problem.as_deref()),
                     _ => {}
                 }
-                let pieces = run.transcript.render(&event);
-                self.page.print(pieces);
+                self.page.show(&mut run.transcript, &event);
             }
             Update::PromptWaiting(_) => {}
             Update::SubagentProgress { session, event } => self.subagents.show(session, &event),
@@ -646,7 +652,12 @@ impl Screen {
         }
     }
 
+    fn has_old_times(&self) -> bool {
+        self.page.has_changing_calls() && self.drawn.elapsed() >= ELAPSED_STEP
+    }
+
     fn draw(&mut self) -> io::Result<()> {
+        self.drawn = Instant::now();
         let status = match (self.notice, self.subagents.status(), &self.run) {
             (Some((_, notice)), _, _) => notice.into(),
             _ if self.form.is_some() => FORM_STATUS.into(),
