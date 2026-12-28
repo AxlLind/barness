@@ -129,7 +129,7 @@ impl Session {
                  FROM sessions JOIN messages ON messages.session_id = sessions.id
                  WHERE (?1 IS NULL OR sessions.project = ?1) AND sessions.parent_id IS NULL
                  GROUP BY sessions.id
-                 ORDER BY max(messages.created_at) DESC, sessions.id DESC",
+                 ORDER BY max(messages.rowid) DESC",
             )?
             .query_map([project], |row| {
                 let last_used = Duration::from_millis(row.get::<_, i64>(1)?.unsigned_abs());
@@ -522,7 +522,6 @@ mod tests {
         let mut older = fixture.create();
         let mut newer = fixture.create();
         newer.append(Message::user("newer")).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
         older.append(Message::user("older")).unwrap();
         let mut elsewhere = Session::create(&fixture.database, Path::new("/b"), None).unwrap();
         elsewhere.append(Message::user("elsewhere")).unwrap();
