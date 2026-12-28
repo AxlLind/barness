@@ -167,6 +167,24 @@ impl Conversation {
         self.command(Command::Send(prompt)).await
     }
 
+    pub async fn deliver(mut self, prompt: Prompt) -> Result<(), ClientError> {
+        let sent = prompt.text.clone();
+        self.send(prompt).await?;
+        loop {
+            match self.next().await? {
+                Update::Started {
+                    prompt: Some(text), ..
+                }
+                | Update::PromptWaiting(text)
+                    if text == sent =>
+                {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub async fn cancel(&mut self) -> Result<(), ClientError> {
         self.command(Command::Cancel).await
     }

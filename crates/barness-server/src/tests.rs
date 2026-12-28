@@ -265,6 +265,30 @@ async fn joining_during_an_answer_misses_and_repeats_nothing() {
 }
 
 #[tokio::test]
+async fn a_delivered_prompt_is_known_to_whoever_joins_next() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    within_limit(conversation.deliver(prompt("first", Mode::Build)))
+        .await
+        .unwrap();
+    let working = client.join(session).await.unwrap();
+    assert!(working.joined.updates.iter().any(
+        |update| matches!(update, Update::Started { prompt: Some(text), .. } if text == "first")
+    ));
+    within_limit(working.deliver(prompt("second", Mode::Build)))
+        .await
+        .unwrap();
+    let joined = client.join(session).await.unwrap().joined;
+    assert!(
+        joined
+            .updates
+            .contains(&Update::PromptWaiting("second".into()))
+    );
+}
+
+#[tokio::test]
 async fn leaving_right_after_sending_keeps_the_agent_working() {
     let fixture = Fixture::new().await;
     let client = fixture.client();

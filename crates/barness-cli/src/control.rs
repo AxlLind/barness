@@ -11,16 +11,16 @@ pub async fn all_sessions(client: &Client, home: &Path) -> Result<String, Box<dy
 }
 
 pub async fn start(client: &Client, text: String, mode: Mode) -> Result<String, Box<dyn Error>> {
-    let mut conversation = client.start().await?;
+    let conversation = client.start().await?;
     let session = conversation.joined.session;
-    conversation.send(prompt(text, mode)).await?;
+    conversation.deliver(prompt(text, mode)).await?;
     Ok(format!("started session {session}"))
 }
 
 pub async fn send(client: &Client, session: i64, text: String) -> Result<String, Box<dyn Error>> {
-    let mut conversation = client.join(session).await?;
+    let conversation = client.join(session).await?;
     let mode = conversation.joined.mode();
-    conversation.send(prompt(text, mode)).await?;
+    conversation.deliver(prompt(text, mode)).await?;
     Ok(format!("sent to session {session}"))
 }
 
