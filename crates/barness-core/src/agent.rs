@@ -725,7 +725,7 @@ impl<M: Model> Agent<M> {
         Ok(())
     }
 
-    fn receive_needs_input(
+    pub fn receive_needs_input(
         &mut self,
         needs_input: NeedsInput,
         on_event: &mut impl FnMut(Event),

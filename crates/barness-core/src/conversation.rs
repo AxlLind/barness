@@ -218,10 +218,16 @@ async fn serve<M: Model>(
         while let Ok((source, event)) = reported.try_recv() {
             report(progress(source, event));
         }
-        let unread = split(drain(&mut queued)).0;
+        let (unread, needing_input) = split(drain(&mut queued));
         let unread = unread.into_iter().map(|prompt| prompt.text).collect();
         let saved = stopped
             .and_then(|()| agent.keep_unfinished_answer(&unfinished_answer))
+            .and_then(|()| {
+                let mut on_event = |event| report(Update::Progress(event));
+                needing_input.into_iter().try_for_each(|needs_input| {
+                    agent.receive_needs_input(needs_input, &mut on_event)
+                })
+            })
             .and_then(|()| agent.session().finish_run(&outcome));
         let outcome = match saved {
             Ok(()) => outcome,
@@ -400,6 +406,27 @@ mod tests {
         conversation.send("again");
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
+    }
+
+    #[tokio::test]
+    async fn cancelling_keeps_the_news_that_a_session_needs_input() {
+        let fixture = Fixture::new();
+        let mut conversation = start(&fixture, [calls("shell", WAIT)]);
+        conversation.send("wait");
+        wait_for_tool(&mut conversation).await;
+        let needs_input = NeedsInput {
+            session: 9,
+            project: "/p".into(),
+            outcome: Outcome::Finished,
+        };
+        conversation.tell(needs_input.clone());
+        conversation.cancel();
+        let expected = Event::SessionNeedsInput(needs_input);
+        while next(&mut conversation).await != Update::Progress(expected.clone()) {}
+        let update = wait_for_stop(&mut conversation).await;
+        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
+        drop(conversation);
+        assert_eq!(start(&fixture, []).history().last(), Some(&expected));
     }
 
     #[tokio::test]
