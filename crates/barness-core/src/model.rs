@@ -202,7 +202,6 @@ impl ModelClient {
             "messages": request.messages.iter().map(wire_message).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": { "include_usage": true },
-            "chat_template_kwargs": { "enable_thinking": true },
         });
         if let Some(temperature) = self.config.temperature {
             body["temperature"] = temperature.into();
