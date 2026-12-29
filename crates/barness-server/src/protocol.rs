@@ -84,6 +84,10 @@ impl Joined {
     }
 
     pub fn record(&mut self, update: Update) {
+        if let Some(earlier) = self.replaced_by(&update) {
+            *earlier = update;
+            return;
+        }
         let Some((source, delta)) = delta_of(&update) else {
             self.updates.push(update);
             return;
@@ -98,6 +102,31 @@ impl Joined {
             | (Some(Delta::Reasoning(written)), Delta::Reasoning(new)) => written.push_str(new),
             _ => self.updates.push(update),
         }
+    }
+
+    fn replaced_by(&mut self, update: &Update) -> Option<&mut Update> {
+        let Some(Event::OutputChanged { id, command, .. }) = event_of(update) else {
+            return None;
+        };
+        self.updates
+            .iter_mut()
+            .rev()
+            .filter(|earlier| source_of(earlier) == source_of(update))
+            .take_while(|earlier| {
+                !matches!(event_of(earlier), Some(Event::ToolStarted { id: started, .. })
+                    if started == id)
+            })
+            .find(|earlier| {
+                matches!(event_of(earlier), Some(Event::OutputChanged { command: number, .. })
+                    if number == command)
+            })
+    }
+}
+
+fn event_of(update: &Update) -> Option<&Event> {
+    match update {
+        Update::Progress(event) | Update::SubagentProgress { event, .. } => Some(event),
+        _ => None,
     }
 }
 
@@ -152,6 +181,61 @@ pub fn own_build() -> io::Result<u64> {
 mod tests {
     use super::*;
 
+    fn joined() -> Joined {
+        Joined {
+            session: 1,
+            history: Vec::new(),
+            last_outcome: None,
+            updates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_newest_output_of_each_call_is_kept() {
+        let started = || {
+            Update::Progress(Event::ToolStarted {
+                id: "a".into(),
+                name: "shell".into(),
+                arguments: String::new(),
+                at: None,
+            })
+        };
+        let output = |command, line: &str| Event::OutputChanged {
+            id: "a".into(),
+            command,
+            last_lines: vec![line.into()],
+        };
+        let main = |command, line: &str| Update::Progress(output(command, line));
+        let subagent = |line: &str| Update::SubagentProgress {
+            session: 2,
+            event: output(1, line),
+        };
+        let mut joined = joined();
+        for update in [
+            started(),
+            main(1, "old"),
+            main(2, "other"),
+            subagent("old"),
+            main(1, "new"),
+            subagent("new"),
+            started(),
+            main(1, "next turn"),
+        ] {
+            joined.record(update);
+        }
+        assert_eq!(
+            joined.updates,
+            [
+                started(),
+                main(1, "new"),
+                main(2, "other"),
+                subagent("new"),
+                started(),
+                main(1, "next turn"),
+            ]
+        );
+    }
+
     #[test]
     fn interleaved_text_is_joined_per_agent() {
         let delta = |text: &str| Event::Delta(Delta::Text(text.into()));
@@ -160,12 +244,7 @@ mod tests {
             session,
             event: delta(text),
         };
-        let mut joined = Joined {
-            session: 1,
-            history: Vec::new(),
-            last_outcome: None,
-            updates: Vec::new(),
-        };
+        let mut joined = joined();
         for update in [
             main("a"),
             subagent(2, "x"),

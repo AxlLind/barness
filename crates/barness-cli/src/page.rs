@@ -82,6 +82,18 @@ impl Page {
                 let call = ToolCall::new(id, name, arguments, *at);
                 self.entries.push(Entry::Call(call));
             }
+            Event::OutputChanged {
+                id,
+                command,
+                last_lines,
+            } => {
+                let call = self.changing_calls().find(|call| {
+                    call.is_background_command(*command) || call.is_running() && call.id == *id
+                });
+                if let Some(call) = call {
+                    call.show_last_lines(last_lines);
+                }
+            }
             Event::ToolFinished {
                 id,
                 output,
@@ -474,6 +486,34 @@ mod tests {
         let rows = ["● $ a", "  1", "", "● $ b", "  2"];
         assert_eq!(shown(&mut page, 20, 5), rows);
         assert!(!page.has_changing_calls());
+    }
+
+    #[test]
+    fn output_appears_under_the_command_that_wrote_it() {
+        let written = |command, line: &str| Event::OutputChanged {
+            id: "a".into(),
+            command,
+            last_lines: vec![line.into()],
+        };
+        let mut page = Page::default();
+        page.replay(&[
+            started("a"),
+            written(1, "one"),
+            finished("a", "[running as background command 1]", Some(1)),
+            started("a"),
+            written(2, "two"),
+            written(1, "new"),
+        ]);
+        let first = "● $ a             background 1";
+        assert_eq!(
+            shown(&mut page, 30, 5),
+            [first, "  new", "", "● $ a", "  two"]
+        );
+        page.replay(&[finished("a", "result", None), written(2, "late")]);
+        assert_eq!(
+            shown(&mut page, 30, 5),
+            [first, "  new", "", "● $ a", "  result"]
+        );
     }
 
     #[test]

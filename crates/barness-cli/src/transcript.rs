@@ -9,6 +9,8 @@ use ratatui::style::{Color, Style};
 use serde_json::Value;
 
 const MAX_SHOWN_LINES: usize = 12;
+pub const MARKER: &str = "●";
+pub const FAILED_MARKER: &str = "✗";
 const MAX_LISTED_SESSIONS: usize = 20;
 const MAX_PROMPT_PREVIEW: usize = 60;
 
@@ -80,11 +82,13 @@ impl Transcript {
             Event::Delta(Delta::Text(text)) => self.stream(Section::Answer, Tone::Answer, text),
             Event::ToolStarted { .. } => vec![self.enter(Section::Tool)],
             Event::ToolFinished { .. }
+            | Event::OutputChanged { .. }
             | Event::ContextUsed(_)
             | Event::SubagentStarted { .. }
             | Event::CommandsRunning { .. } => Vec::new(),
             Event::CommandEnded { command, output } => vec![
                 self.enter(Section::Tool),
+                marker(output.ending.is_error()),
                 Piece::new(Tone::Call, describe_command_end(*command, output.ending)),
                 describe_output(output),
             ],
@@ -93,30 +97,32 @@ impl Transcript {
                 description,
                 problem,
             } => {
-                let (tone, outcome) = match problem {
-                    Some(problem) => (Tone::Error, format!("failed: {problem}")),
-                    None => (Tone::Call, "finished".into()),
+                let outcome = match problem {
+                    Some(problem) => format!("failed: {problem}"),
+                    None => "finished".into(),
                 };
-                let text = format!("● subagent {session} ({description}) {outcome}");
+                let text = format!(" subagent {session} ({description}) {outcome}");
                 vec![
                     self.enter(Section::Tool),
-                    Piece::new(tone, printable(&text) + "\n"),
+                    marker(problem.is_some()),
+                    Piece::new(Tone::Call, printable(&text) + "\n"),
                 ]
             }
             Event::SessionNeedsInput(needs_input) => {
-                let (tone, outcome) = match &needs_input.outcome {
-                    Outcome::Finished => (Tone::Call, "finished".into()),
-                    Outcome::Failed(problem) => (Tone::Error, format!("failed: {problem}")),
-                    Outcome::Cancelled => (Tone::Call, "was stopped".into()),
+                let outcome = match &needs_input.outcome {
+                    Outcome::Finished => "finished".into(),
+                    Outcome::Failed(problem) => format!("failed: {problem}"),
+                    Outcome::Cancelled => "was stopped".into(),
                 };
                 let text = format!(
-                    "● session {} in {} needs input: it {outcome}",
+                    " session {} in {} needs input: it {outcome}",
                     needs_input.session,
                     needs_input.project.display()
                 );
                 vec![
                     self.enter(Section::Tool),
-                    Piece::new(tone, printable(&text) + "\n"),
+                    marker(matches!(needs_input.outcome, Outcome::Failed(_))),
+                    Piece::new(Tone::Call, printable(&text) + "\n"),
                 ]
             }
             Event::UserMessage(text) => vec![
@@ -409,11 +415,18 @@ pub fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     }
 }
 
+fn marker(has_failed: bool) -> Piece {
+    match has_failed {
+        true => Piece::new(Tone::Error, FAILED_MARKER),
+        false => Piece::new(Tone::Call, MARKER),
+    }
+}
+
 fn describe_command_end(command: u64, ending: Ending) -> String {
     let ending = describe_ending(ending)
         .map(|ending| format!(": {ending}"))
         .unwrap_or_default();
-    format!("● background command {command} ended{ending}\n")
+    format!(" background command {command} ended{ending}\n")
 }
 
 pub fn describe_ending(ending: Ending) -> Option<String> {
@@ -430,12 +443,7 @@ pub fn without_last_line(text: &str) -> &str {
 }
 
 pub fn describe_output(output: &ToolOutput) -> Piece {
-    let tone = if output.ending.is_error() {
-        Tone::Error
-    } else {
-        Tone::Output
-    };
-    let content = printable(&output.content);
+    let content = printable_output(&output.content);
     let visible = match output.ending {
         Ending::Exited(_) => without_last_line(&content),
         Ending::Succeeded | Ending::Failed => &content,
@@ -448,7 +456,45 @@ pub fn describe_output(output: &ToolOutput) -> Piece {
         .lines()
         .map(|line| format!("  {line}\n"))
         .collect::<String>();
-    Piece::new(tone, indented)
+    Piece::new(Tone::Output, indented)
+}
+
+pub fn printable_output(text: &str) -> String {
+    let text = without_escape_sequences(text);
+    let lines: Vec<&str> = text.split('\n').map(last_state).collect();
+    printable(&lines.join("\n"))
+}
+
+fn last_state(line: &str) -> &str {
+    line.rsplit('\r')
+        .find(|state| !state.trim().is_empty())
+        .unwrap_or_default()
+}
+
+fn without_escape_sequences(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text.chars().peekable();
+    while let Some(character) = rest.next() {
+        if character != '\x1b' {
+            kept.push(character);
+            continue;
+        }
+        match rest.next_if(|next| !next.is_control()) {
+            Some('[') => {
+                while rest.next_if(|next| matches!(next, ' '..='?')).is_some() {}
+                rest.next_if(|next| matches!(next, '@'..='~'));
+            }
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                while rest.next_if(|next| !next.is_control()).is_some() {}
+            }
+            Some(' '..='/') => {
+                while rest.next_if(|next| matches!(next, ' '..='/')).is_some() {}
+                rest.next_if(|next| matches!(next, '0'..='~'));
+            }
+            _ => {}
+        }
+    }
+    kept
 }
 
 pub fn printable(text: &str) -> String {
@@ -555,6 +601,76 @@ mod tests {
     }
 
     #[test]
+    fn only_the_marker_of_a_failed_background_command_is_red() {
+        let ended = Event::CommandEnded {
+            command: 3,
+            output: ToolOutput {
+                content: "no\n[exit code 1]".into(),
+                ending: Ending::Exited(Exit::Code(1)),
+            },
+        };
+        let pieces = Transcript::new().render(&ended);
+        assert_eq!(
+            pieces[1..],
+            [
+                Piece::new(Tone::Error, "✗"),
+                Piece::new(Tone::Call, " background command 3 ended: exit code 1\n"),
+                Piece::new(Tone::Output, "  no\n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_marker_of_a_failed_subagent_is_red() {
+        let ended = |problem: Option<&str>| {
+            let event = Event::SubagentFinished {
+                session: 3,
+                description: "look".into(),
+                problem: problem.map(String::from),
+            };
+            Transcript::new().render(&event).split_off(1)
+        };
+        assert_eq!(
+            ended(Some("it crashed")),
+            [
+                Piece::new(Tone::Error, "✗"),
+                Piece::new(Tone::Call, " subagent 3 (look) failed: it crashed\n"),
+            ]
+        );
+        assert_eq!(
+            ended(None),
+            [
+                Piece::new(Tone::Call, "●"),
+                Piece::new(Tone::Call, " subagent 3 (look) finished\n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn output_is_shown_without_colors_titles_and_links() {
+        for (output, expected) in [
+            ("\x1b[1;31merror\x1b[0m: [31m", "error: [31m"),
+            ("\x1b]0;title\x07text", "text"),
+            ("\x1b]8;;http://a.b\x1b\\link\x1b]8;;\x1b\\", "link"),
+            ("\x1b(Bplain\x1b7\x1b[", "plain"),
+            ("\x1b]never closed\nnext", "\nnext"),
+        ] {
+            assert_eq!(printable_output(output), expected);
+        }
+    }
+
+    #[test]
+    fn output_shows_only_the_last_state_of_a_progress_bar() {
+        for (output, expected) in [
+            ("\r10%\r20%\r100%\n[exit code 0]", "100%\n[exit code 0]"),
+            ("get\r\n\r\n50%\r\x1b[K\n", "get\n\n50%\n"),
+            ("  indented\t\n", "  indented\t\n"),
+        ] {
+            assert_eq!(printable_output(output), expected);
+        }
+    }
+
+    #[test]
     fn long_text_is_shortened_in_the_middle() {
         let text: Vec<String> = (1..=100).map(|line| line.to_string()).collect();
         let shown = shortened(&text.join("\n"));
@@ -587,13 +703,19 @@ mod tests {
                 project: "/p".into(),
                 outcome,
             });
-            joined(&Transcript::new().render(&event))
+            Transcript::new().render(&event)
         };
         assert_eq!(
-            needs_input(Outcome::Finished),
+            joined(&needs_input(Outcome::Finished)),
             "● session 13 in /p needs input: it finished\n"
         );
-        assert!(needs_input(Outcome::Failed("x".into())).contains("it failed: x"));
+        assert_eq!(
+            needs_input(Outcome::Failed("x".into()))[1..],
+            [
+                Piece::new(Tone::Error, "✗"),
+                Piece::new(Tone::Call, " session 13 in /p needs input: it failed: x\n"),
+            ]
+        );
     }
 
     #[test]

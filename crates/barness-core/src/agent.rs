@@ -75,6 +75,11 @@ pub enum Event {
         arguments: String,
         at: Option<SystemTime>,
     },
+    OutputChanged {
+        id: String,
+        command: u64,
+        last_lines: Vec<String>,
+    },
     ToolFinished {
         id: String,
         output: ToolOutput,
@@ -159,7 +164,7 @@ pub struct Agent<M> {
     is_subagent: bool,
     subagents: Subagents,
     commands: Commands,
-    subagent_events: Option<UnboundedSender<(i64, Event)>>,
+    events: Option<UnboundedSender<(Option<i64>, Event)>>,
     asker: Asker,
     context_window: Option<u32>,
     measurement: Option<Measurement>,
@@ -184,15 +189,15 @@ impl<M: Model> Agent<M> {
             is_subagent: false,
             subagents: Subagents::default(),
             commands: Commands::default(),
-            subagent_events: None,
+            events: None,
             asker: Asker::default(),
             context_window: None,
             measurement: None,
         }
     }
 
-    pub fn report_subagents_to(&mut self, events: UnboundedSender<(i64, Event)>) {
-        self.subagent_events = Some(events);
+    pub fn report_to(&mut self, events: UnboundedSender<(Option<i64>, Event)>) {
+        self.events = Some(events);
     }
 
     pub fn asker(&self) -> Asker {
@@ -356,8 +361,9 @@ impl<M: Model> Agent<M> {
             for call in &turn.tool_calls {
                 let parsed = Call::parse(&call.function, tools.access(), self.is_subagent);
                 let step = match parsed {
-                    Ok(Call::Sandbox(call)) => {
-                        self.step(tools.start(call, max_output_bytes), &mut on_event)
+                    Ok(Call::Sandbox(sandbox_call)) => {
+                        let started = tools.start(sandbox_call, max_output_bytes);
+                        self.step(&call.id, started, &mut on_event)
                     }
                     Ok(Call::StopCommand(arguments)) => {
                         Step::Done(self.stop_command(&arguments), None)
@@ -448,17 +454,42 @@ impl<M: Model> Agent<M> {
         }
     }
 
-    fn step(&mut self, started: Started, on_event: &mut impl FnMut(Event)) -> Step {
+    fn step(&mut self, id: &str, started: Started, on_event: &mut impl FnMut(Event)) -> Step {
         match started {
             Started::Done(output) => Step::Done(output, None),
-            Started::Foreground(command) => Step::Foreground(command),
-            Started::Background(command) => {
+            Started::Foreground(mut command) => {
+                self.report_output(id, &mut command);
+                Step::Foreground(command)
+            }
+            Started::Background(mut command) => {
+                self.report_output(id, &mut command);
                 let output = still_running(&command);
                 let number = Some(command.number);
                 self.keep_running(command, false, on_event);
                 Step::Done(output, number)
             }
         }
+    }
+
+    fn report_output(&self, id: &str, command: &mut RunningCommand) {
+        let Some(events) = self.events.clone() else {
+            return;
+        };
+        let source = self.source();
+        let id = id.to_owned();
+        let number = command.number;
+        command.report_last_lines(move |last_lines| {
+            let event = Event::OutputChanged {
+                id: id.clone(),
+                command: number,
+                last_lines,
+            };
+            let _ = events.send((source, event));
+        });
+    }
+
+    fn source(&self) -> Option<i64> {
+        self.is_subagent.then(|| self.session.id())
     }
 
     pub fn keep_unfinished_answer(&mut self, text: &str) -> Result<(), SessionError> {
@@ -572,15 +603,12 @@ impl<M: Model> Agent<M> {
         Ok(())
     }
 
-    async fn complete(
-        mut self,
-        prompt: String,
-        events: Option<UnboundedSender<(i64, Event)>>,
-    ) -> Result<String, String> {
-        let session = self.session.id();
+    async fn complete(mut self, prompt: String) -> Result<String, String> {
+        let source = self.source();
+        let events = self.events.clone();
         let on_event = |event| {
             if let Some(events) = &events {
-                let _ = events.send((session, event));
+                let _ = events.send((source, event));
             }
         };
         let (_, mut no_messages) = unbounded_channel();
@@ -632,13 +660,14 @@ impl<M: Model> Agent<M> {
             self.project_instructions.clone(),
         );
         child.is_subagent = true;
+        child.events = self.events.clone();
         child.context_window = self.context_window;
         on_event(Event::SubagentStarted {
             session: id,
             description: description.clone(),
             prompt: prompt.clone(),
         });
-        let work = child.complete(prompt, self.subagent_events.clone());
+        let work = child.complete(prompt);
         self.subagents.start(id, description, work);
         Ok(format!(
             "started subagent {id}; its report will arrive as a message"

@@ -2,16 +2,16 @@ use std::time::{Duration, SystemTime};
 
 use barness_server::{Ending, ToolOutput};
 use ratatui::style::Stylize;
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 
 use crate::page::TAB;
 use crate::transcript::{
-    Piece, Tone, describe_call, describe_ending, describe_output, style, without_last_line,
+    FAILED_MARKER, MARKER, Piece, Tone, describe_call, describe_ending, describe_output,
+    printable_output, style, without_last_line,
 };
 
-const MARKER: &str = "●";
-const FAILED_MARKER: &str = "✗";
 const STATUS_GAP: usize = 2;
+const MAX_BACKGROUND_LINES: usize = 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -28,6 +28,7 @@ pub struct ToolCall {
     started: Option<SystemTime>,
     state: State,
     output: Option<Piece>,
+    last_lines: Vec<String>,
 }
 
 impl ToolCall {
@@ -38,6 +39,7 @@ impl ToolCall {
             started,
             state: State::Running,
             output: None,
+            last_lines: Vec::new(),
         }
     }
 
@@ -55,6 +57,14 @@ impl ToolCall {
                 ending: output.ending,
             })
         });
+    }
+
+    pub fn show_last_lines(&mut self, lines: &[String]) {
+        self.last_lines = lines
+            .iter()
+            .map(|line| printable_output(line).replace('\t', TAB))
+            .filter(|line| !line.trim().is_empty())
+            .collect();
     }
 
     pub fn end_in_background(&mut self, ending: Ending) {
@@ -84,20 +94,37 @@ impl ToolCall {
             if ending.is_error())
     }
 
+    fn live_lines(&self) -> &[String] {
+        let hidden = match self.state {
+            State::Running => 0,
+            State::InBackground(_) => self.last_lines.len().saturating_sub(MAX_BACKGROUND_LINES),
+            _ => self.last_lines.len(),
+        };
+        &self.last_lines[hidden..]
+    }
+
     pub fn text(&self, width: u16, now: SystemTime) -> Text<'static> {
+        let live = self.live_lines();
+        let output = self.output.as_ref().filter(|_| live.is_empty());
         let mut lines: Vec<Line> = self
             .description
             .iter()
-            .chain(&self.output)
+            .chain(output)
             .flat_map(|Piece { tone, text }| {
                 text.lines()
                     .map(|line| Line::styled(line.replace('\t', TAB), style(*tone)))
             })
             .collect();
+        lines.extend(live.iter().map(|line| {
+            let line = cut(&format!("  {line}"), width);
+            Line::styled(line, style(Tone::Output))
+        }));
         if let Some(first) = lines.first_mut() {
             if self.has_failed() {
-                let failed = first.to_string().replacen(MARKER, FAILED_MARKER, 1);
-                *first = Line::styled(failed, style(Tone::Error));
+                let description = first.to_string().replacen(MARKER, "", 1);
+                *first = Line::styled(description, style(Tone::Call));
+                let marker = Span::styled(FAILED_MARKER, style(Tone::Error));
+                first.spans.insert(0, marker);
             }
             let status = self.status(now);
             if !status.is_empty() {
@@ -132,6 +159,18 @@ impl ToolCall {
             (State::Stopped, _) => "stopped".into(),
         }
     }
+}
+
+fn cut(line: &str, width: u16) -> String {
+    let mut free = usize::from(width);
+    line.chars()
+        .take_while(|character| {
+            let taken = Span::raw(character.to_string()).width();
+            let fits = taken <= free;
+            free = free.saturating_sub(taken);
+            fits
+        })
+        .collect()
 }
 
 fn describe_elapsed(elapsed: Duration) -> String {
@@ -214,6 +253,38 @@ mod tests {
         let ended = &shown_after(&call, 9)[0];
         assert!(ended.starts_with('✗') && ended.ends_with("  background 2 · exit code 3"));
         assert!(!call.can_change());
+    }
+
+    #[test]
+    fn only_the_marker_of_a_failed_call_is_red() {
+        let mut call = shell("ls");
+        let failed = output("no\n[exit code 1]", Ending::Exited(Exit::Code(1)));
+        call.finish(&failed, None);
+        let text = call.text(WIDTH, SystemTime::UNIX_EPOCH);
+        let [first, result] = text.lines.as_slice() else {
+            panic!("unexpected lines {text:?}");
+        };
+        assert_eq!(first.spans[0], Span::styled("✗", style(Tone::Error)));
+        assert_eq!(first.spans[1], Span::raw(" $ ls"));
+        assert_eq!(first.style, style(Tone::Call));
+        assert_eq!(result.style, style(Tone::Output));
+    }
+
+    #[test]
+    fn the_last_lines_are_shown_until_the_call_ends() {
+        let mut call = shell("make");
+        let long = "日".repeat(30);
+        let written = ["one", "\x1b[32mtwo\x1b[0m", "\x1b[0m", &long];
+        call.show_last_lines(&written.map(String::from));
+        let cut = format!("  {}", "日".repeat(19));
+        assert_eq!(shown_after(&call, 0)[1..], ["  one", "  two", &cut]);
+        call.finish(
+            &output("one\n[running as background command 2]", Ending::Succeeded),
+            Some(2),
+        );
+        assert_eq!(shown_after(&call, 0)[1..], [cut]);
+        call.end_in_background(Ending::Exited(Exit::Code(0)));
+        assert_eq!(shown_after(&call, 0)[1..], ["  one"]);
     }
 
     #[test]

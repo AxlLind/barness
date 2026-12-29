@@ -124,8 +124,8 @@ async fn serve<M: Model>(
     mut commands: UnboundedReceiver<Command>,
     report: impl Fn(Update) + Send + Sync,
 ) {
-    let (subagent_events, mut from_subagents) = unbounded_channel();
-    agent.report_subagents_to(subagent_events);
+    let (events, mut reported) = unbounded_channel();
+    agent.report_to(events);
     let stopper = agent.command_stopper();
     let asker = agent.asker();
     loop {
@@ -147,6 +147,10 @@ async fn serve<M: Model>(
                 Some(Command::Cancel | Command::Answer(_)) => continue,
                 None => return,
             },
+            Some((source, event)) = reported.recv() => {
+                report(progress(source, event));
+                continue;
+            }
             Some(ended) = agent.next_ended_command() => {
                 if ended.is_stopped {
                     let mut on_event = |event| report(Update::Progress(event));
@@ -180,8 +184,8 @@ async fn serve<M: Model>(
             loop {
                 tokio::select! {
                     biased;
-                    Some((session, event)) = from_subagents.recv() => {
-                        report(Update::SubagentProgress { session, event });
+                    Some((source, event)) = reported.recv() => {
+                        report(progress(source, event));
                     }
                     result = &mut work => break result.into(),
                     command = commands.recv() => match command {
@@ -211,8 +215,8 @@ async fn serve<M: Model>(
         let stopped = agent
             .stop_work(&mut |event| report(Update::Progress(event)))
             .await;
-        while let Ok((session, event)) = from_subagents.try_recv() {
-            report(Update::SubagentProgress { session, event });
+        while let Ok((source, event)) = reported.try_recv() {
+            report(progress(source, event));
         }
         let unread = split(drain(&mut queued)).0;
         let unread = unread.into_iter().map(|prompt| prompt.text).collect();
@@ -225,6 +229,13 @@ async fn serve<M: Model>(
         };
         drop(handled);
         report(Update::Stopped { outcome, unread });
+    }
+}
+
+fn progress(source: Option<i64>, event: Event) -> Update {
+    match source {
+        Some(session) => Update::SubagentProgress { session, event },
+        None => Update::Progress(event),
     }
 }
 
@@ -485,6 +496,53 @@ mod tests {
         );
     }
 
+    async fn wait_for_output(conversation: &mut Conversation, expected: &str) -> Update {
+        loop {
+            let update = next(conversation).await;
+            if let Update::Progress(Event::OutputChanged { last_lines, .. })
+            | Update::SubagentProgress {
+                event: Event::OutputChanged { last_lines, .. },
+                ..
+            } = &update
+                && last_lines == &[expected]
+            {
+                return update;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn output_is_told_while_a_command_runs_and_the_agent_is_idle() {
+        let fixture = Fixture::new();
+        let wait = "until test -e go; do sleep 0.01; done";
+        let turns = [
+            shell("echo working; sleep 0.5"),
+            background(&format!("{wait}; echo ready; sleep 60")),
+            says("started"),
+        ];
+        let mut conversation = start(&fixture, turns);
+        conversation.send("go");
+        wait_for_output(&mut conversation, "working").await;
+        wait_for_stop(&mut conversation).await;
+        std::fs::write(fixture.project().join("go"), "").unwrap();
+        let update = wait_for_output(&mut conversation, "ready").await;
+        assert!(matches!(update, Update::Progress(_)));
+        assert!(!conversation.is_working());
+    }
+
+    #[tokio::test]
+    async fn output_of_a_subagent_is_told_as_its_own() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_subagents(
+            [starts("general"), says("waiting"), says("done")],
+            [shell("echo hi; sleep 0.5"), says("found")],
+        );
+        let mut conversation = Conversation::start(fixture.agent(model)).unwrap();
+        conversation.send("go");
+        let update = wait_for_output(&mut conversation, "hi").await;
+        assert!(matches!(update, Update::SubagentProgress { .. }));
+    }
+
     #[tokio::test]
     async fn failures_are_reported() {
         let fixture = Fixture::new();
@@ -527,6 +585,7 @@ mod tests {
         conversation.send("go");
         wait_for_stop(&mut conversation).await;
         assert!(!conversation.is_working());
+        wait_for_output(&mut conversation, "found").await;
         assert!(matches!(
             next(&mut conversation).await,
             Update::Started { prompt: None, .. }

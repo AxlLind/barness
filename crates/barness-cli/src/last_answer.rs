@@ -20,6 +20,7 @@ impl LastAnswer {
             Event::Delta(Delta::Reasoning(_))
             | Event::ContextUsed(_)
             | Event::CommandsRunning { .. }
+            | Event::OutputChanged { .. }
             | Event::SubagentStarted { .. } => {}
             _ => self.is_finished = true,
         }
