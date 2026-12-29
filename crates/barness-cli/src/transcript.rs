@@ -87,12 +87,12 @@ impl Transcript {
             | Event::ContextUsed(_)
             | Event::SubagentStarted { .. }
             | Event::CommandsRunning { .. } => Vec::new(),
-            Event::CommandEnded { command, output } => vec![
-                self.enter(Section::Tool),
-                marker(output.ending.is_error()),
-                Piece::new(Tone::Call, describe_command_end(*command, output.ending)),
-                describe_output(output),
-            ],
+            Event::CommandEnded { command, output } => {
+                let text = describe_command_end(*command, output.ending);
+                let mut pieces = self.step(output.ending.is_error(), &text);
+                pieces.push(describe_output(output));
+                pieces
+            }
             Event::SubagentFinished {
                 session,
                 description,
@@ -102,12 +102,8 @@ impl Transcript {
                     Some(problem) => format!("failed: {problem}"),
                     None => "finished".into(),
                 };
-                let text = format!(" subagent {session} ({description}) {outcome}");
-                vec![
-                    self.enter(Section::Tool),
-                    marker(problem.is_some()),
-                    Piece::new(Tone::Call, printable(&text) + "\n"),
-                ]
+                let text = format!("subagent {session} ({description}) {outcome}");
+                self.step(problem.is_some(), &text)
             }
             Event::SessionNeedsInput(needs_input) => {
                 let outcome = match &needs_input.outcome {
@@ -116,64 +112,33 @@ impl Transcript {
                     Outcome::Cancelled => "was stopped".into(),
                 };
                 let text = format!(
-                    " session {} in {} needs input: it {outcome}",
+                    "session {} in {} needs input: it {outcome}",
                     needs_input.session,
                     needs_input.project.display()
                 );
-                vec![
-                    self.enter(Section::Tool),
-                    marker(matches!(needs_input.outcome, Outcome::Failed(_))),
-                    Piece::new(Tone::Call, printable(&text) + "\n"),
-                ]
+                self.step(matches!(needs_input.outcome, Outcome::Failed(_)), &text)
             }
-            Event::UserMessage(text) => vec![
-                self.enter(Section::Tool),
-                Piece::new(Tone::Prompt, format!("> {}\n", printable(text))),
-            ],
-            Event::ModeChanged(mode) => vec![
-                self.enter(Section::Tool),
-                Piece::new(Tone::Call, format!("● now in {} mode\n", mode.name())),
-            ],
-            Event::SkillChosen {
-                name,
-                is_found: false,
-            } => vec![
-                self.enter(Section::Tool),
-                Piece::new(
-                    Tone::Error,
-                    format!("the skill {} was not found\n", printable(name)),
-                ),
-            ],
+            Event::ModeChanged(mode) => self.step(false, &format!("now in {} mode", mode.name())),
             Event::SkillChosen {
                 name,
                 is_found: true,
-            } => vec![
-                self.enter(Section::Tool),
-                Piece::new(
-                    Tone::Call,
-                    format!("● using the skill {}\n", printable(name)),
-                ),
-            ],
+            } => self.step(false, &format!("using the skill {name}")),
+            Event::SkillChosen {
+                name,
+                is_found: false,
+            } => self.note(Tone::Error, &format!("the skill {name} was not found")),
+            Event::UserMessage(text) => self.note(Tone::Prompt, &format!("> {text}")),
             Event::Retrying { problem, delay } => {
-                let seconds = delay.as_secs();
-                let text = format!("{}, retrying in {seconds}s\n", printable(problem));
-                vec![self.enter(Section::Tool), Piece::new(Tone::Error, text)]
+                let text = format!("{problem}, retrying in {}s", delay.as_secs());
+                self.note(Tone::Error, &text)
             }
-            Event::CutOff => vec![
-                self.enter(Section::Tool),
-                Piece::new(Tone::Call, "the answer hit the output limit, continuing\n"),
-            ],
-            Event::EmptyAnswer => vec![
-                self.enter(Section::Tool),
-                Piece::new(
-                    Tone::Error,
-                    "the model gave an empty answer, asking again\n",
-                ),
-            ],
-            Event::Summarizing => vec![
-                self.enter(Section::Tool),
-                Piece::new(Tone::Call, "context is full, summarizing earlier work\n"),
-            ],
+            Event::CutOff => self.note(Tone::Call, "the answer hit the output limit, continuing"),
+            Event::EmptyAnswer => {
+                self.note(Tone::Error, "the model gave an empty answer, asking again")
+            }
+            Event::Summarizing => {
+                self.note(Tone::Call, "context is full, summarizing earlier work")
+            }
             Event::Summarized(summary) => {
                 vec![Piece::new(Tone::Output, printable(summary) + "\n")]
             }
@@ -186,6 +151,17 @@ impl Transcript {
             Section::Reasoning | Section::Answer => vec![Piece::new(Tone::Answer, "\n")],
             Section::Start | Section::Tool => Vec::new(),
         }
+    }
+
+    fn note(&mut self, tone: Tone, text: &str) -> Vec<Piece> {
+        let text = printable(text) + "\n";
+        vec![self.enter(Section::Tool), Piece::new(tone, text)]
+    }
+
+    fn step(&mut self, has_failed: bool, text: &str) -> Vec<Piece> {
+        let mut pieces = self.note(Tone::Call, &format!(" {text}"));
+        pieces.insert(1, marker(has_failed));
+        pieces
     }
 
     fn stream(&mut self, section: Section, tone: Tone, text: &str) -> Vec<Piece> {
@@ -427,7 +403,7 @@ fn describe_command_end(command: u64, ending: Ending) -> String {
     let ending = describe_ending(ending)
         .map(|ending| format!(": {ending}"))
         .unwrap_or_default();
-    format!(" background command {command} ended{ending}\n")
+    format!("background command {command} ended{ending}")
 }
 
 pub fn describe_ending(ending: Ending) -> Option<String> {
