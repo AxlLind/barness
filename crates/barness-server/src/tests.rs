@@ -255,7 +255,11 @@ async fn joining_during_an_answer_misses_and_repeats_nothing() {
     let mut second = client.resume(first.joined.session).await.unwrap();
     assert!(matches!(
         second.joined.updates.as_slice(),
-        [Update::Started { prompt: Some(prompt), .. }, Update::Progress(Event::Delta(Delta::Text(text)))]
+        [
+            Update::Started { prompt: Some(prompt), .. },
+            Update::Progress(Event::ContextUsed(_)),
+            Update::Progress(Event::Delta(Delta::Text(text))),
+        ]
             if prompt == "count" && text == "one two "
     ));
     fixture.allowed_words.add_permits(2);

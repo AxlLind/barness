@@ -434,7 +434,7 @@ mod tests {
                 Update::SubagentProgress { session, event } => match event {
                     Event::ToolStarted { .. } => steps.push((session, "calls a tool")),
                     Event::ToolFinished { .. } => steps.push((session, "has the result")),
-                    Event::ContextUsed(_) => steps.push((session, "answered")),
+                    Event::ContextUsed(_) => steps.push((session, "uses context")),
                     _ => {}
                 },
                 Update::Progress(Event::SubagentFinished { session, .. }) => {
@@ -450,10 +450,12 @@ mod tests {
             steps,
             [
                 "started",
-                "answered",
+                "uses context",
+                "uses context",
                 "calls a tool",
                 "has the result",
-                "answered",
+                "uses context",
+                "uses context",
                 "finished",
             ]
             .map(|step| (child, step))

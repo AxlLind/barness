@@ -279,7 +279,10 @@ impl<M: Model> Agent<M> {
                 is_finished = false;
                 continue;
             }
-            self.summarize_if_full(&mut on_event).await?;
+            on_event(self.context_used());
+            if self.summarize_if_full(&mut on_event).await? {
+                on_event(self.context_used());
+            }
             let mut messages = self.session.context();
             if empty_answers > 0 {
                 messages.push(Message::user(EMPTY_ANSWER));
@@ -299,10 +302,7 @@ impl<M: Model> Agent<M> {
                 tokens: tokens as usize,
                 messages: self.session.messages().len(),
             });
-            on_event(Event::ContextUsed(ContextUsage {
-                tokens,
-                window: self.context_window,
-            }));
+            on_event(self.context_used());
 
             let is_cut_off = turn.finish_reason == CUT_OFF && turn.tool_calls.is_empty();
             if is_cut_off && self.summarize_if_full(&mut on_event).await? {
@@ -781,6 +781,13 @@ impl<M: Model> Agent<M> {
             return Ok(true);
         }
         Err(failure)
+    }
+
+    fn context_used(&self) -> Event {
+        Event::ContextUsed(ContextUsage {
+            tokens: self.estimated_tokens() as u32,
+            window: self.context_window,
+        })
     }
 
     fn estimated_tokens(&self) -> usize {
@@ -1524,6 +1531,7 @@ pub(crate) mod tests {
             events.as_slice(),
             [
                 Event::ContextUsed(_),
+                Event::ContextUsed(_),
                 Event::ToolStarted { .. },
                 Event::ToolFinished {
                     output: ToolOutput {
@@ -1533,6 +1541,7 @@ pub(crate) mod tests {
                     background_command: None,
                     ..
                 },
+                Event::ContextUsed(_),
                 Event::ContextUsed(_),
             ]
         ));
@@ -1547,25 +1556,38 @@ pub(crate) mod tests {
         ));
     }
 
+    fn used_tokens(events: &[Event]) -> Vec<u32> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ContextUsed(usage) => Some(usage.tokens),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn reports_how_much_of_the_window_is_used() {
+    async fn reports_how_much_of_the_window_is_used_before_and_after_each_answer() {
         let fixture = Fixture::new();
-        let model = ScriptedModel::new([Turn {
-            prompt_tokens: 1000,
+        let measured = |tokens, turn| Turn {
+            prompt_tokens: tokens,
             completion_tokens: 50,
-            ..says("hi")
-        }]);
+            ..turn
+        };
+        let print = r#"{"command":"head -c 3000 /dev/zero | tr '\\0' x","background":false}"#;
+        let model = ScriptedModel::new([
+            measured(1000, calls("shell", print)),
+            measured(1800, says("done")),
+        ]);
         let mut events = Vec::new();
-        let mut agent = fixture.agent(model);
-        agent
+        fixture
+            .agent(model)
             .send("hi", |event| events.push(event), &mut no_messages())
             .await
             .unwrap();
-        let usage = ContextUsage {
-            tokens: 1050,
-            window: Some(WINDOW),
-        };
-        assert_eq!(events, [Event::ContextUsed(usage)]);
+        let used = used_tokens(&events);
+        assert_eq!((used[1], used[3], used.len()), (1050, 1850, 4));
+        assert!((2050..2070).contains(&used[2]), "{used:?}");
     }
 
     #[tokio::test]
@@ -1599,7 +1621,12 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        assert!(events.contains(&Event::Summarized("the note".into())));
+        let summarized = Event::Summarized("the note".into());
+        let end = events.iter().position(|event| *event == summarized);
+        let (before, after) = events.split_at(end.unwrap());
+        let last_before = *used_tokens(before).last().unwrap();
+        assert!(last_before > WINDOW * 9 / 10);
+        assert!(used_tokens(after)[0] < last_before);
         let summary_request = format!("{:?}", model.history(2));
         assert!(summary_request.contains("goal x"));
         let continued = model.history(3);
