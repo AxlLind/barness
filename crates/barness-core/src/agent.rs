@@ -257,20 +257,9 @@ impl<M: Model> Agent<M> {
                     self.receive_command(ended, &mut on_event)?;
                 }
             }
-            let (waiting, needing_input) = split(drain(inbox));
-            for needs_input in needing_input {
-                self.record(Message::SessionNeedsInput(needs_input), &mut on_event)?;
-                is_finished = false;
-            }
-            if let Some(last) = waiting.last() {
-                self.enter(last.mode, &mut on_event)?;
-                for prompt in &waiting {
-                    self.choose(prompt.skill.clone(), &mut on_event)?;
-                }
-                let texts: Vec<String> = waiting.into_iter().map(|prompt| prompt.text).collect();
-                self.record(Message::user(texts.join("\n\n")), &mut on_event)?;
-                is_finished = false;
-            }
+            let waiting = drain(inbox);
+            is_finished &= waiting.is_empty();
+            self.receive(waiting, &mut on_event)?;
             let has_subagents = self.subagents.count() > 0;
             let has_commands = self.commands.count() > 0;
             let must_wait = has_subagents || (self.is_subagent && has_commands);
@@ -285,16 +274,7 @@ impl<M: Model> Agent<M> {
                     Some((command, exit)) = self.commands.next() => {
                         self.receive_command(ended(&command, &exit), &mut on_event)?;
                     }
-                    Some(incoming) = inbox.recv() => match incoming {
-                        Incoming::Prompt(Prompt { text, mode, skill }) => {
-                            self.enter(mode, &mut on_event)?;
-                            self.choose(skill, &mut on_event)?;
-                            self.record(Message::user(text), &mut on_event)?;
-                        }
-                        Incoming::NeedsInput(needs_input) => {
-                            self.record(Message::SessionNeedsInput(needs_input), &mut on_event)?;
-                        }
-                    }
+                    Some(incoming) = inbox.recv() => self.receive(vec![incoming], &mut on_event)?,
                 }
                 is_finished = false;
                 continue;
@@ -696,6 +676,26 @@ impl<M: Model> Agent<M> {
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
         tools::specs(self.tools.access(), self.is_subagent)
+    }
+
+    fn receive(
+        &mut self,
+        incoming: Vec<Incoming>,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        let (prompts, needing_input) = split(incoming);
+        for needs_input in needing_input {
+            self.record(Message::SessionNeedsInput(needs_input), on_event)?;
+        }
+        let Some(last) = prompts.last() else {
+            return Ok(());
+        };
+        self.enter(last.mode, on_event)?;
+        for prompt in &prompts {
+            self.choose(prompt.skill.clone(), on_event)?;
+        }
+        let texts: Vec<String> = prompts.into_iter().map(|prompt| prompt.text).collect();
+        self.record(Message::user(texts.join("\n\n")), on_event)
     }
 
     pub fn record(
