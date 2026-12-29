@@ -630,6 +630,20 @@ async fn there_is_one_orchestrator_until_a_new_one_is_made() {
     );
 }
 
+#[tokio::test]
+async fn the_orchestrator_can_be_joined_again_after_the_server_restarts() {
+    let mut fixture = Fixture::new().await;
+    let client = fixture.client();
+    let orchestrator = client.orchestrate(false).await.unwrap().joined.session;
+    fixture.restart_server().await;
+    let joined = client.join(orchestrator).await.unwrap().joined;
+    assert_eq!(joined.session, orchestrator);
+    assert!(matches!(
+        client.resume(orchestrator).await,
+        Err(ClientError::Refused(_))
+    ));
+}
+
 fn needing_input(history: &[Event]) -> Vec<NeedsInput> {
     history
         .iter()

@@ -107,15 +107,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if !(stdin().is_terminal() && stdout().is_terminal()) {
         return Err("a conversation needs a terminal".into());
     }
+    let mut orchestrator = None;
     let conversation = match action {
         Some(Action::Resume { number }) => Some(match number {
             Some(number) => client.resume(number).await?,
             None => client.resume(latest_session(&client).await?).await?,
         }),
-        Some(Action::Orchestrate { new }) => Some(client.orchestrate(new).await?),
+        Some(Action::Orchestrate { new }) => {
+            let conversation = client.orchestrate(new).await?;
+            orchestrator = Some(conversation.joined.session);
+            Some(conversation)
+        }
         _ => None,
     };
-    tui::converse(&client, conversation).await
+    tui::converse(&client, conversation, orchestrator).await
 }
 
 async fn control(client: &Client, action: Action, home: &Path) -> Result<String, Box<dyn Error>> {

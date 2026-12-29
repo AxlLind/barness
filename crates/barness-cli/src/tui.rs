@@ -57,6 +57,7 @@ const INTERRUPTED: &str = "the last run was interrupted; tell the agent to conti
 pub async fn converse(
     client: &Client,
     mut conversation: Option<Conversation>,
+    orchestrator: Option<i64>,
 ) -> Result<(), Box<dyn Error>> {
     let project = client.project().await?;
     let mut completer = Completer::new(client, project.folder);
@@ -84,7 +85,11 @@ pub async fn converse(
                     match update {
                         Ok(update) => screen.receive(update),
                         Err(ClientError::Closed | ClientError::Io(_)) => {
-                            conversation = Some(attended(client.resume(current).await?).await);
+                            let reopened = match orchestrator == Some(current) {
+                                true => client.join(current).await?,
+                                false => client.resume(current).await?,
+                            };
+                            conversation = Some(attended(reopened).await);
                             let mode = screen.mode;
                             screen.introduce(conversation.as_ref());
                             screen.mode = mode;
@@ -227,8 +232,11 @@ pub async fn converse(
         println!("{} still running", describe_commands(commands));
     }
     if let Some(conversation) = conversation {
-        let session = conversation.joined.session;
-        println!("to return to this session: barness resume {session}");
+        let command = match conversation.joined.session {
+            session if orchestrator == Some(session) => "orchestrate".into(),
+            session => format!("resume {session}"),
+        };
+        println!("to return to this session: barness {command}");
     }
     Ok(())
 }
