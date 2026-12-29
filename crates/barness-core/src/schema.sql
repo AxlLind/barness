@@ -2,10 +2,10 @@ CREATE TABLE sessions (
   id         INTEGER PRIMARY KEY,
   parent_id  INTEGER REFERENCES sessions(id) ON DELETE CASCADE,
   project    TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
+  description TEXT,
   created_at INTEGER NOT NULL,
   outcome    TEXT CHECK (json_valid(outcome)),
-  is_orchestrator INTEGER NOT NULL DEFAULT 0 CHECK (is_orchestrator IN (0, 1))
+  is_orchestrator INTEGER NOT NULL CHECK (is_orchestrator IN (0, 1))
 ) STRICT;
 
 CREATE TABLE messages (
@@ -17,6 +17,7 @@ CREATE TABLE messages (
 ) STRICT;
 
 CREATE INDEX sessions_by_project ON sessions(project);
+CREATE INDEX sessions_by_parent ON sessions(parent_id);
 
 CREATE TABLE summaries (
   id                  INTEGER PRIMARY KEY,

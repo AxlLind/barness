@@ -124,7 +124,7 @@ impl Harness {
     }
 
     pub fn start(&self) -> Result<Conversation, HarnessError> {
-        self.converse(Session::create(&self.database, self.project(), None)?)
+        self.converse(Session::create(&self.database, self.project())?)
     }
 
     pub fn resume(&self, session: i64) -> Result<Conversation, HarnessError> {
@@ -185,7 +185,7 @@ mod tests {
         assert!(!outer.system_prompt.contains("started you in"));
         assert!(inner.system_prompt.contains("project/src, which is inside"));
 
-        let mut session = Session::create(&outer.database, outer.project(), None).unwrap();
+        let mut session = Session::create(&outer.database, outer.project()).unwrap();
         session.append(Message::user("hello")).unwrap();
         let id = session.id();
         drop(session);

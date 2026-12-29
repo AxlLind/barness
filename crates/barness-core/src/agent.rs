@@ -1168,7 +1168,7 @@ pub(crate) mod tests {
             let project = self.tools.project();
             let session = match Session::list(&database, Some(project)).unwrap().first() {
                 Some(latest) => Session::resume(&database, project, latest.id).unwrap(),
-                None => Session::create(&database, project, None).unwrap(),
+                None => Session::create(&database, project).unwrap(),
             };
             let instructions = Some("use tabs".into());
             Agent::new(

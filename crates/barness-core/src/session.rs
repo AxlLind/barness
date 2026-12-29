@@ -12,7 +12,7 @@ use crate::mode::Mode;
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -57,6 +57,12 @@ struct Summary {
     first_kept: usize,
 }
 
+enum Kind<'a> {
+    Main,
+    Orchestrator,
+    Subagent { parent: i64, description: &'a str },
+}
+
 #[derive(Debug)]
 pub struct Session {
     path: PathBuf,
@@ -67,11 +73,46 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn create(path: &Path, project: &Path, parent: Option<i64>) -> Result<Self, SessionError> {
+    pub fn create(path: &Path, project: &Path) -> Result<Self, SessionError> {
+        Self::insert(path, project, Kind::Main)
+    }
+
+    pub fn create_orchestrator(path: &Path, folder: &Path) -> Result<i64, SessionError> {
+        Ok(Self::insert(path, folder, Kind::Orchestrator)?.id)
+    }
+
+    pub fn create_child(&self, project: &Path, description: &str) -> Result<Self, SessionError> {
+        let parent = self.id;
+        Self::insert(
+            &self.path,
+            project,
+            Kind::Subagent {
+                parent,
+                description,
+            },
+        )
+    }
+
+    fn insert(path: &Path, project: &Path, kind: Kind) -> Result<Self, SessionError> {
+        let (parent, description) = match kind {
+            Kind::Subagent {
+                parent,
+                description,
+            } => (Some(parent), Some(description)),
+            Kind::Main | Kind::Orchestrator => (None, None),
+        };
+        let is_orchestrator = matches!(kind, Kind::Orchestrator);
         let database = open(path)?;
         database.execute(
-            "INSERT INTO sessions (parent_id, project, created_at) VALUES (?1, ?2, ?3)",
-            params![parent, text(project)?, now_ms()],
+            "INSERT INTO sessions (parent_id, project, description, created_at, is_orchestrator)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                parent,
+                text(project)?,
+                description,
+                now_ms(),
+                is_orchestrator
+            ],
         )?;
         let id = database.last_insert_rowid();
         Ok(Self {
@@ -81,15 +122,6 @@ impl Session {
             messages: Vec::new(),
             summary: None,
         })
-    }
-
-    pub fn create_orchestrator(path: &Path, folder: &Path) -> Result<i64, SessionError> {
-        let session = Self::create(path, folder, None)?;
-        session.database.execute(
-            "UPDATE sessions SET is_orchestrator = 1 WHERE id = ?1",
-            [session.id],
-        )?;
-        Ok(session.id)
     }
 
     pub fn orchestrator(path: &Path) -> Result<Option<i64>, SessionError> {
@@ -106,15 +138,6 @@ impl Session {
             [id],
             |row| row.get(0),
         )?)
-    }
-
-    pub fn create_child(&self, project: &Path, description: &str) -> Result<Self, SessionError> {
-        let child = Self::create(&self.path, project, Some(self.id))?;
-        child.database.execute(
-            "UPDATE sessions SET description = ?2 WHERE id = ?1",
-            params![child.id, description],
-        )?;
-        Ok(child)
     }
 
     pub fn list(path: &Path, project: Option<&Path>) -> Result<Vec<SessionSummary>, SessionError> {
@@ -494,7 +517,7 @@ mod tests {
         }
 
         fn create(&self) -> Session {
-            Session::create(&self.database, Path::new(PROJECT), None).unwrap()
+            Session::create(&self.database, Path::new(PROJECT)).unwrap()
         }
 
         fn resume(&self) -> Option<Session> {
@@ -549,7 +572,7 @@ mod tests {
         let mut newer = fixture.create();
         newer.append(Message::user("newer")).unwrap();
         older.append(Message::user("older")).unwrap();
-        let mut elsewhere = Session::create(&fixture.database, Path::new("/b"), None).unwrap();
+        let mut elsewhere = Session::create(&fixture.database, Path::new("/b")).unwrap();
         elsewhere.append(Message::user("elsewhere")).unwrap();
         fixture.create();
         let expected = older.id();
@@ -652,7 +675,7 @@ mod tests {
         let mut first = fixture.create();
         first.append(Message::system("ignored")).unwrap();
         first.append(Message::user("one")).unwrap();
-        let mut elsewhere = Session::create(&fixture.database, Path::new("/b"), None).unwrap();
+        let mut elsewhere = Session::create(&fixture.database, Path::new("/b")).unwrap();
         elsewhere.append(Message::user("elsewhere")).unwrap();
         let mut second = fixture.create();
         second.append(Message::user("two")).unwrap();
@@ -755,7 +778,7 @@ mod tests {
             .pragma_update(None, "user_version", 99)
             .unwrap();
         assert!(matches!(
-            Session::create(&fixture.database, Path::new(PROJECT), None),
+            Session::create(&fixture.database, Path::new(PROJECT)),
             Err(SessionError::DifferentSchema(_))
         ));
     }
