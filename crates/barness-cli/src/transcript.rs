@@ -9,8 +9,8 @@ use ratatui::style::{Color, Style};
 use serde_json::Value;
 
 const MAX_SHOWN_LINES: usize = 12;
-pub const MARKER: &str = "●";
-pub const FAILED_MARKER: &str = "✗";
+const MARKER: &str = "●";
+const FAILED_MARKER: &str = "✗";
 const MAX_LISTED_SESSIONS: usize = 20;
 const MAX_PROMPT_PREVIEW: usize = 60;
 
@@ -373,7 +373,7 @@ fn compact(count: u32) -> String {
 pub fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
     let field = |key: &str| parsed[key].as_str().map(printable);
-    let call = |text: String| Piece::new(Tone::Call, format!("● {text}\n"));
+    let call = |text: String| Piece::new(Tone::Call, format!(" {text}\n"));
     match (name, field("command"), field("path")) {
         ("shell", Some(command), _) => vec![call(format!("$ {}", shortened(&command)))],
         ("read", _, Some(path)) => match parsed["start_line"].as_u64() {
@@ -415,7 +415,7 @@ pub fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
     }
 }
 
-fn marker(has_failed: bool) -> Piece {
+pub fn marker(has_failed: bool) -> Piece {
     match has_failed {
         true => Piece::new(Tone::Error, FAILED_MARKER),
         false => Piece::new(Tone::Call, MARKER),
@@ -561,19 +561,19 @@ mod tests {
     fn tool_calls_are_shown_without_json() {
         let edit = r#"{"path":"a.rs","old_text":"one\ntwo","new_text":"three"}"#;
         for (name, arguments, expected) in [
-            ("read", r#"{"path":"a.rs","start_line":1}"#, "● read a.rs\n"),
+            ("read", r#"{"path":"a.rs","start_line":1}"#, " read a.rs\n"),
             (
                 "read",
                 r#"{"path":"a.rs","start_line":9}"#,
-                "● read a.rs from line 9\n",
+                " read a.rs from line 9\n",
             ),
-            ("edit", edit, "● edit a.rs\n  - one\n  - two\n  + three\n"),
-            ("shell", "{broken", "● shell {broken\n"),
-            ("question", "{broken", "● question {broken\n"),
+            ("edit", edit, " edit a.rs\n  - one\n  - two\n  + three\n"),
+            ("shell", "{broken", " shell {broken\n"),
+            ("question", "{broken", " question {broken\n"),
             (
                 "question",
                 r#"{"questions":[{"question":"A?"},{"question":"B?"}]}"#,
-                "● asked: A?\n● asked: B?\n",
+                " asked: A?\n asked: B?\n",
             ),
         ] {
             assert_eq!(joined(&describe_call(name, arguments)), expected);
@@ -597,7 +597,7 @@ mod tests {
     fn terminal_escape_sequences_are_removed() {
         assert_eq!(printable("a\x1b[2J\x07\n\tå"), "a[2J\n\tå");
         let call = describe_call("shell", r#"{"command":"echo \u001b[2J"}"#);
-        assert_eq!(joined(&call), "● $ echo [2J\n");
+        assert_eq!(joined(&call), " $ echo [2J\n");
     }
 
     #[test]

@@ -6,8 +6,8 @@ use ratatui::text::{Line, Span, Text};
 
 use crate::page::TAB;
 use crate::transcript::{
-    FAILED_MARKER, MARKER, Piece, Tone, describe_call, describe_ending, describe_output,
-    printable_output, style, without_last_line,
+    Piece, Tone, describe_call, describe_ending, describe_output, marker, printable_output, style,
+    without_last_line,
 };
 
 const STATUS_GAP: usize = 2;
@@ -111,8 +111,14 @@ impl ToolCall {
             .iter()
             .chain(output)
             .flat_map(|Piece { tone, text }| {
-                text.lines()
-                    .map(|line| Line::styled(line.replace('\t', TAB), style(*tone)))
+                text.lines().enumerate().map(|(index, line)| {
+                    let mut line = Line::styled(line.replace('\t', TAB), style(*tone));
+                    if index == 0 && *tone == Tone::Call {
+                        let Piece { tone, text } = marker(self.has_failed());
+                        line.spans.insert(0, Span::styled(text, style(tone)));
+                    }
+                    line
+                })
             })
             .collect();
         lines.extend(live.iter().map(|line| {
@@ -120,12 +126,6 @@ impl ToolCall {
             Line::styled(line, style(Tone::Output))
         }));
         if let Some(first) = lines.first_mut() {
-            if self.has_failed() {
-                let description = first.to_string().replacen(MARKER, "", 1);
-                *first = Line::styled(description, style(Tone::Call));
-                let marker = Span::styled(FAILED_MARKER, style(Tone::Error));
-                first.spans.insert(0, marker);
-            }
             let status = self.status(now);
             if !status.is_empty() {
                 let status = Line::from(status);
@@ -268,6 +268,18 @@ mod tests {
         assert_eq!(first.spans[1], Span::raw(" $ ls"));
         assert_eq!(first.style, style(Tone::Call));
         assert_eq!(result.style, style(Tone::Output));
+    }
+
+    #[test]
+    fn every_question_is_marked_but_not_every_line_of_a_command() {
+        let arguments = r#"{"questions":[{"question":"A?"},{"question":"B?"}]}"#;
+        let mut call = ToolCall::new("a", "question", arguments, None);
+        assert_eq!(shown_after(&call, 0), ["● asked: A?", "● asked: B?"]);
+        call.finish(&output("closed", Ending::Failed), None);
+        let failed = ["✗ asked: A?", "✗ asked: B?", "  closed"];
+        assert_eq!(shown_after(&call, 0), failed);
+        let call = shell(r"cd a\nls");
+        assert_eq!(shown_after(&call, 0), ["● $ cd a", "ls"]);
     }
 
     #[test]
