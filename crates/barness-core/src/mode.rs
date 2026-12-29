@@ -51,6 +51,26 @@ pub struct NeedsInput {
     pub outcome: Outcome,
 }
 
+impl NeedsInput {
+    pub(crate) fn note(&self) -> String {
+        let Self {
+            session,
+            project,
+            outcome,
+        } = self;
+        let outcome = match outcome {
+            Outcome::Finished => "it finished".into(),
+            Outcome::Failed(problem) => format!("it failed: {problem}"),
+            Outcome::Cancelled => "it was stopped".into(),
+        };
+        format!(
+            "Session {session} in {} needs input: {outcome}. This was not written by the \
+             user. Run barness read {session} to see its answer.",
+            project.display()
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     Prompt(Prompt),

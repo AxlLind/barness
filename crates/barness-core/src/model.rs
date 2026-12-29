@@ -5,7 +5,6 @@ use serde_json::{Map, Value, json};
 
 use crate::config::ModelConfig;
 use crate::mode::{Mode, NeedsInput};
-use crate::session::Outcome;
 use crate::sse::SseDecoder;
 use crate::tools::{Ending, ToolOutput};
 
@@ -232,22 +231,7 @@ fn wire_message(message: &Message) -> Value {
         } => json!(Message::user(format!(
             "Report from subagent {session}, not written by the user:\n\n{content}"
         ))),
-        Message::SessionNeedsInput(NeedsInput {
-            session,
-            project,
-            outcome,
-        }) => {
-            let outcome = match outcome {
-                Outcome::Finished => "it finished".into(),
-                Outcome::Failed(problem) => format!("it failed: {problem}"),
-                Outcome::Cancelled => "it was stopped".into(),
-            };
-            json!(Message::user(format!(
-                "Session {session} in {} needs input: {outcome}. This was not written by the \
-                 user. Run barness read {session} to see its answer.",
-                project.display()
-            )))
-        }
+        Message::SessionNeedsInput(needs_input) => json!(Message::user(needs_input.note())),
         Message::CommandEnded {
             command, content, ..
         } => json!(Message::user(format!(
@@ -468,6 +452,7 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Outcome;
 
     #[test]
     fn assembles_reasoning_text_and_split_tool_calls() {
