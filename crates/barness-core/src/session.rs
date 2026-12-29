@@ -642,7 +642,6 @@ mod tests {
         let mut parent = fixture.create();
         parent.append(Message::user("from me")).unwrap();
         let mut child = parent.create_child(Path::new(PROJECT), "look").unwrap();
-        std::thread::sleep(Duration::from_millis(5));
         child.append(Message::user("from the parent")).unwrap();
         assert_eq!(
             Session::recent_prompts(&fixture.database, Path::new(PROJECT)).unwrap(),
