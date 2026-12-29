@@ -122,7 +122,12 @@ pub enum AgentError {
 pub struct EndedCommand {
     number: u64,
     output: ToolOutput,
-    pub is_stopped: bool,
+}
+
+impl EndedCommand {
+    pub fn is_stopped(&self) -> bool {
+        self.output.ending == Ending::Exited(Exit::Stopped)
+    }
 }
 
 pub enum Input {
@@ -223,7 +228,7 @@ impl<M: Model> Agent<M> {
                 self.session.append(Message::user(text))?;
             }
             Input::Incoming(Incoming::NeedsInput(needs_input)) => {
-                self.receive_needs_input(needs_input, &mut on_event)?;
+                self.record(Message::SessionNeedsInput(needs_input), &mut on_event)?;
             }
             Input::CommandEnded(ended) => self.receive_command(ended, &mut on_event)?,
         }
@@ -248,13 +253,13 @@ impl<M: Model> Agent<M> {
             }
             while self.commands.has_ended() {
                 if let Some(ended) = self.next_ended_command().await {
-                    is_finished &= ended.is_stopped;
+                    is_finished &= ended.is_stopped();
                     self.receive_command(ended, &mut on_event)?;
                 }
             }
             let (waiting, needing_input) = split(drain(inbox));
             for needs_input in needing_input {
-                self.receive_needs_input(needs_input, &mut on_event)?;
+                self.record(Message::SessionNeedsInput(needs_input), &mut on_event)?;
                 is_finished = false;
             }
             if let Some(last) = waiting.last() {
@@ -263,7 +268,7 @@ impl<M: Model> Agent<M> {
                     self.choose(prompt.skill.clone(), &mut on_event)?;
                 }
                 let texts: Vec<String> = waiting.into_iter().map(|prompt| prompt.text).collect();
-                self.receive_message(texts.join("\n\n"), &mut on_event)?;
+                self.record(Message::user(texts.join("\n\n")), &mut on_event)?;
                 is_finished = false;
             }
             let has_subagents = self.subagents.count() > 0;
@@ -284,10 +289,10 @@ impl<M: Model> Agent<M> {
                         Incoming::Prompt(Prompt { text, mode, skill }) => {
                             self.enter(mode, &mut on_event)?;
                             self.choose(skill, &mut on_event)?;
-                            self.receive_message(text, &mut on_event)?;
+                            self.record(Message::user(text), &mut on_event)?;
                         }
                         Incoming::NeedsInput(needs_input) => {
-                            self.receive_needs_input(needs_input, &mut on_event)?;
+                            self.record(Message::SessionNeedsInput(needs_input), &mut on_event)?;
                         }
                     }
                 }
@@ -414,17 +419,8 @@ impl<M: Model> Agent<M> {
                 if let Some(command) = command {
                     self.keep_running(command, true, &mut on_event);
                 }
-                self.session.append(Message::Tool {
-                    tool_call_id: call.id.clone(),
-                    content: output.content.clone(),
-                    ending: output.ending,
-                    background_command,
-                })?;
-                on_event(Event::ToolFinished {
-                    id: call.id.clone(),
-                    output,
-                    background_command,
-                });
+                let result = Message::tool_result(call, output, background_command);
+                self.record(result, &mut on_event)?;
             }
         }
     }
@@ -573,18 +569,17 @@ impl<M: Model> Agent<M> {
         ended: EndedCommand,
         on_event: &mut impl FnMut(Event),
     ) -> Result<(), SessionError> {
-        let EndedCommand { number, output, .. } = ended;
-        self.session.append(Message::CommandEnded {
+        let EndedCommand { number, output } = ended;
+        let running = self.commands_running();
+        let ended = Message::CommandEnded {
             command: number,
-            content: output.content.clone(),
+            content: output.content,
             ending: output.ending,
-        })?;
-        on_event(self.commands_running());
-        on_event(Event::CommandEnded {
-            command: number,
-            output,
-        });
-        Ok(())
+        };
+        self.record(ended, &mut |event| {
+            on_event(running.clone());
+            on_event(event);
+        })
     }
 
     fn answer_interrupted_calls(
@@ -592,13 +587,8 @@ impl<M: Model> Agent<M> {
         on_event: &mut impl FnMut(Event),
     ) -> Result<(), SessionError> {
         for call in self.session.unanswered_tool_calls() {
-            let output = failure(INTERRUPTED);
-            self.session.append(Message::tool_result(&call, &output))?;
-            on_event(Event::ToolFinished {
-                id: call.id,
-                output,
-                background_command: None,
-            });
+            let result = Message::tool_result(&call, failure(INTERRUPTED), None);
+            self.record(result, on_event)?;
         }
         Ok(())
     }
@@ -683,8 +673,7 @@ impl<M: Model> Agent<M> {
 
     fn enter(&mut self, mode: Mode, on_event: &mut impl FnMut(Event)) -> Result<(), SessionError> {
         if mode != self.session.mode() {
-            self.session.append(Message::ModeChanged { mode })?;
-            on_event(Event::ModeChanged(mode));
+            self.record(Message::ModeChanged { mode }, on_event)?;
         }
         Ok(())
     }
@@ -702,37 +691,21 @@ impl<M: Model> Agent<M> {
             .into_iter()
             .find(|skill| skill.name == name)
             .map(|skill| skill.file.display().to_string());
-        let is_found = file.is_some();
-        self.session.append(Message::SkillChosen {
-            name: name.clone(),
-            file,
-        })?;
-        on_event(Event::SkillChosen { name, is_found });
-        Ok(())
+        self.record(Message::SkillChosen { name, file }, on_event)
     }
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
         tools::specs(self.tools.access(), self.is_subagent)
     }
 
-    fn receive_message(
+    pub fn record(
         &mut self,
-        message: String,
+        message: Message,
         on_event: &mut impl FnMut(Event),
     ) -> Result<(), SessionError> {
-        self.session.append(Message::user(&message))?;
-        on_event(Event::UserMessage(message));
-        Ok(())
-    }
-
-    pub fn receive_needs_input(
-        &mut self,
-        needs_input: NeedsInput,
-        on_event: &mut impl FnMut(Event),
-    ) -> Result<(), SessionError> {
-        self.session
-            .append(Message::SessionNeedsInput(needs_input.clone()))?;
-        on_event(Event::SessionNeedsInput(needs_input));
+        let events = events_of(&message);
+        self.session.append(message)?;
+        events.into_iter().for_each(on_event);
         Ok(())
     }
 
@@ -751,18 +724,13 @@ impl<M: Model> Agent<M> {
             Err(problem) => format!("The subagent failed: {problem}"),
         };
         let content = compaction::shorten(&outcome, self.max_output_bytes(1));
-        self.session.append(Message::Report {
+        let report = Message::Report {
             session,
-            description: description.clone(),
             content: format!("Task: {description}\n\n{content}"),
-            problem: result.as_ref().err().cloned(),
-        })?;
-        on_event(Event::SubagentFinished {
-            session,
             description,
             problem: result.err(),
-        });
-        Ok(())
+        };
+        self.record(report, on_event)
     }
 
     async fn summarize_if_full(
@@ -851,11 +819,73 @@ impl<M: Model> Agent<M> {
     }
 }
 
+pub(crate) fn events_of(message: &Message) -> Vec<Event> {
+    match message {
+        Message::System { .. } => Vec::new(),
+        Message::User { content } => vec![Event::UserMessage(content.clone())],
+        Message::ModeChanged { mode } => vec![Event::ModeChanged(*mode)],
+        Message::SkillChosen { name, file } => vec![Event::SkillChosen {
+            name: name.clone(),
+            is_found: file.is_some(),
+        }],
+        Message::Assistant {
+            content,
+            tool_calls,
+            ..
+        } => {
+            let calls = tool_calls.iter().map(|call| Event::ToolStarted {
+                id: call.id.clone(),
+                at: None,
+                name: call.function.name.clone(),
+                arguments: call.function.unvalidated_arguments.clone(),
+            });
+            let text = Event::Delta(Delta::Text(content.clone()));
+            std::iter::once(text).chain(calls).collect()
+        }
+        Message::Tool {
+            tool_call_id,
+            content,
+            ending,
+            background_command,
+        } => vec![Event::ToolFinished {
+            id: tool_call_id.clone(),
+            output: ToolOutput {
+                content: content.clone(),
+                ending: *ending,
+            },
+            background_command: *background_command,
+        }],
+        Message::CommandEnded {
+            command,
+            content,
+            ending,
+        } => vec![Event::CommandEnded {
+            command: *command,
+            output: ToolOutput {
+                content: content.clone(),
+                ending: *ending,
+            },
+        }],
+        Message::SessionNeedsInput(needs_input) => {
+            vec![Event::SessionNeedsInput(needs_input.clone())]
+        }
+        Message::Report {
+            session,
+            description,
+            problem,
+            ..
+        } => vec![Event::SubagentFinished {
+            session: *session,
+            description: description.clone(),
+            problem: problem.clone(),
+        }],
+    }
+}
+
 fn ended(command: &RunningCommand, exit: &io::Result<Exit>) -> EndedCommand {
     EndedCommand {
         number: command.number,
         output: command_result(command, exit),
-        is_stopped: matches!(exit, Ok(Exit::Stopped)),
     }
 }
 
@@ -2026,5 +2056,22 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(model.requests.lock().unwrap().len(), 201);
+    }
+
+    #[test]
+    fn reports_name_their_task_and_the_system_prompt_is_hidden() {
+        let report = Message::Report {
+            session: 7,
+            description: "look".into(),
+            content: "Task: look\n\nfound".into(),
+            problem: Some("cut off".into()),
+        };
+        let expected = Event::SubagentFinished {
+            session: 7,
+            description: "look".into(),
+            problem: Some("cut off".into()),
+        };
+        assert_eq!(events_of(&report), [expected]);
+        assert_eq!(events_of(&Message::system("hidden")), []);
     }
 }

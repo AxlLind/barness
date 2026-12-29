@@ -143,7 +143,7 @@ mod tests {
                 reasoning: Some("private".into()),
                 tool_calls: vec![call(id)],
             },
-            Message::tool_result(&call(id), &crate::tools::success(output.into())),
+            Message::tool_result(&call(id), crate::tools::success(output.into()), None),
         ]
     }
 

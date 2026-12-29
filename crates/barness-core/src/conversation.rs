@@ -5,11 +5,10 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::agent::{Agent, AgentError, Event, Input, drain, split};
+use crate::agent::{Agent, AgentError, Event, Input, drain, events_of, split};
 use crate::mode::{Incoming, NeedsInput, Prompt};
 use crate::model::{Delta, Message, Model};
 use crate::session::{Outcome, SessionError};
-use crate::tools::ToolOutput;
 
 enum Command {
     Message(Incoming, Arc<()>),
@@ -152,7 +151,7 @@ async fn serve<M: Model>(
                 continue;
             }
             Some(ended) = agent.next_ended_command() => {
-                if ended.is_stopped {
+                if ended.is_stopped() {
                     let mut on_event = |event| report(Update::Progress(event));
                     match agent.receive_command(ended, &mut on_event) {
                         Ok(()) => continue,
@@ -224,9 +223,10 @@ async fn serve<M: Model>(
             .and_then(|()| agent.keep_unfinished_answer(&unfinished_answer))
             .and_then(|()| {
                 let mut on_event = |event| report(Update::Progress(event));
-                needing_input.into_iter().try_for_each(|needs_input| {
-                    agent.receive_needs_input(needs_input, &mut on_event)
-                })
+                needing_input
+                    .into_iter()
+                    .map(Message::SessionNeedsInput)
+                    .try_for_each(|message| agent.record(message, &mut on_event))
             })
             .and_then(|()| agent.session().finish_run(&outcome));
         let outcome = match saved {
@@ -262,69 +262,6 @@ impl From<Result<(), AgentError>> for Outcome {
     }
 }
 
-fn events_of(message: &Message) -> Vec<Event> {
-    match message {
-        Message::System { .. } => Vec::new(),
-        Message::User { content } => vec![Event::UserMessage(content.clone())],
-        Message::ModeChanged { mode } => vec![Event::ModeChanged(*mode)],
-        Message::SkillChosen { name, file } => vec![Event::SkillChosen {
-            name: name.clone(),
-            is_found: file.is_some(),
-        }],
-        Message::Assistant {
-            content,
-            tool_calls,
-            ..
-        } => {
-            let calls = tool_calls.iter().map(|call| Event::ToolStarted {
-                id: call.id.clone(),
-                at: None,
-                name: call.function.name.clone(),
-                arguments: call.function.unvalidated_arguments.clone(),
-            });
-            let text = Event::Delta(Delta::Text(content.clone()));
-            std::iter::once(text).chain(calls).collect()
-        }
-        Message::Tool {
-            tool_call_id,
-            content,
-            ending,
-            background_command,
-        } => vec![Event::ToolFinished {
-            id: tool_call_id.clone(),
-            output: ToolOutput {
-                content: content.clone(),
-                ending: *ending,
-            },
-            background_command: *background_command,
-        }],
-        Message::CommandEnded {
-            command,
-            content,
-            ending,
-        } => vec![Event::CommandEnded {
-            command: *command,
-            output: ToolOutput {
-                content: content.clone(),
-                ending: *ending,
-            },
-        }],
-        Message::SessionNeedsInput(needs_input) => {
-            vec![Event::SessionNeedsInput(needs_input.clone())]
-        }
-        Message::Report {
-            session,
-            description,
-            problem,
-            ..
-        } => vec![Event::SubagentFinished {
-            session: *session,
-            description: description.clone(),
-            problem: problem.clone(),
-        }],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,7 +270,7 @@ mod tests {
     };
     use crate::commands::Exit;
     use crate::model::Turn;
-    use crate::tools::Ending;
+    use crate::tools::{Ending, ToolOutput};
     use std::time::Duration;
 
     const WAIT: &str = r#"{"command":"sleep 30","background":false}"#;
@@ -881,22 +818,5 @@ mod tests {
             }
             assert_eq!(unfinished, expected);
         }
-    }
-
-    #[test]
-    fn reports_name_their_task_and_the_system_prompt_is_hidden() {
-        let report = Message::Report {
-            session: 7,
-            description: "look".into(),
-            content: "Task: look\n\nfound".into(),
-            problem: Some("cut off".into()),
-        };
-        let expected = Event::SubagentFinished {
-            session: 7,
-            description: "look".into(),
-            problem: Some("cut off".into()),
-        };
-        assert_eq!(events_of(&report), [expected]);
-        assert_eq!(events_of(&Message::system("hidden")), []);
     }
 }

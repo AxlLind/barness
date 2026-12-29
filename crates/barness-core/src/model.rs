@@ -69,12 +69,16 @@ impl Message {
         }
     }
 
-    pub fn tool_result(call: &ToolCall, output: &ToolOutput) -> Self {
+    pub fn tool_result(
+        call: &ToolCall,
+        output: ToolOutput,
+        background_command: Option<u64>,
+    ) -> Self {
         Self::Tool {
             tool_call_id: call.id.clone(),
-            content: output.content.clone(),
+            content: output.content,
             ending: output.ending,
-            background_command: None,
+            background_command,
         }
     }
 }

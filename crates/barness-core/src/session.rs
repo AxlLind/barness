@@ -768,14 +768,22 @@ mod tests {
             })
             .unwrap();
         session
-            .append(Message::tool_result(&calls[0], &success("done".into())))
+            .append(Message::tool_result(
+                &calls[0],
+                success("done".into()),
+                None,
+            ))
             .unwrap();
         drop(session);
 
         let mut resumed = fixture.resume().unwrap();
         assert_eq!(resumed.unanswered_tool_calls(), [calls[1].clone()]);
         resumed
-            .append(Message::tool_result(&calls[1], &success("done".into())))
+            .append(Message::tool_result(
+                &calls[1],
+                success("done".into()),
+                None,
+            ))
             .unwrap();
         assert!(resumed.unanswered_tool_calls().is_empty());
     }
