@@ -9,6 +9,7 @@ use ratatui::style::{Color, Style};
 use serde_json::Value;
 
 const MAX_SHOWN_LINES: usize = 12;
+const MAX_COMMAND_LINES: usize = 5;
 const MARKER: &str = "●";
 const FAILED_MARKER: &str = "✗";
 const MAX_LISTED_SESSIONS: usize = 20;
@@ -443,12 +444,11 @@ pub fn without_last_line(text: &str) -> &str {
 }
 
 pub fn describe_output(output: &ToolOutput) -> Piece {
-    let content = printable_output(&output.content);
     let visible = match output.ending {
-        Ending::Exited(_) => without_last_line(&content),
-        Ending::Succeeded | Ending::Failed => &content,
+        Ending::Exited(_) => finished_lines(output).join("\n"),
+        Ending::Succeeded | Ending::Failed => printable_output(&output.content),
     };
-    let visible = match visible {
+    let visible = match visible.as_str() {
         "" if describe_ending(output.ending).is_none() => "done",
         visible => visible,
     };
@@ -457,6 +457,27 @@ pub fn describe_output(output: &ToolOutput) -> Piece {
         .map(|line| format!("  {line}\n"))
         .collect::<String>();
     Piece::new(Tone::Output, indented)
+}
+
+pub fn last_lines(output: &str) -> Vec<String> {
+    let mut lines = written_lines(output);
+    lines.split_off(lines.len().saturating_sub(MAX_COMMAND_LINES))
+}
+
+pub fn finished_lines(output: &ToolOutput) -> Vec<String> {
+    let lines = written_lines(without_last_line(&output.content));
+    shortened_to(MAX_COMMAND_LINES, &lines.join("\n"))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn written_lines(output: &str) -> Vec<String> {
+    printable_output(output)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub fn printable_output(text: &str) -> String {
@@ -504,11 +525,15 @@ pub fn printable(text: &str) -> String {
 }
 
 fn shortened(text: &str) -> String {
+    shortened_to(MAX_SHOWN_LINES, text)
+}
+
+fn shortened_to(max_lines: usize, text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= MAX_SHOWN_LINES {
+    if lines.len() <= max_lines {
         return lines.join("\n");
     }
-    let half = MAX_SHOWN_LINES / 2;
+    let half = max_lines / 2;
     format!(
         "{}\n... {} more lines ...\n{}",
         lines[..half].join("\n"),
@@ -657,6 +682,16 @@ mod tests {
         ] {
             assert_eq!(printable_output(output), expected);
         }
+    }
+
+    #[test]
+    fn a_finished_command_shows_how_it_began_and_ended() {
+        let output = ToolOutput {
+            content: "1\n2\n3\n4\n\n5\n6\n[exit code 0]".into(),
+            ending: Ending::Exited(Exit::Code(0)),
+        };
+        let shown = describe_output(&output).text;
+        assert_eq!(shown, "  1\n  2\n  ... 2 more lines ...\n  5\n  6\n");
     }
 
     #[test]

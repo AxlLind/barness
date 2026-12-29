@@ -6,8 +6,8 @@ use ratatui::text::{Line, Span, Text};
 
 use crate::page::TAB;
 use crate::transcript::{
-    Piece, Tone, describe_call, describe_ending, describe_output, marker, printable_output, style,
-    without_last_line,
+    Piece, Tone, describe_call, describe_ending, describe_output, finished_lines, last_lines,
+    marker, style, without_last_line,
 };
 
 const STATUS_GAP: usize = 2;
@@ -25,6 +25,7 @@ enum State {
 pub struct ToolCall {
     pub id: String,
     description: Vec<Piece>,
+    is_read: bool,
     started: Option<SystemTime>,
     state: State,
     output: Option<Piece>,
@@ -36,6 +37,7 @@ impl ToolCall {
         Self {
             id: id.into(),
             description: describe_call(name, arguments),
+            is_read: name == "read",
             started,
             state: State::Running,
             output: None,
@@ -46,25 +48,22 @@ impl ToolCall {
     pub fn finish(&mut self, output: &ToolOutput, background_command: Option<u64>) {
         let Some(number) = background_command else {
             self.state = State::Finished(output.ending);
-            self.output = Some(describe_output(output));
+            let is_shown = !self.is_read || output.ending.is_error();
+            self.last_lines = match output.ending {
+                Ending::Exited(_) => finished_lines(output),
+                Ending::Succeeded | Ending::Failed => Vec::new(),
+            };
+            self.output = is_shown.then(|| describe_output(output));
             return;
         };
         self.state = State::InBackground(number);
-        let so_far = without_last_line(&output.content);
-        self.output = (!so_far.is_empty()).then(|| {
-            describe_output(&ToolOutput {
-                content: so_far.into(),
-                ending: output.ending,
-            })
-        });
+        if self.last_lines.is_empty() {
+            self.last_lines = last_lines(without_last_line(&output.content));
+        }
     }
 
     pub fn show_last_lines(&mut self, lines: &[String]) {
-        self.last_lines = lines
-            .iter()
-            .map(|line| printable_output(line).replace('\t', TAB))
-            .filter(|line| !line.trim().is_empty())
-            .collect();
+        self.last_lines = last_lines(&lines.join("\n"));
     }
 
     pub fn end_in_background(&mut self, ending: Ending) {
@@ -94,18 +93,18 @@ impl ToolCall {
             if ending.is_error())
     }
 
-    fn live_lines(&self) -> &[String] {
+    fn shown_lines(&self) -> &[String] {
         let hidden = match self.state {
-            State::Running => 0,
+            State::Running | State::Finished(_) => 0,
             State::InBackground(_) => self.last_lines.len().saturating_sub(MAX_BACKGROUND_LINES),
-            _ => self.last_lines.len(),
+            State::EndedInBackground(..) | State::Stopped => self.last_lines.len(),
         };
         &self.last_lines[hidden..]
     }
 
     pub fn text(&self, width: u16, now: SystemTime) -> Text<'static> {
-        let live = self.live_lines();
-        let output = self.output.as_ref().filter(|_| live.is_empty());
+        let last_lines = self.shown_lines();
+        let output = self.output.as_ref().filter(|_| last_lines.is_empty());
         let mut lines: Vec<Line> = self
             .description
             .iter()
@@ -121,8 +120,8 @@ impl ToolCall {
                 })
             })
             .collect();
-        lines.extend(live.iter().map(|line| {
-            let line = cut(&format!("  {line}"), width);
+        lines.extend(last_lines.iter().map(|line| {
+            let line = cut(&format!("  {}", line.replace('\t', TAB)), width);
             Line::styled(line, style(Tone::Output))
         }));
         if let Some(first) = lines.first_mut() {
@@ -256,6 +255,42 @@ mod tests {
     }
 
     #[test]
+    fn a_read_shows_its_error_but_not_the_file() {
+        let read = || ToolCall::new("a", "read", r#"{"path":"a.rs","start_line":1}"#, None);
+        let mut call = read();
+        call.finish(&output("fn main() {}", Ending::Succeeded), None);
+        assert_eq!(shown_after(&call, 0), ["● read a.rs"]);
+        let mut call = read();
+        call.finish(&output("error: no such file", Ending::Failed), None);
+        assert_eq!(
+            shown_after(&call, 0),
+            ["✗ read a.rs", "  error: no such file"]
+        );
+    }
+
+    #[test]
+    fn a_finished_command_is_shortened_in_the_middle_and_cut_to_the_width() {
+        let mut call = shell("make");
+        let long = "x".repeat(100);
+        call.show_last_lines(&["5".into()]);
+        let content = format!("1\n\n\t2\n3\n4\n5\n{long}\n[exit code 0]");
+        call.finish(&output(&content, Ending::Exited(Exit::Code(0))), None);
+        let cut = format!("  {}", "x".repeat(38));
+        assert_eq!(
+            shown_after(&call, 0)[1..],
+            ["  1", "      2", "  ... 2 more lines ...", "  5", &cut]
+        );
+    }
+
+    #[test]
+    fn an_interrupted_command_shows_that_instead_of_its_last_lines() {
+        let mut call = shell("make");
+        call.show_last_lines(&["one".into()]);
+        call.finish(&output("interrupted", Ending::Failed), None);
+        assert_eq!(shown_after(&call, 0)[1..], ["  interrupted"]);
+    }
+
+    #[test]
     fn only_the_marker_of_a_failed_call_is_red() {
         let mut call = shell("ls");
         let failed = output("no\n[exit code 1]", Ending::Exited(Exit::Code(1)));
@@ -296,7 +331,7 @@ mod tests {
         );
         assert_eq!(shown_after(&call, 0)[1..], [cut]);
         call.end_in_background(Ending::Exited(Exit::Code(0)));
-        assert_eq!(shown_after(&call, 0)[1..], ["  one"]);
+        assert_eq!(shown_after(&call, 0).len(), 1);
     }
 
     #[test]
