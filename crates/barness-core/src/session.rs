@@ -12,7 +12,7 @@ use crate::mode::Mode;
 use crate::model::{Message, ToolCall};
 
 const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 const MAX_RECENT_PROMPTS: i64 = 200;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -53,6 +53,7 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, PartialEq)]
 struct Summary {
     text: String,
+    position: usize,
     first_kept: usize,
 }
 
@@ -171,13 +172,14 @@ impl Session {
             .collect::<Result<_, SessionError>>()?;
         let summary = database
             .query_row(
-                "SELECT summary, first_kept_position FROM summaries
+                "SELECT summary, position, first_kept_position FROM summaries
                  WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
                 [id],
                 |row| {
                     Ok(Summary {
                         text: row.get(0)?,
-                        first_kept: row.get::<_, i64>(1)? as usize,
+                        position: row.get::<_, i64>(1)? as usize,
+                        first_kept: row.get::<_, i64>(2)? as usize,
                     })
                 },
             )
@@ -242,13 +244,33 @@ impl Session {
     }
 
     pub fn summarize(&mut self, text: String, first_kept: usize) -> Result<(), SessionError> {
+        let position = self.messages.len();
         self.database.execute(
-            "INSERT INTO summaries (session_id, first_kept_position, created_at, summary)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![self.id, first_kept as i64, now_ms(), text],
+            "INSERT INTO summaries (session_id, position, first_kept_position, created_at, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![self.id, position as i64, first_kept as i64, now_ms(), text],
         )?;
-        self.summary = Some(Summary { text, first_kept });
+        self.summary = Some(Summary {
+            text,
+            position,
+            first_kept,
+        });
         Ok(())
+    }
+
+    pub fn counted_tokens(&self) -> Option<(u32, &[Message])> {
+        let start = self.summary.as_ref().map_or(0, |summary| summary.position);
+        let messages = &self.messages[start..];
+        messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| match message {
+                Message::Assistant { context_tokens, .. } => {
+                    Some(((*context_tokens)?, &messages[index + 1..]))
+                }
+                _ => None,
+            })
     }
 
     pub fn first_unsummarized(&self) -> usize {
@@ -258,7 +280,10 @@ impl Session {
     }
 
     pub fn context(&self) -> Vec<Message> {
-        let Some(Summary { text, first_kept }) = &self.summary else {
+        let Some(Summary {
+            text, first_kept, ..
+        }) = &self.summary
+        else {
             let mut context = self.messages.clone();
             order_results_like_their_calls(&mut context);
             return context;
@@ -490,6 +515,7 @@ mod tests {
             content: "answer".into(),
             reasoning: None,
             tool_calls: Vec::new(),
+            context_tokens: None,
         };
         for message in [
             Message::system("rules"),
@@ -678,6 +704,35 @@ mod tests {
     }
 
     #[test]
+    fn tokens_counted_before_a_summary_are_ignored() {
+        let fixture = Fixture::new();
+        let mut session = fixture.create();
+        let answer = |context_tokens| Message::Assistant {
+            content: "answer".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            context_tokens,
+        };
+        let request = Message::user("request");
+        session.append(Message::system("system")).unwrap();
+        assert_eq!(session.counted_tokens(), None);
+        session.append(answer(Some(20))).unwrap();
+        session.append(request.clone()).unwrap();
+        session.append(answer(None)).unwrap();
+        let later = [request.clone(), answer(None)];
+        assert_eq!(session.counted_tokens(), Some((20, &later[..])));
+
+        session.summarize("note".into(), 1).unwrap();
+        assert_eq!(session.counted_tokens(), None);
+        drop(session);
+        let mut resumed = fixture.resume().unwrap();
+        assert_eq!(resumed.counted_tokens(), None);
+        resumed.append(answer(Some(7))).unwrap();
+        resumed.append(request.clone()).unwrap();
+        assert_eq!(resumed.counted_tokens(), Some((7, &[request][..])));
+    }
+
+    #[test]
     fn only_the_owner_can_read_the_database() {
         let fixture = Fixture::new();
         let mut session = fixture.create();
@@ -713,6 +768,7 @@ mod tests {
             content: text.into(),
             reasoning: None,
             tool_calls: Vec::new(),
+            context_tokens: None,
         };
         let log = [
             Message::system("system"),
@@ -764,6 +820,7 @@ mod tests {
                 content: String::new(),
                 reasoning: None,
                 tool_calls: calls.to_vec(),
+                context_tokens: None,
             })
             .unwrap();
         session

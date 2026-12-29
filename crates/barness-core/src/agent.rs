@@ -154,11 +154,6 @@ enum Step {
     Asked(Vec<Question>, oneshot::Receiver<Vec<String>>),
 }
 
-struct Measurement {
-    tokens: usize,
-    messages: usize,
-}
-
 pub struct Agent<M> {
     model: M,
     tools: Tools,
@@ -172,7 +167,6 @@ pub struct Agent<M> {
     events: Option<UnboundedSender<(Option<i64>, Event)>>,
     asker: Asker,
     context_window: Option<u32>,
-    measurement: Option<Measurement>,
 }
 
 impl<M: Model> Agent<M> {
@@ -197,7 +191,6 @@ impl<M: Model> Agent<M> {
             events: None,
             asker: Asker::default(),
             context_window: None,
-            measurement: None,
         }
     }
 
@@ -279,9 +272,10 @@ impl<M: Model> Agent<M> {
                 is_finished = false;
                 continue;
             }
-            on_event(self.context_used());
-            if self.summarize_if_full(&mut on_event).await? {
-                on_event(self.context_used());
+            let used = self.estimated_tokens();
+            on_event(self.context_used(used));
+            if self.summarize_if_full(used, &mut on_event).await? {
+                on_event(self.context_used(self.estimated_tokens()));
             }
             let mut messages = self.session.context();
             if empty_answers > 0 {
@@ -297,15 +291,11 @@ impl<M: Model> Agent<M> {
             let mut turn = self.respond_to(&request, &mut on_event).await?;
             make_ids_unique(&mut turn.tool_calls);
 
-            let tokens = turn.prompt_tokens + turn.completion_tokens;
-            self.measurement = Some(Measurement {
-                tokens: tokens as usize,
-                messages: self.session.messages().len(),
-            });
-            on_event(self.context_used());
+            let used = turn.context_tokens.unwrap_or(used);
+            on_event(self.context_used(used));
 
             let is_cut_off = turn.finish_reason == CUT_OFF && turn.tool_calls.is_empty();
-            if is_cut_off && self.summarize_if_full(&mut on_event).await? {
+            if is_cut_off && self.summarize_if_full(used, &mut on_event).await? {
                 continue;
             }
             let is_empty = turn.text.trim().is_empty() && turn.tool_calls.is_empty();
@@ -319,9 +309,6 @@ impl<M: Model> Agent<M> {
             }
             empty_answers = 0;
             self.session.append(turn.to_message())?;
-            if let Some(measurement) = &mut self.measurement {
-                measurement.messages = self.session.messages().len();
-            }
             if is_cut_off {
                 cut_off_answers += 1;
                 if cut_off_answers == MAX_CUT_OFF_ANSWERS {
@@ -476,6 +463,7 @@ impl<M: Model> Agent<M> {
             content: format!("{}\n\n{UNFINISHED_ANSWER}", text.trim_end()),
             reasoning: None,
             tool_calls: Vec::new(),
+            context_tokens: None,
         })
     }
 
@@ -735,12 +723,13 @@ impl<M: Model> Agent<M> {
 
     async fn summarize_if_full(
         &mut self,
+        used_tokens: u32,
         on_event: &mut (impl FnMut(Event) + Send),
     ) -> Result<bool, AgentError> {
         let Some(window) = self.context_window.map(|tokens| tokens as usize) else {
             return Ok(false);
         };
-        if self.estimated_tokens() * 100 < window * SUMMARIZE_AT_WINDOW_PERCENT {
+        if used_tokens as usize * 100 < window * SUMMARIZE_AT_WINDOW_PERCENT {
             return Ok(false);
         }
         let bytes = |percent| window * MIN_BYTES_PER_TOKEN * percent / 100;
@@ -776,27 +765,37 @@ impl<M: Model> Agent<M> {
                 continue;
             }
             self.session.summarize(summary.clone(), first_kept)?;
-            self.measurement = None;
             on_event(Event::Summarized(summary));
             return Ok(true);
         }
         Err(failure)
     }
 
-    fn context_used(&self) -> Event {
+    pub fn find_context_window(&self) -> impl Future<Output = Option<u32>> + use<M> {
+        let model = self.model.clone();
+        async move { model.context_window().await.ok().flatten() }
+    }
+
+    pub fn opened(&mut self, context_window: Option<u32>) -> Event {
+        self.context_window = self.context_window.or(context_window);
+        self.context_used(self.estimated_tokens())
+    }
+
+    fn context_used(&self, tokens: u32) -> Event {
         Event::ContextUsed(ContextUsage {
-            tokens: self.estimated_tokens() as u32,
+            tokens,
             window: self.context_window,
         })
     }
 
-    fn estimated_tokens(&self) -> usize {
-        let bytes = |messages: &[Message]| messages.iter().map(compaction::size).sum::<usize>();
-        match &self.measurement {
-            Some(Measurement { tokens, messages }) => {
-                tokens + bytes(&self.session.messages()[*messages..]) / MIN_BYTES_PER_TOKEN
-            }
-            None => bytes(&self.session.context()) / MIN_BYTES_PER_TOKEN,
+    fn estimated_tokens(&self) -> u32 {
+        let estimate = |messages: &[Message]| {
+            let bytes: usize = messages.iter().map(compaction::size).sum();
+            (bytes / MIN_BYTES_PER_TOKEN) as u32
+        };
+        match self.session.counted_tokens() {
+            Some((tokens, later)) => tokens + estimate(later),
+            None => estimate(&self.session.context()),
         }
     }
 
@@ -985,7 +984,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::sync::Mutex;
 
-    const WINDOW: u32 = 200_000;
+    pub(crate) const WINDOW: u32 = 200_000;
 
     pub(crate) struct ScriptedModel {
         turns: Mutex<VecDeque<Result<Turn, ModelError>>>,
@@ -1570,14 +1569,13 @@ pub(crate) mod tests {
     async fn reports_how_much_of_the_window_is_used_before_and_after_each_answer() {
         let fixture = Fixture::new();
         let measured = |tokens, turn| Turn {
-            prompt_tokens: tokens,
-            completion_tokens: 50,
+            context_tokens: Some(tokens),
             ..turn
         };
         let print = r#"{"command":"head -c 3000 /dev/zero | tr '\\0' x","background":false}"#;
         let model = ScriptedModel::new([
-            measured(1000, calls("shell", print)),
-            measured(1800, says("done")),
+            measured(1050, calls("shell", print)),
+            measured(1850, says("done")),
         ]);
         let mut events = Vec::new();
         fixture
@@ -1594,7 +1592,7 @@ pub(crate) mod tests {
     async fn a_full_context_is_summarized_and_the_work_continues() {
         let fixture = Fixture::new();
         let nearly_full = |mut turn: Turn| {
-            turn.prompt_tokens = WINDOW * 9 / 10;
+            turn.context_tokens = Some(WINDOW * 9 / 10);
             turn
         };
         let model = ScriptedModel::new([
@@ -1647,7 +1645,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unusable_summaries_are_retried_and_never_saved() {
         let full = || Turn {
-            prompt_tokens: WINDOW,
+            context_tokens: Some(WINDOW),
             ..calls("unknown", "{}")
         };
         let fixture = Fixture::new();
@@ -1676,7 +1674,7 @@ pub(crate) mod tests {
         let model = ScriptedModel::new([
             calls("unknown", "{}"),
             Turn {
-                prompt_tokens: WINDOW,
+                context_tokens: Some(WINDOW),
                 ..cut_off(says("half an ans"))
             },
             says("note"),
@@ -1798,7 +1796,7 @@ pub(crate) mod tests {
     async fn a_rejected_summary_request_is_retried_with_less_input() {
         let fixture = Fixture::new();
         let full = Turn {
-            prompt_tokens: WINDOW * 9 / 10,
+            context_tokens: Some(WINDOW * 9 / 10),
             ..calls("shell", r#"{"command":"echo output","background":false}"#)
         };
         let model = ScriptedModel::with_failures([

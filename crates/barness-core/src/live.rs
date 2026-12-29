@@ -116,7 +116,7 @@ async fn text_and_reasoning_stream_separately() {
         .unwrap();
     assert!(pieces.len() > 5 && pieces.concat() == turn.text);
     assert!(!turn.reasoning.is_empty() && !turn.text.contains("think>"));
-    assert!(turn.completion_tokens > 0);
+    assert!(turn.context_tokens > Some(0));
 }
 
 #[tokio::test]

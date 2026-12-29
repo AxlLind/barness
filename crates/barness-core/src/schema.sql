@@ -21,6 +21,7 @@ CREATE INDEX sessions_by_project ON sessions(project);
 CREATE TABLE summaries (
   id                  INTEGER PRIMARY KEY,
   session_id          INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  position            INTEGER NOT NULL,
   first_kept_position INTEGER NOT NULL,
   created_at          INTEGER NOT NULL,
   summary             TEXT NOT NULL

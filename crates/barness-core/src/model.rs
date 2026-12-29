@@ -27,6 +27,8 @@ pub enum Message {
         reasoning: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<u32>,
     },
     Tool {
         tool_call_id: String,
@@ -123,8 +125,7 @@ pub struct Turn {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub finish_reason: String,
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
+    pub context_tokens: Option<u32>,
 }
 
 impl Turn {
@@ -133,6 +134,7 @@ impl Turn {
             content: self.text.clone(),
             reasoning: (!self.reasoning.is_empty()).then(|| self.reasoning.clone()),
             tool_calls: self.tool_calls.clone(),
+            context_tokens: self.context_tokens,
         }
     }
 }
@@ -261,10 +263,12 @@ fn wire_message(message: &Message) -> Value {
             content,
             reasoning,
             tool_calls,
+            ..
         } => json!(Message::Assistant {
             content: content.clone(),
             reasoning: reasoning.clone(),
             tool_calls: tool_calls.iter().map(with_parseable_arguments).collect(),
+            context_tokens: None,
         }),
         message => json!(message),
     }
@@ -397,8 +401,7 @@ impl Turn {
             return Err(ModelError::Stream(error.to_string()));
         }
         if let Some(usage) = chunk.usage {
-            self.prompt_tokens = usage.prompt_tokens;
-            self.completion_tokens = usage.completion_tokens;
+            self.context_tokens = Some(usage.prompt_tokens + usage.completion_tokens);
         }
         for choice in chunk.choices {
             if let Some(text) = choice.delta.reasoning.filter(|text| !text.is_empty()) {
@@ -489,7 +492,7 @@ mod tests {
         );
         assert_eq!(turn.tool_calls[1].function.name, "shell");
         assert_eq!(turn.finish_reason, "tool_calls");
-        assert_eq!((turn.prompt_tokens, turn.completion_tokens), (7, 9));
+        assert_eq!(turn.context_tokens, Some(16));
     }
 
     #[test]
@@ -552,6 +555,17 @@ mod tests {
             assert_eq!(sent["role"], "user");
             assert!(sent["content"].as_str().unwrap().contains(expected));
         }
+    }
+
+    #[test]
+    fn the_token_count_of_an_answer_is_stored_but_not_sent() {
+        let answer = Turn {
+            context_tokens: Some(16),
+            ..Turn::default()
+        }
+        .to_message();
+        assert_eq!(json!(answer)["context_tokens"], 16);
+        assert!(wire_message(&answer).get("context_tokens").is_none());
     }
 
     #[test]

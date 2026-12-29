@@ -142,6 +142,7 @@ mod tests {
                 content: String::new(),
                 reasoning: Some("private".into()),
                 tool_calls: vec![call(id)],
+                context_tokens: None,
             },
             Message::tool_result(&call(id), crate::tools::success(output.into()), None),
         ]

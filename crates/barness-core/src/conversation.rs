@@ -127,6 +127,8 @@ async fn serve<M: Model>(
     agent.report_to(events);
     let stopper = agent.command_stopper();
     let asker = agent.asker();
+    let mut is_opening = !agent.session().messages().is_empty();
+    let mut window = pin!(agent.find_context_window());
     loop {
         let mut handled = Vec::new();
         let input = tokio::select! {
@@ -148,6 +150,11 @@ async fn serve<M: Model>(
             },
             Some((source, event)) = reported.recv() => {
                 report(progress(source, event));
+                continue;
+            }
+            window = &mut window, if is_opening => {
+                is_opening = false;
+                report(Update::Progress(agent.opened(window)));
                 continue;
             }
             Some(ended) = agent.next_ended_command() => {
@@ -265,8 +272,9 @@ impl From<Result<(), AgentError>> for Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::ContextUsage;
     use crate::agent::tests::{
-        Fixture, ScriptedModel, calls, says, shell, starts, wait_until, within_limit,
+        Fixture, ScriptedModel, WINDOW, calls, says, shell, starts, wait_until, within_limit,
     };
     use crate::commands::Exit;
     use crate::model::Turn;
@@ -343,6 +351,27 @@ mod tests {
         conversation.send("again");
         let update = wait_for_stop(&mut conversation).await;
         assert_eq!(update, stopped(Outcome::Finished, &[]));
+    }
+
+    #[tokio::test]
+    async fn a_reopened_session_tells_how_much_context_it_uses() {
+        let fixture = Fixture::new();
+        let answer = Turn {
+            context_tokens: Some(5000),
+            ..says("hi")
+        };
+        let mut conversation = start(&fixture, [answer]);
+        conversation.send("hello");
+        wait_for_stop(&mut conversation).await;
+        drop(conversation);
+
+        let mut again = start(&fixture, []);
+        let usage = ContextUsage {
+            tokens: 5000,
+            window: Some(WINDOW),
+        };
+        let expected = Update::Progress(Event::ContextUsed(usage));
+        assert_eq!(next(&mut again).await, expected);
     }
 
     #[tokio::test]
