@@ -78,7 +78,7 @@ pub enum Event {
     OutputChanged {
         id: String,
         command: u64,
-        last_lines: Vec<String>,
+        end: String,
     },
     ToolFinished {
         id: String,
@@ -478,11 +478,11 @@ impl<M: Model> Agent<M> {
         let source = self.source();
         let id = id.to_owned();
         let number = command.number;
-        command.report_last_lines(move |last_lines| {
+        command.report_output(move |end| {
             let event = Event::OutputChanged {
                 id: id.clone(),
                 command: number,
-                last_lines,
+                end,
             };
             let _ = events.send((source, event));
         });

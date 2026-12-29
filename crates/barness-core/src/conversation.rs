@@ -526,12 +526,12 @@ mod tests {
     async fn wait_for_output(conversation: &mut Conversation, expected: &str) -> Update {
         loop {
             let update = next(conversation).await;
-            if let Update::Progress(Event::OutputChanged { last_lines, .. })
+            if let Update::Progress(Event::OutputChanged { end, .. })
             | Update::SubagentProgress {
-                event: Event::OutputChanged { last_lines, .. },
+                event: Event::OutputChanged { end, .. },
                 ..
             } = &update
-                && last_lines == &[expected]
+                && end.trim_end() == expected
             {
                 return update;
             }

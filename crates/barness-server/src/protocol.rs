@@ -203,7 +203,7 @@ mod tests {
         let output = |command, line: &str| Event::OutputChanged {
             id: "a".into(),
             command,
-            last_lines: vec![line.into()],
+            end: line.into(),
         };
         let main = |command, line: &str| Update::Progress(output(command, line));
         let subagent = |line: &str| Update::SubagentProgress {

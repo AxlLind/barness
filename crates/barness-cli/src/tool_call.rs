@@ -62,8 +62,8 @@ impl ToolCall {
         }
     }
 
-    pub fn show_last_lines(&mut self, lines: &[String]) {
-        self.last_lines = last_lines(&lines.join("\n"));
+    pub fn show_last_lines(&mut self, output: &str) {
+        self.last_lines = last_lines(output);
     }
 
     pub fn end_in_background(&mut self, ending: Ending) {
@@ -272,7 +272,7 @@ mod tests {
     fn a_finished_command_is_shortened_in_the_middle_and_cut_to_the_width() {
         let mut call = shell("make");
         let long = "x".repeat(100);
-        call.show_last_lines(&["5".into()]);
+        call.show_last_lines("5");
         let content = format!("1\n\n\t2\n3\n4\n5\n{long}\n[exit code 0]");
         call.finish(&output(&content, Ending::Exited(Exit::Code(0))), None);
         let cut = format!("  {}", "x".repeat(38));
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn an_interrupted_command_shows_that_instead_of_its_last_lines() {
         let mut call = shell("make");
-        call.show_last_lines(&["one".into()]);
+        call.show_last_lines("one");
         call.finish(&output("interrupted", Ending::Failed), None);
         assert_eq!(shown_after(&call, 0)[1..], ["  interrupted"]);
     }
@@ -321,8 +321,8 @@ mod tests {
     fn the_last_lines_are_shown_until_the_call_ends() {
         let mut call = shell("make");
         let long = "日".repeat(30);
-        let written = ["one", "\x1b[32mtwo\x1b[0m", "\x1b[0m", &long];
-        call.show_last_lines(&written.map(String::from));
+        let written = ["one", "\x1b[32mtwo\x1b[0m\r\x1b[K", "\x1b[0m", &long];
+        call.show_last_lines(&written.join("\n"));
         let cut = format!("  {}", "日".repeat(19));
         assert_eq!(shown_after(&call, 0)[1..], ["  one", "  two", &cut]);
         call.finish(

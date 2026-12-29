@@ -82,16 +82,12 @@ impl Page {
                 let call = ToolCall::new(id, name, arguments, *at);
                 self.entries.push(Entry::Call(call));
             }
-            Event::OutputChanged {
-                id,
-                command,
-                last_lines,
-            } => {
+            Event::OutputChanged { id, command, end } => {
                 let call = self.changing_calls().find(|call| {
                     call.is_background_command(*command) || call.is_running() && call.id == *id
                 });
                 if let Some(call) = call {
-                    call.show_last_lines(last_lines);
+                    call.show_last_lines(end);
                 }
             }
             Event::ToolFinished {
@@ -493,7 +489,7 @@ mod tests {
         let written = |command, line: &str| Event::OutputChanged {
             id: "a".into(),
             command,
-            last_lines: vec![line.into()],
+            end: line.into(),
         };
         let mut page = Page::default();
         page.replay(&[

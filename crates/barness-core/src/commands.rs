@@ -22,9 +22,7 @@ use crate::tools::Ending;
 
 const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
 const REPORT_INTERVAL: Duration = Duration::from_millis(250);
-const MAX_LAST_LINES: usize = 5;
-const MAX_LAST_LINES_BYTES: usize = 8 * 1024;
-const MAX_LAST_LINE_CHARS: usize = 500;
+const MAX_REPORTED_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Exit {
@@ -89,18 +87,14 @@ impl RunningCommand {
         })
     }
 
-    pub fn report_last_lines(&mut self, report: impl Fn(Vec<String>) + Send + 'static) {
+    pub fn report_output(&mut self, report: impl Fn(String) + Send + 'static) {
         let output = self.output.clone();
         let has_output = self.has_output.clone();
         let work = tokio::spawn(async move {
-            let mut reported = Vec::new();
             loop {
                 has_output.notified().await;
-                let lines = lock(&output).last_lines();
-                if lines != reported {
-                    report(lines.clone());
-                    reported = lines;
-                }
+                let end = lock(&output).end();
+                report(end);
                 tokio::time::sleep(REPORT_INTERVAL).await;
             }
         });
@@ -307,26 +301,20 @@ impl Output {
         self.omitted += excess;
     }
 
-    fn last_lines(&self) -> Vec<String> {
+    fn end(&self) -> String {
         let head = match self.omitted {
             0 => &self.head[..],
             _ => &[],
         };
-        let mut last: Vec<u8> = head
+        let kept = head.len() + self.tail.len();
+        let skipped = kept.saturating_sub(MAX_REPORTED_BYTES);
+        let end: Vec<u8> = head
             .iter()
             .chain(&self.tail)
-            .rev()
-            .take(MAX_LAST_LINES_BYTES)
+            .skip(skipped)
             .copied()
             .collect();
-        last.reverse();
-        let text = String::from_utf8_lossy(&last);
-        let mut lines: Vec<String> = text
-            .lines()
-            .filter_map(|line| line.rsplit('\r').find(|state| !state.trim().is_empty()))
-            .map(|line| line.chars().take(MAX_LAST_LINE_CHARS).collect())
-            .collect();
-        lines.split_off(lines.len().saturating_sub(MAX_LAST_LINES))
+        String::from_utf8_lossy(&end).into_owned()
     }
 
     fn shown(&self, path: &str) -> String {
@@ -352,28 +340,16 @@ impl Output {
 mod tests {
     use super::*;
 
-    fn last_lines(max_shown_bytes: usize, written: &str) -> Vec<String> {
-        let mut output = Output::new(tempfile::tempfile().unwrap(), max_shown_bytes);
-        output.push(written.as_bytes());
-        output.last_lines()
-    }
-
     #[test]
-    fn the_last_lines_skip_blank_ones_and_earlier_states_of_a_progress_bar() {
-        assert_eq!(last_lines(100, ""), [""; 0]);
-        assert_eq!(
-            last_lines(100, "1\n2\n3\n4\n\n5\r\n6"),
-            ["2", "3", "4", "5", "6"]
-        );
-        assert_eq!(last_lines(100, "get\n10%\r20%\r30%\r"), ["get", "30%"]);
-    }
-
-    #[test]
-    fn the_last_lines_are_joined_from_both_kept_parts_unless_some_is_missing() {
-        assert_eq!(last_lines(8, "abcdef\ng"), ["abcdef", "g"]);
-        assert_eq!(last_lines(8, "abcdefgh\ni\n"), ["h", "i"]);
-        let long = "x".repeat(2 * MAX_LAST_LINE_CHARS);
-        assert_eq!(last_lines(10_000, &long)[0].len(), MAX_LAST_LINE_CHARS);
+    fn the_end_is_joined_from_both_kept_parts_unless_some_is_missing() {
+        for (max_shown_bytes, written, expected) in [
+            (8, "abcdef\ng", "abcdef\ng"),
+            (8, "abcdefgh\ni\n", "h\ni\n"),
+        ] {
+            let mut output = Output::new(tempfile::tempfile().unwrap(), max_shown_bytes);
+            output.push(written.as_bytes());
+            assert_eq!(output.end(), expected);
+        }
     }
 
     #[tokio::test]
@@ -385,12 +361,12 @@ mod tests {
         let mut command = RunningCommand::start(shell, script, folder.path(), 1_000).unwrap();
         let reports = Arc::new(Mutex::new(Vec::new()));
         let told = reports.clone();
-        command.report_last_lines(move |lines| lock(&told).push(lines));
+        command.report_output(move |end| lock(&told).push(end));
         let started = std::time::Instant::now();
         command.wait().await.unwrap();
         let most = started.elapsed().as_millis() / REPORT_INTERVAL.as_millis() + 1;
         let reports = lock(&reports);
         assert!(reports.len() > 1 && reports.len() as u128 <= most);
-        assert_eq!(*reports.last().unwrap(), ["96", "97", "98", "99", "100"]);
+        assert!(reports.last().unwrap().ends_with("99\n100\n"));
     }
 }
