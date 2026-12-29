@@ -173,7 +173,7 @@ async fn read_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     loop {
         let length = stream.read(&mut buffer).await?;
         if length == 0 {
-            return Ok(request);
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         request.extend_from_slice(&buffer[..length]);
         let text = String::from_utf8_lossy(&request);
