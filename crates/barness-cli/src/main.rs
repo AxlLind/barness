@@ -6,6 +6,7 @@ mod last_answer;
 mod markdown;
 mod page;
 mod spinner;
+mod start;
 mod status;
 mod subagents;
 mod table;
@@ -123,7 +124,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => None,
     };
-    tui::converse(&client, conversation, orchestrator).await
+    tui::converse(&client, &home, conversation, orchestrator).await
 }
 
 async fn control(client: &Client, action: Action, home: &Path) -> Result<String, Box<dyn Error>> {

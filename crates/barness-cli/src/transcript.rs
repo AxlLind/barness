@@ -325,7 +325,7 @@ pub fn prompt_preview(prompt: &str) -> String {
         .collect()
 }
 
-fn describe_age(age: Duration) -> String {
+pub fn describe_age(age: Duration) -> String {
     let minutes = age.as_secs() / 60;
     match minutes {
         0 => "just now".into(),

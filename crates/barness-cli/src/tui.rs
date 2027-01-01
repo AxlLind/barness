@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::io::{self, Write, stdout};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
@@ -30,13 +31,14 @@ use crate::is_exit_command;
 use crate::last_answer::LastAnswer;
 use crate::page::Page;
 use crate::spinner;
+use crate::start::{self, Start};
 use crate::status::{self, Status};
 use crate::subagents::Subagents;
 use crate::theme;
 use crate::tool_call::describe_elapsed;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_background_commands, describe_sessions, describe_skills,
-    printable,
+    printable, project_name,
 };
 use crate::usage;
 
@@ -49,6 +51,9 @@ const TICK: Duration = Duration::from_millis(20);
 const MIN_BAR_WIDTH: u16 = 80;
 const IDLE_STATUS: &str = "enter to send · ctrl-c to leave";
 const IDLE_HINT: &str = "/ commands · @ files · shift-tab plan/build";
+const START_HINT: &str = "what should we build or break?";
+const MAX_START_WIDTH: u16 = 72;
+const MIN_BANNER_SCREEN_HEIGHT: u16 = 20;
 const WORKING_HINT: &str = "steer the agent…";
 const MODE_HINT: &str = "the new mode applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
@@ -61,12 +66,14 @@ const INTERRUPTED: &str = "the last run was interrupted; tell the agent to conti
 
 pub async fn converse(
     client: &Client,
+    home: &Path,
     mut conversation: Option<Conversation>,
     orchestrator: Option<i64>,
 ) -> Result<(), Box<dyn Error>> {
     let project = client.project().await?;
+    let folder = project_name(&project.folder, home);
     let mut completer = Completer::new(client, project.folder);
-    let mut screen = Screen::open(Input::new(project.recent_prompts))?;
+    let mut screen = Screen::open(Input::new(project.recent_prompts), folder)?;
     if let Some(opened) = &mut conversation {
         let _ = opened.attend().await;
     }
@@ -78,6 +85,7 @@ pub async fn converse(
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_changed = true;
     'open: loop {
+        is_changed |= screen.refresh_start(client).await;
         if is_changed || screen.run.is_some() || screen.has_old_times() {
             screen.draw()?;
         }
@@ -142,6 +150,30 @@ pub async fn converse(
                     _ => {}
                 }
             }
+            if let Some(start) = &mut screen.start
+                && screen.input.is_empty()
+                && let Event::Key(key) = &event
+                && key.kind != KeyEventKind::Release
+                && key.modifiers.is_empty()
+            {
+                match (key.code, start.chosen()) {
+                    (KeyCode::Down, _) => {
+                        start.choose_next();
+                        continue;
+                    }
+                    (KeyCode::Up, Some(_)) => {
+                        start.choose_previous();
+                        continue;
+                    }
+                    (KeyCode::Enter, Some(number)) => {
+                        if let Some(opened) = screen.resume(client, number).await {
+                            conversation = Some(opened);
+                        }
+                        continue;
+                    }
+                    _ => start.choose_none(),
+                }
+            }
             let last_notice = screen.notice.take();
             let action = screen.input.handle(event);
             if matches!(action, Some(Action::Submit(_))) {
@@ -201,13 +233,11 @@ pub async fn converse(
                         conversation = None;
                         screen.introduce(None);
                     }
-                    Some(SessionCommand::Resume(number)) => match client.resume(number).await {
-                        Ok(opened) => {
-                            conversation = Some(attended(opened).await);
-                            screen.introduce(conversation.as_ref());
+                    Some(SessionCommand::Resume(number)) => {
+                        if let Some(opened) = screen.resume(client, number).await {
+                            conversation = Some(opened);
                         }
-                        Err(error) => screen.print_error(&error.to_string()),
-                    },
+                    }
                 },
                 Some(Action::SwitchMode) => screen.switch_mode(),
                 Some(Action::WatchNext) => screen.subagents.watch_next(),
@@ -382,6 +412,8 @@ struct Screen {
     drawn: Instant,
     terminal: DefaultTerminal,
     input: Input,
+    folder: String,
+    start: Option<Start>,
     page: Page,
     last_answer: LastAnswer,
     usage: Option<ContextUsage>,
@@ -395,7 +427,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(input: Input) -> io::Result<Self> {
+    fn open(input: Input, folder: String) -> io::Result<Self> {
         let background_crashes = handle_crashes();
         enable_raw_mode()?;
         execute!(
@@ -409,6 +441,8 @@ impl Screen {
             drawn: Instant::now(),
             terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
             input,
+            folder,
+            start: None,
             page: Page::default(),
             last_answer: LastAnswer::default(),
             usage: None,
@@ -425,6 +459,7 @@ impl Screen {
     fn introduce(&mut self, conversation: Option<&Conversation>) {
         self.usage = None;
         self.finished_in = None;
+        self.start = None;
         self.page = Page::with_banner();
         self.last_answer = LastAnswer::default();
         self.run = None;
@@ -436,6 +471,8 @@ impl Screen {
             .unwrap_or_default();
         tell_terminal(Status::Idle);
         let Some(conversation) = conversation else {
+            self.start = Some(Start::new(self.folder.clone()));
+            self.page = Page::default();
             return;
         };
         self.announce(conversation);
@@ -464,6 +501,8 @@ impl Screen {
     async fn start(&mut self, client: &Client) -> Option<Conversation> {
         match client.start().await {
             Ok(conversation) => {
+                self.start = None;
+                self.page = Page::with_banner();
                 self.announce(&conversation);
                 Some(attended(conversation).await)
             }
@@ -472,6 +511,28 @@ impl Screen {
                 None
             }
         }
+    }
+
+    async fn resume(&mut self, client: &Client, session: i64) -> Option<Conversation> {
+        match client.resume(session).await {
+            Ok(opened) => {
+                let opened = attended(opened).await;
+                self.introduce(Some(&opened));
+                Some(opened)
+            }
+            Err(error) => {
+                self.print_error(&error.to_string());
+                None
+            }
+        }
+    }
+
+    async fn refresh_start(&mut self, client: &Client) -> bool {
+        let Some(start) = self.start.as_mut().filter(|start| start.is_outdated()) else {
+            return false;
+        };
+        start.refresh(client.sessions().await.ok());
+        true
     }
 
     fn scroll(&mut self, event: &Event) -> bool {
@@ -714,6 +775,7 @@ impl Screen {
         self.input.hint(match (&self.form, &self.run) {
             (Some(form), _) => form.hint(),
             (None, Some(_)) => WORKING_HINT,
+            (None, None) if self.start.is_some() => START_HINT,
             (None, None) => IDLE_HINT,
         });
         let Self {
@@ -724,8 +786,15 @@ impl Screen {
             subagents,
             mode,
             form,
+            start,
+            notice,
             ..
         } = self;
+        if let Some(start) = start {
+            let notice = notice.map(|(_, text)| text);
+            terminal.draw(|frame| draw_start(frame, start, page, input, *mode, notice))?;
+            return Ok(());
+        }
         let page = subagents.watched_page().unwrap_or(page);
         terminal.draw(|frame| draw(frame, page, input, form.as_ref(), *mode, status, *usage))?;
         Ok(())
@@ -752,31 +821,18 @@ fn draw(
     status: Line,
     usage: Option<ContextUsage>,
 ) {
-    let color = theme::mode(mode);
     let usage = match usage {
         Some(usage) if frame.area().width >= MIN_BAR_WIDTH => usage::describe_with_bar(usage),
         Some(usage) => usage::describe(usage),
         None => Line::default(),
     };
-    let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
     let [page_area, _, input_area, status_row] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
-        Constraint::Length(input_height + 2),
+        Constraint::Length(input_height(input)),
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let border = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::LINE)
-        .padding(Padding::horizontal(1))
-        .title(Line::from(vec![
-            "─ ".fg(theme::LINE),
-            mode.name().fg(color).bold(),
-            " ".into(),
-        ]));
-    let [marker, text] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)])
-        .areas(border.inner(input_area));
     let [status_area, _, usage_area] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(1),
@@ -789,13 +845,92 @@ fn draw(
         draw_suggestions(frame, input, page_area);
     }
     if let Some(form) = form {
-        draw_form(frame, form, color, page_area);
+        draw_form(frame, form, theme::mode(mode), page_area);
     }
+    draw_input(frame, input, mode, input_area);
+    frame.render_widget(status.dim(), status_area);
+    frame.render_widget(usage.dim(), usage_area);
+}
+
+fn input_height(input: &Input) -> u16 {
+    (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT) + 2
+}
+
+fn draw_input(frame: &mut Frame, input: &Input, mode: Mode, input_area: Rect) {
+    let color = theme::mode(mode);
+    let border = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::LINE)
+        .padding(Padding::horizontal(1))
+        .title(Line::from(vec![
+            "─ ".fg(theme::LINE),
+            mode.name().fg(color).bold(),
+            " ".into(),
+        ]));
+    let [marker, text] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)])
+        .areas(border.inner(input_area));
     frame.render_widget(border, input_area);
     frame.render_widget(Line::from("❯ ").bold().fg(color), marker);
     frame.render_widget(&input.area, text);
-    frame.render_widget(status.dim(), status_area);
-    frame.render_widget(usage.dim(), usage_area);
+}
+
+fn draw_start(
+    frame: &mut Frame,
+    start: &Start,
+    page: &mut Page,
+    input: &Input,
+    mode: Mode,
+    notice: Option<&'static str>,
+) {
+    let [screen, keys_row, _] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+    let [_, column, _] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Max(MAX_START_WIDTH),
+        Constraint::Fill(1),
+    ])
+    .areas(screen);
+    let (heading, top) = match frame.area().height >= MIN_BANNER_SCREEN_HEIGHT {
+        true => (start.heading(column.width), frame.area().height / 9),
+        false => (Vec::new(), 0),
+    };
+    let heading_gap = if heading.is_empty() { 0 } else { 2 };
+    let [_, heading_area, _, input_area, _, below] = Layout::vertical([
+        Constraint::Length(top),
+        Constraint::Length(heading.len() as u16),
+        Constraint::Length(heading_gap),
+        Constraint::Length(input_height(input)),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(column);
+    let list = start.list(below.width, below.height, SystemTime::now());
+    let [list_area, _, page_area] = Layout::vertical([
+        Constraint::Length(list.len() as u16),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(below);
+    let keys = match notice {
+        Some(notice) => Line::from(notice).dim().centered(),
+        None => start::keys(keys_row.width),
+    };
+
+    frame.render_widget(Paragraph::new(heading), heading_area);
+    draw_input(frame, input, mode, input_area);
+    frame.render_widget(Paragraph::new(list), list_area);
+    page.draw(frame, page_area);
+    if !input.suggestions.is_empty() {
+        let rows = input.suggestions.len().min(MAX_SHOWN_SUGGESTIONS) as u16;
+        let height = rows.min(below.height);
+        frame.render_widget(Clear, below);
+        draw_suggestions(frame, input, Rect { height, ..below });
+    }
+    frame.render_widget(keys, keys_row);
 }
 
 fn draw_form(frame: &mut Frame, form: &Form, color: Color, page_area: Rect) {
@@ -948,6 +1083,31 @@ mod tests {
                 "  ❯ a  first                  "
             ]
         );
+    }
+
+    #[test]
+    fn suggestions_take_the_place_of_the_sessions_on_the_start_screen() {
+        let mut page = Page::default();
+        page.print(vec![Piece::new(Tone::Output, "a note\n")]);
+        let start = Start::new("~/project".into());
+        let mut input = Input::new(Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        let mut shown = |input: &Input| {
+            terminal
+                .draw(|frame| draw_start(frame, &start, &mut page, input, Mode::Plan, None))
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        let before = shown(&input);
+        for text in ["█▄▄ ▄▀█", "~/project", "─ plan ─", "a note", "/ commands"] {
+            assert!(before.contains(text), "{text} in {before}");
+        }
+        input.offer(vec![Suggestion {
+            text: "/new".into(),
+            note: "start over".into(),
+        }]);
+        let after = shown(&input);
+        assert!(after.contains("start over") && !after.contains("a note"));
     }
 
     #[test]
