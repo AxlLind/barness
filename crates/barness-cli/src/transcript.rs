@@ -2,8 +2,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use barness_server::{
-    BackgroundCommand, ContextUsage, Delta, Ending, Event, Exit, FoundSkills, ListedSession,
-    Outcome, ToolOutput,
+    BackgroundCommand, Delta, Ending, Event, Exit, FoundSkills, ListedSession, Outcome, ToolOutput,
 };
 use ratatui::style::{Color, Style};
 use serde_json::Value;
@@ -196,17 +195,6 @@ impl Transcript {
     }
 }
 
-pub fn describe_usage(usage: ContextUsage) -> String {
-    let tokens = compact(usage.tokens);
-    match usage.window {
-        Some(window) if window > 0 => {
-            let percent = 100.0 * f64::from(usage.tokens) / f64::from(window);
-            format!("{tokens} / {} ({percent:.0}%)", compact(window))
-        }
-        _ => format!("{tokens} tokens"),
-    }
-}
-
 pub fn describe_sessions(sessions: &[ListedSession]) -> String {
     if sessions.is_empty() {
         return "no sessions in this project yet".into();
@@ -335,16 +323,6 @@ fn describe_age(age: Duration) -> String {
         60..1440 => format!("{}h ago", minutes / 60),
         _ => format!("{}d ago", minutes / 1440),
     }
-}
-
-fn compact(count: u32) -> String {
-    let (divisor, unit) = match count {
-        0..1_000 => return count.to_string(),
-        1_000..999_950 => (1e3, "k"),
-        _ => (1e6, "M"),
-    };
-    let number = format!("{:.1}", f64::from(count) / divisor);
-    format!("{}{unit}", number.trim_end_matches(".0"))
 }
 
 pub fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
@@ -578,19 +556,6 @@ mod tests {
             ),
         ] {
             assert_eq!(joined(&describe_call(name, arguments)), expected);
-        }
-    }
-
-    #[test]
-    fn usage_shows_tokens_window_and_percentage() {
-        for (tokens, window, expected) in [
-            (950, Some(32_768), "950 / 32.8k (3%)"),
-            (18_240, Some(32_768), "18.2k / 32.8k (56%)"),
-            (100_000, Some(200_000), "100k / 200k (50%)"),
-            (999_999, Some(1_000_000), "1M / 1M (100%)"),
-            (1_234, None, "1.2k tokens"),
-        ] {
-            assert_eq!(describe_usage(ContextUsage { tokens, window }), expected);
         }
     }
 

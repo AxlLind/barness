@@ -9,9 +9,11 @@ mod spinner;
 mod status;
 mod subagents;
 mod table;
+mod theme;
 mod tool_call;
 mod transcript;
 mod tui;
+mod usage;
 
 use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};

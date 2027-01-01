@@ -38,6 +38,11 @@ impl Input {
         self.area.is_empty()
     }
 
+    pub fn hint(&mut self, hint: &str) {
+        self.area.set_placeholder_text(hint);
+        self.area.set_placeholder_style(Style::new().dim());
+    }
+
     pub fn clear(&mut self) {
         self.shown_entry = self.history.len();
         self.area = text_area("");

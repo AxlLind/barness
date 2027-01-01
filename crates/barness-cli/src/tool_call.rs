@@ -172,7 +172,7 @@ fn cut(line: &str, width: u16) -> String {
         .collect()
 }
 
-fn describe_elapsed(elapsed: Duration) -> String {
+pub fn describe_elapsed(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     match seconds {
         0..60 => format!("{seconds}s"),

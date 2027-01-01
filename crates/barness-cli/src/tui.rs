@@ -5,8 +5,8 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{panic, thread};
 
 use barness_server::{
-    BackgroundCommand, Client, ClientError, Conversation, Event as AgentEvent, Mode, Outcome,
-    Prompt, Update,
+    BackgroundCommand, Client, ClientError, ContextUsage, Conversation, Event as AgentEvent, Mode,
+    Outcome, Prompt, Update,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
@@ -16,10 +16,10 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use tokio::time::MissedTickBehavior;
 
@@ -32,10 +32,13 @@ use crate::page::Page;
 use crate::spinner;
 use crate::status::{self, Status};
 use crate::subagents::Subagents;
+use crate::theme;
+use crate::tool_call::describe_elapsed;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_background_commands, describe_sessions, describe_skills,
-    describe_usage, printable,
+    printable,
 };
+use crate::usage;
 
 const MAX_INPUT_HEIGHT: u16 = 10;
 const MAX_SHOWN_SUGGESTIONS: usize = 10;
@@ -43,11 +46,14 @@ const WHEEL_ROWS: isize = 3;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 const ELAPSED_STEP: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(20);
-const IDLE_STATUS: &str =
-    "enter to send · shift-tab plan/build · / commands · @ files · ctrl-c to leave";
+const MIN_BAR_WIDTH: u16 = 80;
+const IDLE_STATUS: &str = "enter to send · ctrl-c to leave";
+const IDLE_HINT: &str = "/ commands · @ files · shift-tab plan/build";
+const WORKING_HINT: &str = "steer the agent…";
+const FORM_HINT: &str = "or type your own answer";
 const MODE_HINT: &str = "the new mode applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
-const FORM_STATUS: &str = "↑↓ choose · enter to answer · esc to stop";
+const FORM_STATUS: &str = " · ↑↓ choose · enter to answer · esc to stop";
 const NO_COMMANDS: &str = "no background commands are running";
 const NO_SUCH_COMMAND: &str = "no background command with that number is running";
 const OUTDATED_SERVER: &str = "the server is from an older build and will be replaced \
@@ -306,7 +312,7 @@ struct Run {
 impl Run {
     fn status(&self, subagents: usize, commands: usize) -> Line<'static> {
         let elapsed = self.started.elapsed().unwrap_or_default();
-        let mut details = format!(" {}s", elapsed.as_secs());
+        let mut details = format!(" {}", describe_elapsed(elapsed));
         match subagents {
             0 => {}
             1 => details.push_str(" · 1 subagent, tab to watch"),
@@ -317,12 +323,25 @@ impl Run {
         }
         match &self.queued {
             Some(message) => details.push_str(&format!(" · queued: {}", printable(message))),
-            None => details.push_str(" · enter to steer · esc esc to stop"),
+            None => details.push_str(" · esc esc to stop"),
         }
         let mut status = spinner::working(elapsed);
         status.push(details.replace('\n', " ").into());
         status.into()
     }
+}
+
+fn describe_rest(finished_in: Option<Duration>, commands: usize) -> Line<'static> {
+    let mut status = Line::default();
+    if let Some(elapsed) = finished_in {
+        status.push_span("finished".fg(theme::GOOD).not_dim());
+        status.push_span(format!(" in {} · ", describe_elapsed(elapsed)));
+    }
+    status.push_span(match commands {
+        0 => IDLE_STATUS.into(),
+        _ => format!("{} running, /stop to end", describe_commands(commands)),
+    });
+    status
 }
 
 fn describe_commands(count: usize) -> String {
@@ -366,7 +385,8 @@ struct Screen {
     input: Input,
     page: Page,
     last_answer: LastAnswer,
-    usage: String,
+    usage: Option<ContextUsage>,
+    finished_in: Option<Duration>,
     notice: Option<(Instant, &'static str)>,
     run: Option<Run>,
     form: Option<Form>,
@@ -392,7 +412,8 @@ impl Screen {
             input,
             page: Page::default(),
             last_answer: LastAnswer::default(),
-            usage: String::new(),
+            usage: None,
+            finished_in: None,
             notice: None,
             run: None,
             form: None,
@@ -403,7 +424,8 @@ impl Screen {
     }
 
     fn introduce(&mut self, conversation: Option<&Conversation>) {
-        self.usage.clear();
+        self.usage = None;
+        self.finished_in = None;
         self.page = Page::with_banner();
         self.last_answer = LastAnswer::default();
         self.run = None;
@@ -570,6 +592,12 @@ impl Screen {
         {
             self.input.put_back(&std::mem::take(unread).join("\n"));
         }
+        let started = self.run.as_ref().map(|run| run.started);
+        if let Update::Stopped { outcome, .. } = &update
+            && *outcome == Outcome::Finished
+        {
+            self.finished_in = started.and_then(|started| started.elapsed().ok());
+        }
         self.show(update);
     }
 
@@ -582,6 +610,7 @@ impl Screen {
                     transcript: Transcript::new(),
                     queued: None,
                 });
+                self.finished_in = None;
                 self.subagents = Subagents::default();
                 self.last_answer.is_finished = true;
                 tell_terminal(Status::Working(prompt.as_deref().unwrap_or_default()));
@@ -607,7 +636,7 @@ impl Screen {
                 }
                 self.last_answer.follow(&event);
                 if let AgentEvent::ContextUsed(usage) = event {
-                    self.usage = describe_usage(usage);
+                    self.usage = Some(usage);
                 }
                 if let AgentEvent::CommandsRunning(commands) = &event {
                     self.commands = commands
@@ -664,19 +693,31 @@ impl Screen {
         self.page.has_changing_calls() && self.drawn.elapsed() >= ELAPSED_STEP
     }
 
+    fn status(&self) -> Line<'static> {
+        if let Some((_, notice)) = self.notice {
+            return notice.into();
+        }
+        if self.form.is_some() {
+            let waiting = "waiting for you".fg(theme::mode(self.mode)).not_dim();
+            return vec![waiting, FORM_STATUS.into()].into();
+        }
+        if let Some(watching) = self.subagents.status() {
+            return watching.into();
+        }
+        match &self.run {
+            Some(run) => run.status(self.subagents.working(), self.commands.len()),
+            None => describe_rest(self.finished_in, self.commands.len()),
+        }
+    }
+
     fn draw(&mut self) -> io::Result<()> {
         self.drawn = Instant::now();
-        let status = match (self.notice, self.subagents.status(), &self.run) {
-            (Some((_, notice)), _, _) => notice.into(),
-            _ if self.form.is_some() => FORM_STATUS.into(),
-            (None, Some(watching), _) => watching.into(),
-            (None, None, Some(run)) => run.status(self.subagents.working(), self.commands.len()),
-            (None, None, None) if !self.commands.is_empty() => {
-                let commands = describe_commands(self.commands.len());
-                format!("{commands} running, /stop to end · enter to send · ctrl-c to leave").into()
-            }
-            (None, None, None) => IDLE_STATUS.into(),
-        };
+        let status = self.status();
+        self.input.hint(match (&self.form, &self.run) {
+            (Some(_), _) => FORM_HINT,
+            (None, Some(_)) => WORKING_HINT,
+            (None, None) => IDLE_HINT,
+        });
         let Self {
             terminal,
             input,
@@ -688,7 +729,7 @@ impl Screen {
             ..
         } = self;
         let page = subagents.watched_page().unwrap_or(page);
-        terminal.draw(|frame| draw(frame, page, input, form.as_ref(), *mode, status, usage))?;
+        terminal.draw(|frame| draw(frame, page, input, form.as_ref(), *mode, status, *usage))?;
         Ok(())
     }
 }
@@ -711,28 +752,39 @@ fn draw(
     form: Option<&Form>,
     mode: Mode,
     status: Line,
-    usage: &str,
+    usage: Option<ContextUsage>,
 ) {
-    let color = match mode {
-        Mode::Build => Color::Cyan,
-        Mode::Plan => Color::Yellow,
+    let color = theme::mode(mode);
+    let usage = match usage {
+        Some(usage) if frame.area().width >= MIN_BAR_WIDTH => usage::describe_with_bar(usage),
+        Some(usage) => usage::describe(usage),
+        None => Line::default(),
     };
     let input_height = (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT);
-    let [page_area, line, input_row, status_row] = Layout::vertical([
+    let [page_area, _, input_area, status_row] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(1),
-        Constraint::Length(input_height),
+        Constraint::Length(input_height + 2),
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let [marker, text] =
-        Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)]).areas(input_row);
+    let border = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(theme::LINE)
+        .padding(Padding::horizontal(1))
+        .title(Line::from(vec![
+            "─ ".fg(theme::LINE),
+            mode.name().fg(color).bold(),
+            " ".into(),
+        ]));
+    let [marker, text] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)])
+        .areas(border.inner(input_area));
     let [status_area, _, usage_area] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(1),
-        Constraint::Length(Line::from(usage).width() as u16),
+        Constraint::Length(usage.width() as u16),
     ])
-    .areas(status_row);
+    .areas(status_row.inner(Margin::new(2, 0)));
 
     page.draw(frame, page_area);
     if !input.suggestions.is_empty() {
@@ -741,19 +793,11 @@ fn draw(
     if let Some(form) = form {
         draw_form(frame, form, page_area);
     }
-    let border = Block::new()
-        .borders(Borders::TOP)
-        .border_style(Style::new().dim())
-        .title(Line::from(vec![
-            "─ ".dim(),
-            mode.name().fg(color),
-            " ".into(),
-        ]));
-    frame.render_widget(border, line);
-    frame.render_widget(Line::from("> ").bold().fg(color), marker);
+    frame.render_widget(border, input_area);
+    frame.render_widget(Line::from("❯ ").bold().fg(color), marker);
     frame.render_widget(&input.area, text);
     frame.render_widget(status.dim(), status_area);
-    frame.render_widget(Line::from(usage).dim(), usage_area);
+    frame.render_widget(usage.dim(), usage_area);
 }
 
 fn draw_form(frame: &mut Frame, form: &Form, page_area: Rect) {
@@ -850,7 +894,7 @@ mod tests {
     }
 
     fn screen_with(page: &mut Page, input: &Input, form: Option<&Form>, mode: Mode) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(20, 6)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
         terminal
             .draw(|frame| {
                 draw(
@@ -860,13 +904,16 @@ mod tests {
                     form,
                     mode,
                     "working a long time".into(),
-                    "9k (3%)",
+                    Some(ContextUsage {
+                        tokens: 9_000,
+                        window: Some(300_000),
+                    }),
                 )
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..6)
-            .map(|y| (0..20).map(|x| buffer[(x, y)].symbol()).collect())
+        (0..8)
+            .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
     }
 
@@ -878,9 +925,11 @@ mod tests {
         }
         let rows = screen(&mut page, &Input::new(Vec::new()), Mode::Plan);
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
-        assert_eq!(rows[3], format!("─ plan {}", "─".repeat(13)));
-        assert!(rows[4].starts_with("> "));
-        assert_eq!(rows[5], "working a lo 9k (3%)");
+        assert_eq!(rows[3].trim(), "");
+        assert_eq!(rows[4], format!("╭─ plan {}╮", "─".repeat(21)));
+        assert!(rows[5].starts_with("│ ❯ ") && rows[5].ends_with(" │"));
+        assert_eq!(rows[6], format!("╰{}╯", "─".repeat(28)));
+        assert_eq!(rows[7], "  working a long  3% of 300k  ");
     }
 
     #[test]
@@ -901,11 +950,38 @@ mod tests {
         assert_eq!(
             shown[..3],
             [
-                "────────────────────",
-                "Which?              ",
-                "› 1 a  first        "
+                "──────────────────────────────",
+                "Which?                        ",
+                "› 1 a  first                  "
             ]
         );
+    }
+
+    #[test]
+    fn a_hint_fills_the_input_until_something_is_typed() {
+        let mut input = Input::new(Vec::new());
+        input.hint(WORKING_HINT);
+        let empty = screen(&mut Page::default(), &input, Mode::Build).concat();
+        assert!(empty.contains(WORKING_HINT));
+        input.put_back("hi");
+        let typed = screen(&mut Page::default(), &input, Mode::Build).concat();
+        assert!(typed.contains("❯ hi") && !typed.contains(WORKING_HINT));
+    }
+
+    #[test]
+    fn at_rest_the_status_tells_how_long_the_run_took_and_what_still_runs() {
+        let took = Some(Duration::from_secs(91));
+        for (finished_in, commands, expected) in [
+            (None, 0, IDLE_STATUS.to_owned()),
+            (took, 0, format!("finished in 1m 31s · {IDLE_STATUS}")),
+            (
+                took,
+                1,
+                "finished in 1m 31s · 1 background command running, /stop to end".into(),
+            ),
+        ] {
+            assert_eq!(describe_rest(finished_in, commands).to_string(), expected);
+        }
     }
 
     #[test]
