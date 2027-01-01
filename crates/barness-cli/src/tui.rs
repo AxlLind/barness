@@ -786,7 +786,7 @@ fn draw(
     ])
     .areas(status_row.inner(Margin::new(2, 0)));
 
-    page.draw(frame, page_area);
+    page.draw(frame, page_area.inner(Margin::new(2, 0)));
     if !input.suggestions.is_empty() {
         draw_suggestions(frame, input, page_area);
     }

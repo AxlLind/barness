@@ -4,13 +4,13 @@ use std::time::{Duration, SystemTime};
 use barness_server::{
     BackgroundCommand, Delta, Ending, Event, Exit, FoundSkills, ListedSession, Outcome, ToolOutput,
 };
-use ratatui::style::{Color, Style};
+use ratatui::style::Style;
 use serde_json::Value;
+
+use crate::theme;
 
 const MAX_SHOWN_LINES: usize = 12;
 const MAX_COMMAND_LINES: usize = 5;
-const MARKER: &str = "●";
-const FAILED_MARKER: &str = "✗";
 const MAX_LISTED_SESSIONS: usize = 20;
 const MAX_PROMPT_PREVIEW: usize = 60;
 
@@ -20,6 +20,8 @@ pub enum Tone {
     Answer,
     Thinking,
     Call,
+    Waiting,
+    Rule,
     Output,
     Error,
     Added,
@@ -32,9 +34,11 @@ pub fn style(tone: Tone) -> Style {
         Tone::Prompt => plain.bold(),
         Tone::Answer => plain,
         Tone::Thinking | Tone::Output => plain.dim(),
-        Tone::Call => plain.fg(Color::Cyan),
-        Tone::Error | Tone::Removed => plain.fg(Color::Red),
-        Tone::Added => plain.fg(Color::Green),
+        Tone::Call => plain.fg(theme::ACCENT),
+        Tone::Waiting => plain.fg(theme::WAITING),
+        Tone::Rule => plain.fg(theme::LINE),
+        Tone::Error | Tone::Removed => plain.fg(theme::BAD),
+        Tone::Added => plain.fg(theme::GOOD),
     }
 }
 
@@ -88,8 +92,11 @@ impl Transcript {
             | Event::CommandsRunning { .. } => Vec::new(),
             Event::CommandEnded { command, output } => {
                 let text = describe_command_end(*command, output.ending);
-                let mut pieces = self.step(output.ending.is_error(), &text);
-                pieces.push(describe_output(output));
+                let mut pieces = self.step(Mark::ended(output.ending.is_error()), &text);
+                for [rule, mut row] in beside_rule(describe_output(output)) {
+                    row.text.push('\n');
+                    pieces.extend([rule, row]);
+                }
                 pieces
             }
             Event::SubagentFinished {
@@ -102,7 +109,7 @@ impl Transcript {
                     None => "finished".into(),
                 };
                 let text = format!("subagent {session} ({description}) {outcome}");
-                self.step(problem.is_some(), &text)
+                self.step(Mark::ended(problem.is_some()), &text)
             }
             Event::SessionNeedsInput(needs_input) => {
                 let outcome = match &needs_input.outcome {
@@ -115,13 +122,19 @@ impl Transcript {
                     needs_input.session,
                     needs_input.project.display()
                 );
-                self.step(matches!(needs_input.outcome, Outcome::Failed(_)), &text)
+                let mark = match needs_input.outcome {
+                    Outcome::Failed(_) => Mark::Failed,
+                    Outcome::Finished | Outcome::Cancelled => Mark::Active,
+                };
+                self.step(mark, &text)
             }
-            Event::ModeChanged(mode) => self.step(false, &format!("now in {} mode", mode.name())),
+            Event::ModeChanged(mode) => {
+                self.step(Mark::Active, &format!("now in {} mode", mode.name()))
+            }
             Event::SkillChosen {
                 name,
                 is_found: true,
-            } => self.step(false, &format!("using the skill {name}")),
+            } => self.step(Mark::Active, &format!("using the skill {name}")),
             Event::SkillChosen {
                 name,
                 is_found: false,
@@ -157,9 +170,9 @@ impl Transcript {
         vec![self.enter(Section::Tool), Piece::new(tone, text)]
     }
 
-    fn step(&mut self, has_failed: bool, text: &str) -> Vec<Piece> {
-        let mut pieces = self.note(Tone::Call, &format!(" {text}"));
-        pieces.insert(1, marker(has_failed));
+    fn step(&mut self, mark: Mark, text: &str) -> Vec<Piece> {
+        let mut pieces = self.note(Tone::Answer, &format!(" {text}"));
+        pieces.insert(1, mark.piece());
         pieces
     }
 
@@ -325,56 +338,86 @@ fn describe_age(age: Duration) -> String {
     }
 }
 
-pub fn describe_call(name: &str, arguments: &str) -> Vec<Piece> {
+pub struct CallDescription {
+    pub steps: Vec<(String, String)>,
+    pub changes: Vec<Piece>,
+}
+
+pub fn describe_call(name: &str, arguments: &str) -> CallDescription {
     let parsed: Value = serde_json::from_str(arguments).unwrap_or_default();
     let field = |key: &str| parsed[key].as_str().map(printable);
-    let call = |text: String| Piece::new(Tone::Call, format!(" {text}\n"));
-    match (name, field("command"), field("path")) {
-        ("shell", Some(command), _) => vec![call(format!("$ {}", shortened(&command)))],
+    let one = |verb: &str, subject: String| vec![(verb.to_owned(), subject)];
+    let mut changes = Vec::new();
+    let steps = match (name, field("command"), field("path")) {
+        ("shell", Some(command), _) => one("$", shortened(&command)),
         ("read", _, Some(path)) => match parsed["start_line"].as_u64() {
-            Some(line) if line > 1 => vec![call(format!("read {path} from line {line}"))],
-            _ => vec![call(format!("read {path}"))],
+            Some(line) if line > 1 => one("read", format!("{path} from line {line}")),
+            _ => one("read", path),
         },
-        ("stop_command", _, _) => vec![call(format!("stop command {}", parsed["command"]))],
+        ("stop_command", _, _) => one("stop", format!("command {}", parsed["command"])),
         ("question", _, _) if parsed["questions"][0]["question"].is_string() => {
             let questions = parsed["questions"].as_array().into_iter().flatten();
             questions
                 .filter_map(|question| question["question"].as_str())
-                .map(|question| call(format!("asked: {}", printable(question))))
+                .map(|question| ("ask".into(), printable(question)))
                 .collect()
         }
         ("subagent", _, _) => {
             let [kind, description] =
                 ["type", "description"].map(|key| field(key).unwrap_or_default());
-            vec![call(format!("{kind} subagent: {description}"))]
+            one("agent", format!("{kind}: {description}"))
         }
         ("edit", _, Some(path)) => {
-            let marked = |tone, marker, key| {
-                let lines = shortened(&field(key).unwrap_or_default())
-                    .lines()
-                    .map(|line| format!("  {marker} {line}\n"))
-                    .collect::<String>();
-                Piece::new(tone, lines)
-            };
-            vec![
-                call(format!("edit {path}")),
-                marked(Tone::Removed, '-', "old_text"),
-                marked(Tone::Added, '+', "new_text"),
-            ]
+            for (tone, sign, key) in [
+                (Tone::Removed, '−', "old_text"),
+                (Tone::Added, '+', "new_text"),
+            ] {
+                let text = shortened(&field(key).unwrap_or_default());
+                let lines = text.lines();
+                changes.extend(lines.map(|line| Piece::new(tone, format!("{sign} {line}"))));
+            }
+            one("edit", path)
         }
-        _ => vec![call(format!(
-            "{} {}",
-            printable(name),
-            printable(arguments)
-        ))],
+        _ => one(&printable(name), printable(arguments)),
+    };
+    CallDescription { steps, changes }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    Active,
+    InBackground,
+    Succeeded,
+    Failed,
+    Stopped,
+}
+
+impl Mark {
+    pub fn ended(has_failed: bool) -> Self {
+        match has_failed {
+            true => Self::Failed,
+            false => Self::Succeeded,
+        }
+    }
+
+    pub fn piece(self) -> Piece {
+        let (tone, symbol) = match self {
+            Self::Active => (Tone::Call, "●"),
+            Self::InBackground => (Tone::Waiting, "◌"),
+            Self::Succeeded => (Tone::Added, "✓"),
+            Self::Failed => (Tone::Error, "✗"),
+            Self::Stopped => (Tone::Output, "■"),
+        };
+        Piece::new(tone, symbol)
     }
 }
 
-pub fn marker(has_failed: bool) -> Piece {
-    match has_failed {
-        true => Piece::new(Tone::Error, FAILED_MARKER),
-        false => Piece::new(Tone::Call, MARKER),
-    }
+pub fn beside_rule(rows: Vec<Piece>) -> impl Iterator<Item = [Piece; 2]> {
+    let last = rows.len().saturating_sub(1);
+    rows.into_iter().enumerate().map(move |(index, row)| {
+        let rule = if index == last { "╰ " } else { "│ " };
+        [Piece::new(Tone::Rule, rule), row]
+    })
 }
 
 fn describe_command_end(command: u64, ending: Ending) -> String {
@@ -387,7 +430,7 @@ fn describe_command_end(command: u64, ending: Ending) -> String {
 pub fn describe_ending(ending: Ending) -> Option<String> {
     match ending {
         Ending::Exited(Exit::Code(0)) | Ending::Succeeded | Ending::Failed => None,
-        Ending::Exited(Exit::Code(code)) => Some(format!("exit code {code}")),
+        Ending::Exited(Exit::Code(code)) => Some(format!("exit {code}")),
         Ending::Exited(Exit::Signal(signal)) => Some(format!("killed by signal {signal}")),
         Ending::Exited(Exit::Stopped) => Some("stopped".into()),
     }
@@ -397,20 +440,16 @@ pub fn without_last_line(text: &str) -> &str {
     text.rsplit_once('\n').map_or("", |(before, _)| before)
 }
 
-pub fn describe_output(output: &ToolOutput) -> Piece {
-    let visible = match output.ending {
-        Ending::Exited(_) => finished_lines(output).join("\n"),
-        Ending::Succeeded | Ending::Failed => printable_output(&output.content),
+pub fn describe_output(output: &ToolOutput) -> Vec<Piece> {
+    let lines = match output.ending {
+        Ending::Exited(_) => finished_lines(output),
+        Ending::Succeeded | Ending::Failed => {
+            let lines = shortened(&printable_output(&output.content));
+            lines.lines().map(str::to_owned).collect()
+        }
     };
-    let visible = match visible.as_str() {
-        "" if describe_ending(output.ending).is_none() => "done",
-        visible => visible,
-    };
-    let indented = shortened(visible)
-        .lines()
-        .map(|line| format!("  {line}\n"))
-        .collect::<String>();
-    Piece::new(Tone::Output, indented)
+    let lines = lines.into_iter();
+    lines.map(|line| Piece::new(Tone::Output, line)).collect()
 }
 
 pub fn last_lines(output: &str) -> Vec<String> {
@@ -489,7 +528,7 @@ fn shortened_to(max_lines: usize, text: &str) -> String {
     }
     let half = max_lines / 2;
     format!(
-        "{}\n... {} more lines ...\n{}",
+        "{}\n… {} more lines\n{}",
         lines[..half].join("\n"),
         lines.len() - 2 * half,
         lines[lines.len() - half..].join("\n")
@@ -538,32 +577,39 @@ mod tests {
 
     #[test]
     fn tool_calls_are_shown_without_json() {
-        let edit = r#"{"path":"a.rs","old_text":"one\ntwo","new_text":"three"}"#;
         for (name, arguments, expected) in [
-            ("read", r#"{"path":"a.rs","start_line":1}"#, " read a.rs\n"),
+            ("read", r#"{"path":"a.rs","start_line":1}"#, "read: a.rs"),
             (
                 "read",
                 r#"{"path":"a.rs","start_line":9}"#,
-                " read a.rs from line 9\n",
+                "read: a.rs from line 9",
             ),
-            ("edit", edit, " edit a.rs\n  - one\n  - two\n  + three\n"),
-            ("shell", "{broken", " shell {broken\n"),
-            ("question", "{broken", " question {broken\n"),
+            ("shell", r#"{"command":"echo \u001b[2J"}"#, "$: echo [2J"),
+            ("stop_command", r#"{"command":3}"#, "stop: command 3"),
+            (
+                "subagent",
+                r#"{"type":"explore","description":"look"}"#,
+                "agent: explore: look",
+            ),
+            ("shell", "{broken", "shell: {broken"),
+            ("question", "{broken", "question: {broken"),
             (
                 "question",
                 r#"{"questions":[{"question":"A?"},{"question":"B?"}]}"#,
-                " asked: A?\n asked: B?\n",
+                "ask: A?\nask: B?",
             ),
         ] {
-            assert_eq!(joined(&describe_call(name, arguments)), expected);
+            let steps = describe_call(name, arguments).steps;
+            let steps = steps
+                .iter()
+                .map(|(verb, subject)| format!("{verb}: {subject}"));
+            assert_eq!(steps.collect::<Vec<_>>().join("\n"), expected);
         }
     }
 
     #[test]
-    fn terminal_escape_sequences_are_removed() {
+    fn control_characters_are_removed() {
         assert_eq!(printable("a\x1b[2J\x07\n\tå"), "a[2J\n\tå");
-        let call = describe_call("shell", r#"{"command":"echo \u001b[2J"}"#);
-        assert_eq!(joined(&call), " $ echo [2J\n");
     }
 
     #[test]
@@ -580,8 +626,9 @@ mod tests {
             pieces[1..],
             [
                 Piece::new(Tone::Error, "✗"),
-                Piece::new(Tone::Call, " background command 3 ended: exit code 1\n"),
-                Piece::new(Tone::Output, "  no\n"),
+                Piece::new(Tone::Answer, " background command 3 ended: exit 1\n"),
+                Piece::new(Tone::Rule, "╰ "),
+                Piece::new(Tone::Output, "no\n"),
             ]
         );
     }
@@ -600,14 +647,14 @@ mod tests {
             ended(Some("it crashed")),
             [
                 Piece::new(Tone::Error, "✗"),
-                Piece::new(Tone::Call, " subagent 3 (look) failed: it crashed\n"),
+                Piece::new(Tone::Answer, " subagent 3 (look) failed: it crashed\n"),
             ]
         );
         assert_eq!(
             ended(None),
             [
-                Piece::new(Tone::Call, "●"),
-                Piece::new(Tone::Call, " subagent 3 (look) finished\n"),
+                Piece::new(Tone::Added, "✓"),
+                Piece::new(Tone::Answer, " subagent 3 (look) finished\n"),
             ]
         );
     }
@@ -631,8 +678,9 @@ mod tests {
             content: "1\n2\n3\n4\n\n5\n6\n[exit code 0]".into(),
             ending: Ending::Exited(Exit::Code(0)),
         };
-        let shown = describe_output(&output).text;
-        assert_eq!(shown, "  1\n  2\n  ... 2 more lines ...\n  5\n  6\n");
+        let shown = describe_output(&output);
+        let shown: Vec<&str> = shown.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(shown, ["1", "2", "… 2 more lines", "5", "6"]);
     }
 
     #[test]
@@ -689,7 +737,10 @@ mod tests {
             needs_input(Outcome::Failed("x".into()))[1..],
             [
                 Piece::new(Tone::Error, "✗"),
-                Piece::new(Tone::Call, " session 13 in /p needs input: it failed: x\n"),
+                Piece::new(
+                    Tone::Answer,
+                    " session 13 in /p needs input: it failed: x\n"
+                ),
             ]
         );
     }

@@ -182,8 +182,12 @@ impl Page {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let [mut free, bar] =
-            Layout::horizontal([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+        let [mut free, _, bar] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
         self.fit(free.width);
         let unfinished = self.preview_unfinished();
         let unfinished_height = unfinished.as_ref().map(|entry| entry.height(self.width));
@@ -336,7 +340,7 @@ mod tests {
     }
 
     fn shown(page: &mut Page, width: u16, height: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width + 1, height)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width + 2, height)).unwrap();
         terminal
             .draw(|frame| page.draw(frame, frame.area()))
             .unwrap();
@@ -477,9 +481,9 @@ mod tests {
         for event in [started("a"), started("b"), finished("b", "2", None)] {
             page.show(&mut transcript, &event);
         }
-        assert_eq!(shown(&mut page, 20, 4), ["● $ a", "", "● $ b", "  2"]);
+        assert_eq!(shown(&mut page, 20, 4), ["● $ a", "", "✓ $ b", "╰ 2"]);
         page.show(&mut transcript, &finished("a", "1", None));
-        let rows = ["● $ a", "  1", "", "● $ b", "  2"];
+        let rows = ["✓ $ a", "╰ 1", "", "✓ $ b", "╰ 2"];
         assert_eq!(shown(&mut page, 20, 5), rows);
         assert!(!page.has_changing_calls());
     }
@@ -500,15 +504,15 @@ mod tests {
             written(2, "two"),
             written(1, "new"),
         ]);
-        let first = "● $ a             background 1";
+        let first = "◌ $ a                       background 1";
         assert_eq!(
-            shown(&mut page, 30, 5),
-            [first, "  new", "", "● $ a", "  two"]
+            shown(&mut page, 40, 5),
+            [first, "╰ new", "", "● $ a", "╰ two"]
         );
         page.replay(&[finished("a", "result", None), written(2, "late")]);
         assert_eq!(
-            shown(&mut page, 30, 5),
-            [first, "  new", "", "● $ a", "  result"]
+            shown(&mut page, 40, 5),
+            [first, "╰ new", "", "✓ $ a", "╰ result"]
         );
     }
 
@@ -517,7 +521,10 @@ mod tests {
         let mut page = Page::default();
         let output = "[running as background command 3]";
         page.replay(&[started("a"), finished("a", output, Some(3))]);
-        assert_eq!(shown(&mut page, 30, 1), ["● $ a             background 3"]);
+        assert_eq!(
+            shown(&mut page, 50, 1),
+            ["◌ $ a                                 background 3"]
+        );
         page.replay(&[Event::CommandEnded {
             command: 3,
             output: ToolOutput {
@@ -526,11 +533,11 @@ mod tests {
             },
         }]);
         assert_eq!(
-            shown(&mut page, 30, 3),
+            shown(&mut page, 50, 3),
             [
-                "● $ a     background 3 · ended",
-                "● background command 3 ended",
-                "  bye"
+                "✓ $ a                         background 3 · ended",
+                "✓ background command 3 ended",
+                "╰ bye"
             ]
         );
     }
@@ -549,8 +556,8 @@ mod tests {
                 ending: Some(Ending::Exited(Exit::Code(1))),
             }]),
         ]);
-        let row = "✗ $ a    background 3 · exit code 1";
-        assert_eq!(shown(&mut page, 35, 2), [row, ""]);
+        let row = "✗ $ a                        background 3 · exit 1";
+        assert_eq!(shown(&mut page, 50, 2), [row, ""]);
     }
 
     #[test]
@@ -558,7 +565,10 @@ mod tests {
         let mut page = Page::default();
         page.replay(&[started("a")]);
         page.stop_calls();
-        assert_eq!(shown(&mut page, 20, 1), ["● $ a        stopped"]);
+        assert_eq!(
+            shown(&mut page, 40, 1),
+            ["■ $ a                            stopped"]
+        );
     }
 
     #[test]
