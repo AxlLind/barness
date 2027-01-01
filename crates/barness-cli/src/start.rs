@@ -4,7 +4,7 @@ use barness_server::{ListedSession, Outcome};
 use ratatui::style::{Color, Stylize};
 use ratatui::text::{Line, Span};
 
-use crate::page::BANNER;
+use crate::place::Place;
 use crate::theme;
 use crate::transcript::{describe_age, describe_state, prompt_preview};
 use crate::wrap::cut;
@@ -20,24 +20,19 @@ const KEYS: [(&str, &str); 4] = [
     ("ctrl-c", "leave"),
 ];
 const KEY_GAP: &str = "   ";
+pub const BANNER: [(&str, u8); 2] = [
+    ("█▄▄ ▄▀█ █▀█ █▄ █ █▀▀ █▀ █▀", 45),
+    ("█▄█ █▀█ █▀▄ █ ▀█ ██▄ ▄█ ▄█", 63),
+];
 
+#[derive(Default)]
 pub struct Start {
-    folder: String,
     sessions: Vec<ListedSession>,
     chosen: Option<i64>,
     refreshed: Option<Instant>,
 }
 
 impl Start {
-    pub fn new(folder: String) -> Self {
-        Self {
-            folder,
-            sessions: Vec::new(),
-            chosen: None,
-            refreshed: None,
-        }
-    }
-
     pub fn is_outdated(&self) -> bool {
         let can_change = self
             .sessions
@@ -82,7 +77,11 @@ impl Start {
         self.chosen = None;
     }
 
-    pub fn heading(&self, width: u16) -> Vec<Line<'static>> {
+    pub fn heading(place: &Place, width: u16) -> Vec<Line<'static>> {
+        let described = match &place.branch {
+            Some(branch) => format!("{} · {branch}", place.name),
+            None => place.name.clone(),
+        };
         let is_wide = usize::from(width) >= 2 * BANNER[0].0.chars().count();
         let cells = if is_wide { 2 } else { 1 };
         let mut lines = BANNER
@@ -95,7 +94,7 @@ impl Start {
             })
             .to_vec();
         lines.push(Line::default());
-        lines.push(Line::from(self.folder.clone()).dim().centered());
+        lines.push(Line::from(described).dim().centered());
         lines
     }
 
@@ -209,7 +208,7 @@ mod tests {
     }
 
     fn start(sessions: Vec<ListedSession>) -> Start {
-        let mut start = Start::new("~/project".into());
+        let mut start = Start::default();
         start.refresh(Some(sessions));
         start
     }
@@ -273,7 +272,7 @@ mod tests {
     fn the_list_is_only_read_again_while_a_session_can_change() {
         let long_ago = Instant::now().checked_sub(2 * REFRESH_INTERVAL);
         let mut listed = session(1, "x", None);
-        assert!(Start::new("~".into()).is_outdated());
+        assert!(Start::default().is_outdated());
         for is_working in [false, true] {
             listed.is_working = is_working;
             let mut start = start(vec![listed.clone()]);

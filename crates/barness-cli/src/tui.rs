@@ -26,10 +26,12 @@ use tokio::time::MissedTickBehavior;
 
 use crate::completion::Completer;
 use crate::form::Form;
+use crate::header;
 use crate::input::{Action, Input};
 use crate::is_exit_command;
 use crate::last_answer::LastAnswer;
 use crate::page::Page;
+use crate::place::Place;
 use crate::spinner;
 use crate::start::{self, Start};
 use crate::status::{self, Status};
@@ -38,7 +40,7 @@ use crate::theme;
 use crate::tool_call::describe_elapsed;
 use crate::transcript::{
     Piece, Tone, Transcript, describe_background_commands, describe_sessions, describe_skills,
-    printable, project_name,
+    printable,
 };
 use crate::usage;
 
@@ -48,6 +50,7 @@ const WHEEL_ROWS: isize = 3;
 const NOTICE_TIME: Duration = Duration::from_secs(3);
 const ELAPSED_STEP: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(20);
+const MIN_HEADER_SCREEN_HEIGHT: u16 = 12;
 const MIN_BAR_WIDTH: u16 = 80;
 const IDLE_STATUS: &str = "enter to send · ctrl-c to leave";
 const IDLE_HINT: &str = "/ commands · @ files · shift-tab plan/build";
@@ -71,9 +74,9 @@ pub async fn converse(
     orchestrator: Option<i64>,
 ) -> Result<(), Box<dyn Error>> {
     let project = client.project().await?;
-    let folder = project_name(&project.folder, home);
+    let place = Place::new(project.folder.clone(), home);
     let mut completer = Completer::new(client, project.folder);
-    let mut screen = Screen::open(Input::new(project.recent_prompts), folder)?;
+    let mut screen = Screen::open(Input::new(project.recent_prompts), place, orchestrator)?;
     if let Some(opened) = &mut conversation {
         let _ = opened.attend().await;
     }
@@ -85,6 +88,7 @@ pub async fn converse(
     clock.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut is_changed = true;
     'open: loop {
+        is_changed |= screen.place.refresh();
         is_changed |= screen.refresh_start(client).await;
         if is_changed || screen.run.is_some() || screen.has_old_times() {
             screen.draw()?;
@@ -412,7 +416,9 @@ struct Screen {
     drawn: Instant,
     terminal: DefaultTerminal,
     input: Input,
-    folder: String,
+    place: Place,
+    orchestrator: Option<i64>,
+    session: Option<i64>,
     start: Option<Start>,
     page: Page,
     last_answer: LastAnswer,
@@ -427,7 +433,7 @@ struct Screen {
 }
 
 impl Screen {
-    fn open(input: Input, folder: String) -> io::Result<Self> {
+    fn open(input: Input, place: Place, orchestrator: Option<i64>) -> io::Result<Self> {
         let background_crashes = handle_crashes();
         enable_raw_mode()?;
         execute!(
@@ -441,7 +447,9 @@ impl Screen {
             drawn: Instant::now(),
             terminal: Terminal::new(CrosstermBackend::new(stdout()))?,
             input,
-            folder,
+            place,
+            orchestrator,
+            session: None,
             start: None,
             page: Page::default(),
             last_answer: LastAnswer::default(),
@@ -459,8 +467,9 @@ impl Screen {
     fn introduce(&mut self, conversation: Option<&Conversation>) {
         self.usage = None;
         self.finished_in = None;
+        self.session = None;
         self.start = None;
-        self.page = Page::with_banner();
+        self.page = Page::default();
         self.last_answer = LastAnswer::default();
         self.run = None;
         self.form = None;
@@ -471,14 +480,16 @@ impl Screen {
             .unwrap_or_default();
         tell_terminal(Status::Idle);
         let Some(conversation) = conversation else {
-            self.start = Some(Start::new(self.folder.clone()));
-            self.page = Page::default();
+            self.start = Some(Start::default());
             return;
         };
         self.announce(conversation);
         let joined = &conversation.joined;
         for event in &joined.history {
             self.last_answer.follow(event);
+        }
+        if !joined.history.is_empty() {
+            self.page.print(vec![Piece::new(Tone::Answer, "\n")]);
         }
         self.page.replay(&joined.history);
         match &joined.last_outcome {
@@ -492,17 +503,17 @@ impl Screen {
     }
 
     fn announce(&mut self, conversation: &Conversation) {
+        self.session = Some(conversation.joined.session);
         if conversation.is_server_outdated() {
             self.print_note(OUTDATED_SERVER);
         }
-        self.print_note(&format!("session {}", conversation.joined.session));
     }
 
     async fn start(&mut self, client: &Client) -> Option<Conversation> {
         match client.start().await {
             Ok(conversation) => {
                 self.start = None;
-                self.page = Page::with_banner();
+                self.page = Page::default();
                 self.announce(&conversation);
                 Some(attended(conversation).await)
             }
@@ -788,15 +799,27 @@ impl Screen {
             form,
             start,
             notice,
+            place,
+            session,
+            orchestrator,
             ..
         } = self;
         if let Some(start) = start {
             let notice = notice.map(|(_, text)| text);
-            terminal.draw(|frame| draw_start(frame, start, page, input, *mode, notice))?;
+            terminal.draw(|frame| draw_start(frame, start, place, page, input, *mode, notice))?;
             return Ok(());
         }
         let page = subagents.watched_page().unwrap_or(page);
-        terminal.draw(|frame| draw(frame, page, input, form.as_ref(), *mode, status, *usage))?;
+        let place = (*session != *orchestrator).then_some(&*place);
+        let view = View {
+            header: session.map(|session| (session, place)),
+            input,
+            form: form.as_ref(),
+            mode: *mode,
+            status,
+            usage: *usage,
+        };
+        terminal.draw(|frame| draw(frame, page, view))?;
         Ok(())
     }
 }
@@ -812,21 +835,33 @@ impl Drop for Screen {
     }
 }
 
-fn draw(
-    frame: &mut Frame,
-    page: &mut Page,
-    input: &Input,
-    form: Option<&Form>,
+struct View<'a> {
+    header: Option<(i64, Option<&'a Place>)>,
+    input: &'a Input,
+    form: Option<&'a Form>,
     mode: Mode,
-    status: Line,
+    status: Line<'static>,
     usage: Option<ContextUsage>,
-) {
+}
+
+fn draw(frame: &mut Frame, page: &mut Page, view: View) {
+    let View {
+        header,
+        input,
+        form,
+        mode,
+        status,
+        usage,
+    } = view;
+    let header = header.filter(|_| frame.area().height >= MIN_HEADER_SCREEN_HEIGHT);
     let usage = match usage {
         Some(usage) if frame.area().width >= MIN_BAR_WIDTH => usage::describe_with_bar(usage),
         Some(usage) => usage::describe(usage),
         None => Line::default(),
     };
-    let [page_area, _, input_area, status_row] = Layout::vertical([
+    let [header_row, separator, page_area, _, input_area, status_row] = Layout::vertical([
+        Constraint::Length(header.is_some().into()),
+        Constraint::Length(header.is_some().into()),
         Constraint::Fill(1),
         Constraint::Length(1),
         Constraint::Length(input_height(input)),
@@ -840,6 +875,12 @@ fn draw(
     ])
     .areas(status_row.inner(Margin::new(2, 0)));
 
+    if let Some((session, place)) = header {
+        let area = header_row.inner(Margin::new(2, 0));
+        frame.render_widget(header::describe(session, place, area.width), area);
+        let line = "─".repeat(separator.width.into()).fg(theme::LINE);
+        frame.render_widget(line, separator);
+    }
     page.draw(frame, page_area);
     if !input.suggestions.is_empty() {
         draw_suggestions(frame, input, page_area);
@@ -877,6 +918,7 @@ fn draw_input(frame: &mut Frame, input: &Input, mode: Mode, input_area: Rect) {
 fn draw_start(
     frame: &mut Frame,
     start: &Start,
+    place: &Place,
     page: &mut Page,
     input: &Input,
     mode: Mode,
@@ -895,7 +937,7 @@ fn draw_start(
     ])
     .areas(screen);
     let (heading, top) = match frame.area().height >= MIN_BANNER_SCREEN_HEIGHT {
-        true => (start.heading(column.width), frame.area().height / 9),
+        true => (Start::heading(place, column.width), frame.area().height / 9),
         false => (Vec::new(), 0),
     };
     let heading_gap = if heading.is_empty() { 0 } else { 2 };
@@ -1022,25 +1064,35 @@ mod tests {
     }
 
     fn screen_with(page: &mut Page, input: &Input, form: Option<&Form>, mode: Mode) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        screen_of_height(8, page, input, form, mode)
+    }
+
+    fn screen_of_height(
+        height: u16,
+        page: &mut Page,
+        input: &Input,
+        form: Option<&Form>,
+        mode: Mode,
+    ) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(30, height)).unwrap();
         terminal
             .draw(|frame| {
-                draw(
-                    frame,
-                    page,
+                let view = View {
+                    header: Some((7, None)),
                     input,
                     form,
                     mode,
-                    "working a long time".into(),
-                    Some(ContextUsage {
+                    status: "working a long time".into(),
+                    usage: Some(ContextUsage {
                         tokens: 9_000,
                         window: Some(300_000),
                     }),
-                )
+                };
+                draw(frame, page, view);
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        (0..8)
+        (0..height)
             .map(|y| (0..30).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
     }
@@ -1086,15 +1138,29 @@ mod tests {
     }
 
     #[test]
+    fn the_header_stays_above_a_long_page_unless_the_screen_is_short() {
+        let mut page = Page::default();
+        page.print(vec![Piece::new(Tone::Answer, "line\n".repeat(40))]);
+        let input = Input::new(Vec::new());
+        for (height, has_header) in [(11, false), (12, true)] {
+            let rows = screen_of_height(height, &mut page, &input, None, Mode::Build);
+            assert_eq!(rows[0].starts_with("  barness  orchestrator"), has_header);
+            assert_eq!(rows[1] == "─".repeat(30), has_header);
+            assert!(rows[2].starts_with("  line"));
+        }
+    }
+
+    #[test]
     fn suggestions_take_the_place_of_the_sessions_on_the_start_screen() {
         let mut page = Page::default();
         page.print(vec![Piece::new(Tone::Output, "a note\n")]);
-        let start = Start::new("~/project".into());
+        let start = Start::default();
+        let place = Place::new("/home/me/project".into(), "/home/me".as_ref());
         let mut input = Input::new(Vec::new());
         let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
         let mut shown = |input: &Input| {
             terminal
-                .draw(|frame| draw_start(frame, &start, &mut page, input, Mode::Plan, None))
+                .draw(|frame| draw_start(frame, &start, &place, &mut page, input, Mode::Plan, None))
                 .unwrap();
             terminal.backend().to_string()
         };

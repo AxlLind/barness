@@ -3,7 +3,7 @@ use std::time::SystemTime;
 use barness_server::{Ending, Event};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Wrap,
@@ -19,10 +19,6 @@ use crate::wrap::wrapped;
 pub const TAB: &str = "    ";
 const MARGIN: u16 = 2;
 const MAX_REPLAYED_EVENTS: usize = 100;
-pub const BANNER: [(&str, u8); 2] = [
-    ("█▄▄ ▄▀█ █▀█ █▄ █ █▀▀ █▀ █▀", 45),
-    ("█▄█ █▀█ █▀▄ █ ▀█ ██▄ ▄█ ▄█", 63),
-];
 
 enum Entry {
     Line(Line<'static>),
@@ -60,19 +56,6 @@ pub struct Page {
 }
 
 impl Page {
-    pub fn with_banner() -> Self {
-        let colored = BANNER.map(|(row, color)| Line::styled(row, Color::Indexed(color)));
-        let blank = || std::iter::once(Line::default());
-        Self {
-            entries: blank()
-                .chain(colored)
-                .chain(blank())
-                .map(Entry::Line)
-                .collect(),
-            ..Self::default()
-        }
-    }
-
     pub fn show(&mut self, transcript: &mut Transcript, event: &Event) {
         self.print(transcript.render(event));
         match event {

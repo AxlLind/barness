@@ -1,10 +1,12 @@
 mod completion;
 mod control;
 mod form;
+mod header;
 mod input;
 mod last_answer;
 mod markdown;
 mod page;
+mod place;
 mod spinner;
 mod start;
 mod status;
@@ -25,7 +27,7 @@ use barness_server::{Client, Mode};
 use clap::builder::styling::Ansi256Color;
 use clap::{Parser, Subcommand};
 
-use page::BANNER;
+use start::BANNER;
 use transcript::describe_sessions;
 
 #[derive(Parser)]
