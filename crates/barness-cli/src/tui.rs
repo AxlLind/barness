@@ -17,9 +17,9 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Stylize};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use tokio::time::MissedTickBehavior;
 
@@ -50,7 +50,6 @@ const MIN_BAR_WIDTH: u16 = 80;
 const IDLE_STATUS: &str = "enter to send · ctrl-c to leave";
 const IDLE_HINT: &str = "/ commands · @ files · shift-tab plan/build";
 const WORKING_HINT: &str = "steer the agent…";
-const FORM_HINT: &str = "or type your own answer";
 const MODE_HINT: &str = "the new mode applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
 const FORM_STATUS: &str = " · ↑↓ choose · enter to answer · esc to stop";
@@ -614,11 +613,10 @@ impl Screen {
                 self.subagents = Subagents::default();
                 self.last_answer.is_finished = true;
                 tell_terminal(Status::Working(prompt.as_deref().unwrap_or_default()));
-                let opening = match prompt {
-                    Some(prompt) => format!("\n> {}\n\n", printable(&prompt)),
-                    None => "\n".into(),
-                };
-                self.page.print(vec![Piece::new(Tone::Prompt, opening)]);
+                self.page.print(vec![Piece::new(Tone::Answer, "\n")]);
+                if let Some(prompt) = prompt {
+                    self.page.show_prompt(&prompt);
+                }
             }
             Update::Progress(event) => {
                 match &event {
@@ -714,7 +712,7 @@ impl Screen {
         self.drawn = Instant::now();
         let status = self.status();
         self.input.hint(match (&self.form, &self.run) {
-            (Some(_), _) => FORM_HINT,
+            (Some(form), _) => form.hint(),
             (None, Some(_)) => WORKING_HINT,
             (None, None) => IDLE_HINT,
         });
@@ -786,12 +784,12 @@ fn draw(
     ])
     .areas(status_row.inner(Margin::new(2, 0)));
 
-    page.draw(frame, page_area.inner(Margin::new(2, 0)));
+    page.draw(frame, page_area);
     if !input.suggestions.is_empty() {
         draw_suggestions(frame, input, page_area);
     }
     if let Some(form) = form {
-        draw_form(frame, form, page_area);
+        draw_form(frame, form, color, page_area);
     }
     frame.render_widget(border, input_area);
     frame.render_widget(Line::from("❯ ").bold().fg(color), marker);
@@ -800,22 +798,17 @@ fn draw(
     frame.render_widget(usage.dim(), usage_area);
 }
 
-fn draw_form(frame: &mut Frame, form: &Form, page_area: Rect) {
-    let paragraph = Paragraph::new(form.lines())
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::new()
-                .borders(Borders::TOP)
-                .border_style(Style::new().dim()),
-        );
-    let rows = paragraph.line_count(page_area.width) as u16;
+fn draw_form(frame: &mut Frame, form: &Form, color: Color, page_area: Rect) {
+    let lines = form.lines(page_area.width, color);
+    let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
     let [_, area] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(rows.min(page_area.height)),
     ])
     .areas(page_area);
+    let hidden = rows - area.height;
     frame.render_widget(Clear, area);
-    frame.render_widget(paragraph, area);
+    frame.render_widget(Paragraph::new(lines).scroll((hidden, 0)), area);
 }
 
 fn draw_suggestions(frame: &mut Frame, input: &Input, area: Rect) {
@@ -834,7 +827,7 @@ fn draw_suggestions(frame: &mut Frame, input: &Input, area: Rect) {
         .map(|(index, suggestion)| {
             let text = format!("  {:<12}", suggestion.text);
             let text = match index == input.highlighted {
-                true => text.cyan().bold(),
+                true => text.fg(theme::ACCENT).bold(),
                 false => text.into(),
             };
             Line::from(vec![text, format!("  {}", suggestion.note).dim()])
@@ -950,9 +943,9 @@ mod tests {
         assert_eq!(
             shown[..3],
             [
-                "──────────────────────────────",
-                "Which?                        ",
-                "› 1 a  first                  "
+                "  ? Which?                    ",
+                "                              ",
+                "  ❯ a  first                  "
             ]
         );
     }
@@ -962,7 +955,7 @@ mod tests {
         let mut input = Input::new(Vec::new());
         input.hint(WORKING_HINT);
         let empty = screen(&mut Page::default(), &input, Mode::Build).concat();
-        assert!(empty.contains(WORKING_HINT));
+        assert!(empty.contains(&format!("❯   {WORKING_HINT}")));
         input.put_back("hi");
         let typed = screen(&mut Page::default(), &input, Mode::Build).concat();
         assert!(typed.contains("❯ hi") && !typed.contains(WORKING_HINT));

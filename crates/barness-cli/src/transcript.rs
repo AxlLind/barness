@@ -16,7 +16,6 @@ const MAX_PROMPT_PREVIEW: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tone {
-    Prompt,
     Answer,
     Thinking,
     Call,
@@ -31,7 +30,6 @@ pub enum Tone {
 pub fn style(tone: Tone) -> Style {
     let plain = Style::default();
     match tone {
-        Tone::Prompt => plain.bold(),
         Tone::Answer => plain,
         Tone::Thinking | Tone::Output => plain.dim(),
         Tone::Call => plain.fg(theme::ACCENT),
@@ -84,7 +82,7 @@ impl Transcript {
                 self.stream(Section::Reasoning, Tone::Thinking, text)
             }
             Event::Delta(Delta::Text(text)) => self.stream(Section::Answer, Tone::Answer, text),
-            Event::ToolStarted { .. } => vec![self.enter(Section::Tool)],
+            Event::ToolStarted { .. } | Event::UserMessage(_) => vec![self.enter(Section::Tool)],
             Event::ToolFinished { .. }
             | Event::OutputChanged { .. }
             | Event::ContextUsed(_)
@@ -139,7 +137,6 @@ impl Transcript {
                 name,
                 is_found: false,
             } => self.note(Tone::Error, &format!("the skill {name} was not found")),
-            Event::UserMessage(text) => self.note(Tone::Prompt, &format!("> {text}")),
             Event::Retrying { problem, delay } => {
                 let text = format!("{problem}, retrying in {}s", delay.as_secs());
                 self.note(Tone::Error, &text)
@@ -569,10 +566,7 @@ mod tests {
             pieces.extend(transcript.render(&event));
         }
         pieces.extend(transcript.finish());
-        assert_eq!(
-            joined(&pieces),
-            "hmm\n\nok\n\nHi there\n\n> more\n\nDone.\n"
-        );
+        assert_eq!(joined(&pieces), "hmm\n\nok\n\nHi there\n\n\nDone.\n");
     }
 
     #[test]

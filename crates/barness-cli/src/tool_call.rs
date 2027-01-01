@@ -9,6 +9,7 @@ use crate::transcript::{
     CallDescription, Mark, Piece, Tone, beside_rule, describe_call, describe_ending,
     describe_output, last_lines, style, without_last_line,
 };
+use crate::wrap::{cut, wrapped};
 
 const STATUS_GAP: usize = 2;
 const MIN_STEP_WIDTH: usize = 28;
@@ -185,40 +186,6 @@ impl ToolCall {
 
 fn span(piece: Piece) -> Span<'static> {
     Span::styled(piece.text, style(piece.tone))
-}
-
-fn wrapped(line: &str, width: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut rest = line.trim_end();
-    while Span::raw(rest).width() > width {
-        let fitting = cut(rest, width);
-        if fitting.is_empty() {
-            break;
-        }
-        let indent = fitting.len() - fitting.trim_start().len();
-        let end = match rest[fitting.len()..].starts_with(' ') {
-            true => fitting.len(),
-            false => fitting[indent..]
-                .rfind(' ')
-                .map_or(fitting.len(), |space| indent + space + 1),
-        };
-        rows.push(rest[..end].trim_end().to_owned());
-        rest = rest[end..].trim_start();
-    }
-    rows.push(rest.to_owned());
-    rows
-}
-
-fn cut(line: &str, width: usize) -> String {
-    let mut free = width;
-    line.chars()
-        .take_while(|character| {
-            let taken = Span::raw(character.to_string()).width();
-            let fits = taken <= free;
-            free = free.saturating_sub(taken);
-            fits
-        })
-        .collect()
 }
 
 pub fn describe_elapsed(elapsed: Duration) -> String {
@@ -424,19 +391,5 @@ mod tests {
             shown_after(&call, 9),
             ["◌ $ cargo watch -x check", "│ background 2 · 9s", "╰ ready",]
         );
-    }
-
-    #[test]
-    fn lines_wrap_at_spaces_but_not_inside_their_indentation() {
-        for (line, expected) in [
-            ("", [""].as_slice()),
-            ("one two", ["one", "two"].as_slice()),
-            ("one  two", ["one", "two"].as_slice()),
-            ("abcdefg", ["abcde", "fg"].as_slice()),
-            ("  abcdef", ["  abc", "def"].as_slice()),
-        ] {
-            assert_eq!(wrapped(line, 5), expected, "{line}");
-        }
-        assert_eq!(wrapped("ab", 0), ["ab"]);
     }
 }

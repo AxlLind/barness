@@ -3,18 +3,21 @@ use std::time::SystemTime;
 use barness_server::{Ending, Event};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Wrap,
 };
 
 use crate::markdown::Markdown;
 use crate::table::{self, is_table_row};
+use crate::theme;
 use crate::tool_call::ToolCall;
-use crate::transcript::{Piece, Tone, Transcript, style};
+use crate::transcript::{Piece, Tone, Transcript, printable, style};
+use crate::wrap::wrapped;
 
 pub const TAB: &str = "    ";
+const MARGIN: u16 = 2;
 const MAX_REPLAYED_EVENTS: usize = 100;
 pub const BANNER: [(&str, u8); 2] = [
     ("█▄▄ ▄▀█ █▀█ █▄ █ █▀▀ █▀ █▀", 45),
@@ -23,6 +26,7 @@ pub const BANNER: [(&str, u8); 2] = [
 
 enum Entry {
     Line(Line<'static>),
+    Prompt(String),
     Table(String),
     Call(ToolCall),
 }
@@ -31,6 +35,7 @@ impl Entry {
     fn paragraph(&self, width: u16) -> Paragraph<'_> {
         let text = match self {
             Self::Line(line) => line.clone().into(),
+            Self::Prompt(prompt) => banded(prompt, width),
             Self::Table(source) => table::render(source, width),
             Self::Call(call) => call.text(width, SystemTime::now()),
         };
@@ -82,6 +87,7 @@ impl Page {
                 let call = ToolCall::new(id, name, arguments, *at);
                 self.entries.push(Entry::Call(call));
             }
+            Event::UserMessage(prompt) => self.push_prompt(prompt),
             Event::OutputChanged { id, command, end } => {
                 let call = self.changing_calls().find(|call| {
                     call.is_background_command(*command) || call.is_running() && call.id == *id
@@ -114,6 +120,16 @@ impl Page {
             }
             _ => {}
         }
+    }
+
+    pub fn show_prompt(&mut self, prompt: &str) {
+        self.push_prompt(prompt);
+        self.entries.push(Entry::Line(Line::default()));
+    }
+
+    fn push_prompt(&mut self, prompt: &str) {
+        self.markdown.leave_code();
+        self.entries.push(Entry::Prompt(printable(prompt)));
     }
 
     fn end_background_call(&mut self, number: u64, ending: Ending) {
@@ -182,7 +198,8 @@ impl Page {
     }
 
     pub fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let [mut free, _, bar] = Layout::horizontal([
+        let [_, mut free, _, bar] = Layout::horizontal([
+            Constraint::Length(MARGIN),
             Constraint::Fill(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -209,6 +226,16 @@ impl Page {
                 Layout::vertical([Constraint::Length(shown), Constraint::Fill(1)]).areas(free);
             let skipped = u16::try_from(hidden).unwrap_or(u16::MAX);
             let paragraph = entry.paragraph(self.width).scroll((skipped, 0));
+            if matches!(entry, Entry::Prompt(_)) {
+                let band = Rect {
+                    x: area.x,
+                    width: area.width,
+                    ..entry_area
+                };
+                frame
+                    .buffer_mut()
+                    .set_style(band, Style::new().bg(theme::BAND));
+            }
             frame.render_widget(paragraph, entry_area);
             hidden = 0;
             free = rest;
@@ -302,6 +329,21 @@ impl Page {
     }
 }
 
+fn banded(prompt: &str, width: u16) -> Text<'static> {
+    let prompt = prompt.replace('\t', TAB);
+    let width = usize::from(width).saturating_sub(2);
+    let rows = prompt.split('\n').flat_map(|line| wrapped(line, width));
+    let rows = rows.enumerate().map(|(index, row)| {
+        let start = match index {
+            0 => "❯ ".fg(theme::ACCENT),
+            _ => "  ".into(),
+        };
+        Line::from(vec![start, row.into()]).bold()
+    });
+    let blank = || std::iter::once(Line::default());
+    blank().chain(rows).chain(blank()).collect()
+}
+
 fn styled(markdown: &mut Markdown, line: Line<'static>) -> Line<'static> {
     if let Some(text) = answer_text(&line) {
         return markdown.style(text);
@@ -340,14 +382,14 @@ mod tests {
     }
 
     fn shown(page: &mut Page, width: u16, height: u16) -> Vec<String> {
-        let mut terminal = Terminal::new(TestBackend::new(width + 2, height)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width + 4, height)).unwrap();
         terminal
             .draw(|frame| page.draw(frame, frame.area()))
             .unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| {
-                (0..width)
+                (MARGIN..MARGIN + width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             })
@@ -593,15 +635,35 @@ mod tests {
         let first_rows = |events: &[Event]| {
             let mut page = Page::default();
             page.replay(events);
-            shown(&mut page, 40, 2);
+            shown(&mut page, 40, 3);
             page.scroll(isize::MIN);
-            shown(&mut page, 40, 2)
+            shown(&mut page, 40, 3)
         };
         assert_eq!(
             first_rows(&events),
-            ["earlier messages are not shown", "> prompt 1"]
+            ["earlier messages are not shown", "", "❯ prompt 1"]
         );
-        assert_eq!(first_rows(&events[1..])[0], "> prompt 1");
+        assert_eq!(first_rows(&events[1..])[1], "❯ prompt 1");
+    }
+
+    #[test]
+    fn a_prompt_stands_on_a_band_across_the_whole_width() {
+        let mut page = Page::default();
+        page.show_prompt("fix the **test**\nplease");
+        print(&mut page, "ok");
+        let mut terminal = Terminal::new(TestBackend::new(16, 7)).unwrap();
+        terminal
+            .draw(|frame| page.draw(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for y in 0..7 {
+            let is_banded = (0..16).map(|x| buffer[(x, y)].bg == theme::BAND);
+            assert!(is_banded.into_iter().all(|banded| banded == (y < 5)));
+        }
+        assert_eq!(
+            shown(&mut page, 12, 7),
+            ["", "❯ fix the", "  **test**", "  please", "", "", "ok"]
+        );
     }
 
     #[test]

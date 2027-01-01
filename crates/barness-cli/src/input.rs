@@ -39,7 +39,7 @@ impl Input {
     }
 
     pub fn hint(&mut self, hint: &str) {
-        self.area.set_placeholder_text(hint);
+        self.area.set_placeholder_text(format!(" {hint}"));
         self.area.set_placeholder_style(Style::new().dim());
     }
 

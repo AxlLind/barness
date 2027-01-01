@@ -3,6 +3,8 @@ use std::time::Duration;
 use ratatui::style::Stylize;
 use ratatui::text::Span;
 
+use crate::theme;
+
 const WORD: &str = "working";
 const SCRAMBLED: &[u8] = b"0123456789abcdef#$%&@";
 const SCRAMBLED_STRIDE: usize = 8;
@@ -23,8 +25,8 @@ pub fn working(elapsed: Duration) -> Vec<Span<'static>> {
                         .bold()
                         .not_dim()
                 }
-                1 => Span::from(letter.to_string()).cyan().not_dim(),
-                _ => Span::from(letter.to_string()).cyan(),
+                1 => Span::from(letter.to_string()).fg(theme::ACCENT).not_dim(),
+                _ => Span::from(letter.to_string()).fg(theme::ACCENT),
             },
         )
         .collect()

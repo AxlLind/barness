@@ -1,5 +1,7 @@
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
+
+use crate::theme;
 
 const FENCE: &str = "```";
 const MAX_HEADING_LEVEL: usize = 6;
@@ -48,7 +50,7 @@ impl Markdown {
 }
 
 pub fn code() -> Style {
-    Style::default().fg(Color::Cyan)
+    Style::default().fg(theme::ACCENT)
 }
 
 fn heading(text: &str) -> Option<&str> {
@@ -123,7 +125,7 @@ mod tests {
                 ("1. ".into(), title),
                 ("Singly".into(), title),
                 (" ".into(), title),
-                ("Node".into(), title.fg(Color::Cyan)),
+                ("Node".into(), title.fg(theme::ACCENT)),
             ]
         );
     }

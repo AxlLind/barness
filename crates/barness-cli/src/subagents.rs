@@ -20,8 +20,7 @@ pub struct Subagents {
 impl Subagents {
     pub fn start(&mut self, session: i64, description: &str, prompt: &str) {
         let mut page = Page::default();
-        let prompt = format!("> {}\n\n", printable(prompt));
-        page.print(vec![Piece::new(Tone::Prompt, prompt)]);
+        page.show_prompt(prompt);
         self.started.push(Subagent {
             session,
             description: printable(description).replace('\n', " "),

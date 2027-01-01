@@ -14,6 +14,7 @@ mod tool_call;
 mod transcript;
 mod tui;
 mod usage;
+mod wrap;
 
 use std::error::Error;
 use std::io::{self, IsTerminal, Write, stdin, stdout};
