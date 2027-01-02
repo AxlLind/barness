@@ -529,6 +529,7 @@ impl<M: Model> Agent<M> {
                 command,
                 content: LOST.into(),
                 ending: Ending::Failed,
+                took: None,
             })?;
         }
         Ok(())
@@ -578,6 +579,7 @@ impl<M: Model> Agent<M> {
             command: number,
             content: output.content,
             ending: output.ending,
+            took: output.took,
         };
         self.record(ended, &mut |event| {
             on_event(running.clone());
@@ -917,12 +919,14 @@ pub(crate) fn events_of(message: &Message) -> Vec<Event> {
             tool_call_id,
             content,
             ending,
+            took,
             background_command,
         } => vec![Event::ToolFinished {
             id: tool_call_id.clone(),
             output: ToolOutput {
                 content: content.clone(),
                 ending: *ending,
+                took: *took,
             },
             background_command: *background_command,
         }],
@@ -930,11 +934,13 @@ pub(crate) fn events_of(message: &Message) -> Vec<Event> {
             command,
             content,
             ending,
+            took,
         } => vec![Event::CommandEnded {
             command: *command,
             output: ToolOutput {
                 content: content.clone(),
                 ending: *ending,
+                took: *took,
             },
         }],
         Message::SessionNeedsInput(needs_input) => {
@@ -1604,8 +1610,8 @@ pub(crate) mod tests {
         agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         assert!(matches!(
             model.last_history().as_slice(),
-            [.., Message::Tool { content: started, .. }, _, Message::CommandEnded { command: 1, content, ending: Ending::Exited(Exit::Code(3)) }]
-                if started.contains("background command 1") && content == "found\n[exit code 3]"
+            [.., Message::Tool { content: started, .. }, _, Message::CommandEnded { command: 1, content, ending: Ending::Exited(Exit::Code(3)), took: Some(took) }]
+                if *took >= Duration::from_millis(500) && started.contains("background command 1") && content == "found\n[exit code 3]"
         ));
     }
 
@@ -1707,12 +1713,12 @@ pub(crate) mod tests {
         let mut agent = fixture.agent(model);
         agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
         let history = model.last_history();
-        let ended = Message::CommandEnded {
-            command: 1,
-            content: "output\n[stopped on request]".into(),
-            ending: Ending::Exited(Exit::Stopped),
-        };
-        assert!(history.contains(&ended), "{history:?}");
+        assert!(
+            history.iter().any(|message| matches!(message,
+                Message::CommandEnded { command: 1, content, ending: Ending::Exited(Exit::Stopped), .. }
+                    if content == "output\n[stopped on request]")),
+            "{history:?}"
+        );
         assert!(history.iter().any(|message| matches!(message,
             Message::Tool { content, .. } if content.contains("command 7 is not running"))));
         assert!(!fixture.project().join("late.txt").exists());

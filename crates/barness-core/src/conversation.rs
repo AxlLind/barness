@@ -650,7 +650,7 @@ mod tests {
         let mut conversation = start(&fixture, turns);
         let result_of = |event: &Event| match event {
             Event::ToolFinished { output, .. } | Event::CommandEnded { output, .. } => {
-                Some((output.content.clone(), output.ending))
+                Some((output.content.clone(), output.ending, output.took))
             }
             _ => None,
         };
@@ -671,11 +671,12 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(
-            told[0],
-            ("[exit code 3]".into(), Ending::Exited(Exit::Code(3)))
-        );
-        assert!(told.contains(&("[exit code 4]".into(), Ending::Exited(Exit::Code(4)))));
+        let (content, ending, took) = &told[0];
+        assert_eq!(content, "[exit code 3]");
+        assert!(*ending == Ending::Exited(Exit::Code(3)) && took.is_some());
+        assert!(told.iter().any(|(content, ending, took)| {
+            content == "[exit code 4]" && *ending == Ending::Exited(Exit::Code(4)) && took.is_some()
+        }));
         assert!(told.last().unwrap().0.contains("interrupted"));
         drop(conversation);
 
@@ -697,6 +698,7 @@ mod tests {
                 && let Some(ending) = commands[0].ending
             {
                 assert_eq!(ending, Ending::Exited(Exit::Code(3)));
+                assert!(commands[0].took.is_some());
                 break;
             }
         }
@@ -767,6 +769,7 @@ mod tests {
                 if *prompt == Event::UserMessage("go".into())
                     && *nothing == text("")
                     && output.content.starts_with("hi")
+                    && output.took.is_some()
                     && *answer == text("done")
         ));
     }

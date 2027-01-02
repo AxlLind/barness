@@ -328,6 +328,7 @@ mod tests {
                 script: script.into(),
                 is_awaited,
                 ending: None,
+                took: None,
             },
         );
         assert_eq!(

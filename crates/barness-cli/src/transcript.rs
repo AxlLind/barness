@@ -622,6 +622,7 @@ mod tests {
             output: ToolOutput {
                 content: "no\n[exit code 1]".into(),
                 ending: Ending::Exited(Exit::Code(1)),
+                took: None,
             },
         };
         let pieces = Transcript::new().render(&ended);
@@ -680,6 +681,7 @@ mod tests {
         let output = ToolOutput {
             content: "1\n2\n3\n4\n\n5\n6\n[exit code 0]".into(),
             ending: Ending::Exited(Exit::Code(0)),
+            took: None,
         };
         let shown = describe_output(&output);
         let shown: Vec<&str> = shown.iter().map(|line| line.text.as_str()).collect();
@@ -795,6 +797,7 @@ mod tests {
             script: script.into(),
             is_awaited,
             ending: None,
+            took: None,
         };
         let commands = [
             command(2, "npm run\ndev", false),

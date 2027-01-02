@@ -29,6 +29,7 @@ pub struct ToolCall {
     description: CallDescription,
     is_result_obvious: bool,
     started: Option<SystemTime>,
+    took: Option<Duration>,
     state: State,
     output: Vec<Piece>,
     last_lines: Vec<String>,
@@ -41,6 +42,7 @@ impl ToolCall {
             description: describe_call(name, arguments),
             is_result_obvious: matches!(name, "read" | "edit"),
             started,
+            took: None,
             state: State::Running,
             output: Vec::new(),
             last_lines: Vec::new(),
@@ -50,6 +52,7 @@ impl ToolCall {
     pub fn finish(&mut self, output: &ToolOutput, background_command: Option<u64>) {
         let Some(number) = background_command else {
             self.state = State::Finished(output.ending);
+            self.took = output.took;
             self.last_lines.clear();
             if !self.is_result_obvious || output.ending.is_error() {
                 self.output = describe_output(output);
@@ -66,9 +69,10 @@ impl ToolCall {
         self.last_lines = last_lines(output);
     }
 
-    pub fn end_in_background(&mut self, ending: Ending) {
+    pub fn end_in_background(&mut self, ending: Ending, took: Option<Duration>) {
         if let State::InBackground(number) = self.state {
             self.state = State::EndedInBackground(number, ending);
+            self.took = took;
         }
     }
 
@@ -162,25 +166,31 @@ impl ToolCall {
     }
 
     fn status(&self, now: SystemTime) -> String {
-        let elapsed = self
-            .started
-            .map(|started| now.duration_since(started).unwrap_or_default())
-            .filter(|elapsed| elapsed.as_secs() > 0)
-            .map(describe_elapsed);
-        match (self.state, elapsed) {
-            (State::Running, Some(elapsed)) => elapsed,
-            (State::Running, None) => String::new(),
-            (State::Finished(ending), _) => describe_ending(ending).unwrap_or_default(),
-            (State::InBackground(number), Some(elapsed)) => {
-                format!("background {number} · {elapsed}")
-            }
-            (State::InBackground(number), None) => format!("background {number}"),
-            (State::EndedInBackground(number, ending), _) => {
+        let background = |number| Some(format!("background {number}"));
+        let (place, ending) = match self.state {
+            State::Running => (None, None),
+            State::InBackground(number) => (background(number), None),
+            State::Finished(ending) => (None, describe_ending(ending)),
+            State::EndedInBackground(number, ending) => {
                 let ending = describe_ending(ending).unwrap_or_else(|| "ended".into());
-                format!("background {number} · {ending}")
+                (background(number), Some(ending))
             }
-            (State::Stopped, _) => "stopped".into(),
+            State::Stopped => (None, Some("stopped".into())),
+        };
+        let time = self
+            .time(now)
+            .filter(|time| time.as_secs() > 0)
+            .map(describe_elapsed);
+        let parts: Vec<String> = [place, ending, time].into_iter().flatten().collect();
+        parts.join(" · ")
+    }
+
+    fn time(&self, now: SystemTime) -> Option<Duration> {
+        if self.can_change() {
+            let started = self.started?;
+            return Some(now.duration_since(started).unwrap_or_default());
         }
+        self.took
     }
 }
 
@@ -214,6 +224,7 @@ mod tests {
         ToolOutput {
             content: content.into(),
             ending,
+            took: None,
         }
     }
 
@@ -248,6 +259,24 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_command_keeps_showing_how_long_it_took() {
+        for (code, millis, expected) in [
+            (0, 42_900, "  42s"),
+            (101, 8_000, "  exit 101 · 8s"),
+            (0, 900, "✓ $ make"),
+        ] {
+            let mut call = shell("make");
+            let finished = ToolOutput {
+                took: Some(Duration::from_millis(millis)),
+                ..output("", Ending::Exited(Exit::Code(code)))
+            };
+            call.finish(&finished, None);
+            let shown = shown_after(&call, 500);
+            assert!(shown[0].ends_with(expected), "{shown:?}");
+        }
+    }
+
+    #[test]
     fn a_background_command_shows_its_number_until_it_ends() {
         let mut call = shell("serve");
         call.finish(
@@ -266,10 +295,10 @@ mod tests {
             Some(2),
         );
         assert_eq!(shown_after(&call, 5)[1..], ["╰ ready"]);
-        call.end_in_background(Ending::Exited(Exit::Code(3)));
+        call.end_in_background(Ending::Exited(Exit::Code(3)), Some(Duration::from_secs(65)));
         let ended = shown_after(&call, 9);
         assert!(ended.len() == 1 && ended[0].starts_with('✗'));
-        assert!(ended[0].ends_with("  background 2 · exit 3"));
+        assert!(ended[0].ends_with("  background 2 · exit 3 · 1m 5s"));
         assert!(!call.can_change());
     }
 
@@ -358,7 +387,7 @@ mod tests {
             Some(2),
         );
         assert_eq!(shown_after(&call, 0)[1..], [cut]);
-        call.end_in_background(Ending::Exited(Exit::Code(0)));
+        call.end_in_background(Ending::Exited(Exit::Code(0)), None);
         assert_eq!(shown_after(&call, 0).len(), 1);
     }
 

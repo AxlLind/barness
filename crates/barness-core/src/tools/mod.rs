@@ -8,6 +8,7 @@ pub mod subagent;
 
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 pub struct ToolOutput {
     pub content: String,
     pub ending: Ending,
+    pub took: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +220,7 @@ pub fn success(content: String) -> ToolOutput {
     ToolOutput {
         content,
         ending: Ending::Succeeded,
+        took: None,
     }
 }
 
@@ -225,6 +228,7 @@ pub fn failure(error: impl std::fmt::Display) -> ToolOutput {
     ToolOutput {
         content: format!("error: {error}"),
         ending: Ending::Failed,
+        took: None,
     }
 }
 

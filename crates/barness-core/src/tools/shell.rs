@@ -97,6 +97,7 @@ pub fn command_result(command: &RunningCommand, exit: &io::Result<Exit>) -> Tool
     ToolOutput {
         content: with_status(command.shown_output(), &status),
         ending: exit.into(),
+        took: command.took(),
     }
 }
 

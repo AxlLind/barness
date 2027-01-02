@@ -1,4 +1,4 @@
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use barness_server::{Ending, Event};
 use ratatui::Frame;
@@ -94,12 +94,12 @@ impl Page {
             Event::CommandsRunning(commands) => {
                 for command in commands {
                     if let Some(ending) = command.ending {
-                        self.end_background_call(command.number, ending);
+                        self.end_background_call(command.number, ending, command.took);
                     }
                 }
             }
             Event::CommandEnded { command, output } => {
-                self.end_background_call(*command, output.ending);
+                self.end_background_call(*command, output.ending, output.took);
             }
             _ => {}
         }
@@ -115,10 +115,10 @@ impl Page {
         self.entries.push(Entry::Prompt(printable(prompt)));
     }
 
-    fn end_background_call(&mut self, number: u64, ending: Ending) {
+    fn end_background_call(&mut self, number: u64, ending: Ending, took: Option<Duration>) {
         self.changing_calls()
             .filter(|call| call.is_background_command(number))
-            .for_each(|call| call.end_in_background(ending));
+            .for_each(|call| call.end_in_background(ending, took));
     }
 
     pub fn replay(&mut self, events: &[Event]) {
@@ -494,6 +494,7 @@ mod tests {
             output: ToolOutput {
                 content: content.into(),
                 ending: Ending::Succeeded,
+                took: None,
             },
             background_command,
         }
@@ -555,12 +556,13 @@ mod tests {
             output: ToolOutput {
                 content: "bye".into(),
                 ending: Ending::Succeeded,
+                took: Some(Duration::from_secs(9)),
             },
         }]);
         assert_eq!(
             shown(&mut page, 50, 3),
             [
-                "✓ $ a                         background 3 · ended",
+                "✓ $ a                    background 3 · ended · 9s",
                 "✓ background command 3 ended",
                 "╰ bye"
             ]
@@ -579,9 +581,10 @@ mod tests {
                 script: "a".into(),
                 is_awaited: false,
                 ending: Some(Ending::Exited(Exit::Code(1))),
+                took: Some(Duration::from_secs(9)),
             }]),
         ]);
-        let row = "✗ $ a                        background 3 · exit 1";
+        let row = "✗ $ a                   background 3 · exit 1 · 9s";
         assert_eq!(shown(&mut page, 50, 2), [row, ""]);
     }
 

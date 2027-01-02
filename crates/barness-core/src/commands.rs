@@ -4,8 +4,8 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use futures_util::future::select_all;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -37,6 +37,7 @@ pub struct BackgroundCommand {
     pub script: String,
     pub is_awaited: bool,
     pub ending: Option<Ending>,
+    pub took: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -48,6 +49,7 @@ pub struct RunningCommand {
     output: Arc<Mutex<Output>>,
     has_output: Arc<Notify>,
     reporter: Option<AbortOnDropHandle<()>>,
+    took: Arc<OnceLock<Duration>>,
     exit: AbortOnDropHandle<io::Result<Exit>>,
 }
 
@@ -60,6 +62,7 @@ impl RunningCommand {
     ) -> io::Result<Self> {
         let (number, path, file) = create_output_file(folder)?;
         let (reader, writer) = io::pipe()?;
+        let started = Instant::now();
         let child = command
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
@@ -69,7 +72,13 @@ impl RunningCommand {
         let reader = Receiver::from_owned_fd(reader.into())?;
         let output = Arc::new(Mutex::new(Output::new(file, max_shown_bytes)));
         let has_output = Arc::new(Notify::new());
+        let took = Arc::new(OnceLock::new());
+        let stopwatch = Stopwatch {
+            started,
+            took: took.clone(),
+        };
         let work = tokio::spawn(follow(
+            stopwatch,
             ProcessGroup(child),
             reader,
             output.clone(),
@@ -83,6 +92,7 @@ impl RunningCommand {
             output,
             has_output,
             reporter: None,
+            took,
             exit: AbortOnDropHandle::new(work),
         })
     }
@@ -109,6 +119,10 @@ impl RunningCommand {
         }
     }
 
+    pub fn took(&self) -> Option<Duration> {
+        self.took.get().copied()
+    }
+
     pub fn output_path(&self) -> String {
         format!("{OUTPUT_FOLDER}/{}.txt", self.number)
     }
@@ -124,6 +138,17 @@ impl RunningCommand {
     }
 }
 
+struct Stopwatch {
+    started: Instant,
+    took: Arc<OnceLock<Duration>>,
+}
+
+impl Drop for Stopwatch {
+    fn drop(&mut self) {
+        let _ = self.took.set(self.started.elapsed());
+    }
+}
+
 struct ProcessGroup(Child);
 
 impl Drop for ProcessGroup {
@@ -136,6 +161,7 @@ impl Drop for ProcessGroup {
 }
 
 async fn follow(
+    _stopwatch: Stopwatch,
     mut group: ProcessGroup,
     mut reader: Receiver,
     output: Arc<Mutex<Output>>,
@@ -215,6 +241,7 @@ impl Commands {
                 script: command.script.clone(),
                 is_awaited: command.is_awaited,
                 ending,
+                took: command.took(),
             })
             .collect()
     }
@@ -353,6 +380,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_time_stops_when_the_command_ends_not_when_that_is_noticed() {
+        let folder = tempfile::tempdir().unwrap();
+        for (script, is_stopped) in [("sleep 0.1", false), ("sleep 60", true)] {
+            let mut shell = Command::new("bash");
+            shell.args(["-c", script]);
+            let started = Instant::now();
+            let mut command = RunningCommand::start(shell, script, folder.path(), 1_000).unwrap();
+            assert_eq!(command.took(), None);
+            if is_stopped {
+                command.exit.abort();
+            }
+            while !command.exit.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let ended = started.elapsed();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            command.wait().await.unwrap();
+            let took = command.took().unwrap();
+            assert!(took <= ended && (is_stopped || took >= Duration::from_millis(100)));
+        }
+    }
+
+    #[tokio::test]
     async fn a_noisy_command_is_reported_a_few_times_with_its_end() {
         let folder = tempfile::tempdir().unwrap();
         let script = "for i in $(seq 100); do echo $i; sleep 0.01; done; sleep 0.5";
@@ -362,7 +412,7 @@ mod tests {
         let reports = Arc::new(Mutex::new(Vec::new()));
         let told = reports.clone();
         command.report_output(move |end| lock(&told).push(end));
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         command.wait().await.unwrap();
         let most = started.elapsed().as_millis() / REPORT_INTERVAL.as_millis() + 1;
         let reports = lock(&reports);

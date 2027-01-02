@@ -37,6 +37,8 @@ pub enum Message {
         content: String,
         ending: Ending,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        took: Option<Duration>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         background_command: Option<u64>,
     },
     Report {
@@ -49,6 +51,8 @@ pub enum Message {
         command: u64,
         content: String,
         ending: Ending,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        took: Option<Duration>,
     },
     ModeChanged {
         mode: Mode,
@@ -85,6 +89,7 @@ impl Message {
             tool_call_id: call.id.clone(),
             content: output.content,
             ending: output.ending,
+            took: output.took,
             background_command,
         }
     }
@@ -709,6 +714,21 @@ mod tests {
             assert_eq!(window.ok(), expected, "{status} {body}");
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_tool_result_is_sent_without_what_only_the_interface_needs() {
+        let result = Message::Tool {
+            tool_call_id: "a".into(),
+            content: "done".into(),
+            ending: Ending::Succeeded,
+            took: Some(Duration::from_secs(1)),
+            background_command: Some(1),
+        };
+        assert_eq!(
+            wire_message(&result).unwrap(),
+            json!({ "role": "tool", "tool_call_id": "a", "content": "done" })
+        );
     }
 
     #[test]
