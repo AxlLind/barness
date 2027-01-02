@@ -347,6 +347,7 @@ pub fn describe_age(age: Duration) -> String {
 pub struct CallDescription {
     pub steps: Vec<(String, String)>,
     pub changes: Vec<Piece>,
+    pub line_counts: Option<String>,
 }
 
 pub fn describe_call(name: &str, arguments: &str) -> CallDescription {
@@ -354,6 +355,7 @@ pub fn describe_call(name: &str, arguments: &str) -> CallDescription {
     let field = |key: &str| parsed[key].as_str().map(printable);
     let one = |verb: &str, subject: String| vec![(verb.to_owned(), subject)];
     let mut changes = Vec::new();
+    let mut line_counts = Vec::new();
     let steps = match (name, field("command"), field("path")) {
         ("shell", Some(command), _) => one("$", shortened(&command)),
         ("read", _, Some(path)) => match parsed["start_line"].as_u64() {
@@ -374,19 +376,41 @@ pub fn describe_call(name: &str, arguments: &str) -> CallDescription {
             one("agent", format!("{kind}: {description}"))
         }
         ("edit", _, Some(path)) => {
-            for (tone, sign, key) in [
-                (Tone::Removed, '−', "old_text"),
-                (Tone::Added, '+', "new_text"),
-            ] {
-                let text = shortened(&field(key).unwrap_or_default());
+            let [old, new] =
+                ["old_text", "new_text"].map(|key| parsed[key].as_str().unwrap_or_default());
+            let (removed, added) = changed_lines(old, new);
+            for (tone, sign, lines) in [(Tone::Removed, '−', &removed), (Tone::Added, '+', &added)]
+            {
+                let text = shortened(&printable(&lines.join("\n")));
                 let lines = text.lines();
                 changes.extend(lines.map(|line| Piece::new(tone, format!("{sign} {line}"))));
             }
+            line_counts = [('+', added.len()), ('−', removed.len())]
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(sign, count)| format!("{sign}{count}"))
+                .collect();
             one("edit", path)
         }
         _ => one(&printable(name), printable(arguments)),
     };
-    CallDescription { steps, changes }
+    CallDescription {
+        steps,
+        changes,
+        line_counts: (!line_counts.is_empty()).then(|| line_counts.join(" ")),
+    }
+}
+
+fn changed_lines<'a>(old: &'a str, new: &'a str) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut old: Vec<&str> = old.lines().collect();
+    let mut new: Vec<&str> = new.lines().collect();
+    while !old.is_empty() && old.last() == new.last() {
+        old.pop();
+        new.pop();
+    }
+    let same = old.iter().zip(&new).take_while(|(old, new)| old == new);
+    let same = same.count();
+    (old.split_off(same), new.split_off(same))
 }
 
 #[derive(Clone, Copy, PartialEq)]

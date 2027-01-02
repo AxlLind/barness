@@ -170,6 +170,7 @@ impl ToolCall {
         let (place, ending) = match self.state {
             State::Running => (None, None),
             State::InBackground(number) => (background(number), None),
+            State::Finished(Ending::Succeeded) => (None, self.description.line_counts.clone()),
             State::Finished(ending) => (None, describe_ending(ending)),
             State::EndedInBackground(number, ending) => {
                 let ending = describe_ending(ending).unwrap_or_else(|| "ended".into());
@@ -303,6 +304,42 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_shows_and_counts_only_the_lines_that_changed() {
+        for (old, new, counts, changes) in [
+            (
+                r"a\nb\nc",
+                r"a\nx\ny\nc",
+                "  +2 −1",
+                ["│ − b", "│ + x", "╰ + y"].as_slice(),
+            ),
+            (r"a\na", r"a\na\na", "  +1", &["╰ + a"]),
+            (r"a\nb\n", r"a\n", "  −1", &["╰ − b"]),
+            ("", r"a\nb\n", "  +2", &["│ + a", "╰ + b"]),
+            (r"a\n", "a", "a.rs", &[]),
+        ] {
+            let arguments = format!(r#"{{"path":"a.rs","old_text":"{old}","new_text":"{new}"}}"#);
+            let mut call = ToolCall::new("a", "edit", &arguments, None);
+            assert_eq!(shown_after(&call, 0)[0], "● edit a.rs");
+            call.finish(&output("edited", Ending::Succeeded), None);
+            let shown = shown_after(&call, 0);
+            assert!(shown[0].ends_with(counts), "{shown:?}");
+            assert_eq!(shown[1..], *changes);
+        }
+    }
+
+    #[test]
+    fn a_long_edit_is_counted_in_full() {
+        let new = "x\\n".repeat(50);
+        let arguments = format!(r#"{{"path":"a.rs","old_text":"","new_text":"{new}"}}"#);
+        let mut call = ToolCall::new("a", "edit", &arguments, None);
+        call.finish(&output("created", Ending::Succeeded), None);
+        let shown = shown_after(&call, 0);
+        assert!(shown[0].ends_with("  +50"), "{shown:?}");
+        assert_eq!(shown.len(), 14);
+        assert_eq!(shown[7], "│ + … 38 more lines");
+    }
+
+    #[test]
     fn reads_and_edits_show_their_errors_but_not_their_results() {
         let arguments = r#"{"path":"a.rs","old_text":"one\ntwo","new_text":"three"}"#;
         for (name, changes) in [
@@ -312,11 +349,11 @@ mod tests {
             let mut call = ToolCall::new("a", name, arguments, None);
             call.finish(&output("the result", Ending::Succeeded), None);
             let shown = shown_after(&call, 0);
-            assert_eq!(shown[0], format!("✓ {name} a.rs"));
+            assert!(shown[0].starts_with(&format!("✓ {name} a.rs")));
             assert_eq!(shown[1..], *changes);
             call.finish(&output("error: no such file", Ending::Failed), None);
             let shown = shown_after(&call, 0);
-            assert!(shown[0].starts_with('✗'));
+            assert_eq!(shown[0], format!("✗ {name} a.rs"));
             assert_eq!(shown.last().unwrap(), "╰ error: no such file");
         }
     }
