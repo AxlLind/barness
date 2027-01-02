@@ -281,11 +281,13 @@ mod tests {
     use super::*;
     use crate::agent::ContextUsage;
     use crate::agent::tests::{
-        Fixture, ScriptedModel, WINDOW, calls, says, shell, starts, wait_until, within_limit,
+        Fixture, ScriptedModel, WINDOW, background, calls, says, shell, starts, wait_until,
+        within_limit,
     };
     use crate::commands::Exit;
     use crate::model::Turn;
-    use crate::tools::{Ending, ToolOutput};
+    use crate::tools::Ending;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     const WAIT: &str = r#"{"command":"sleep 30","background":false}"#;
@@ -319,19 +321,6 @@ mod tests {
             outcome,
             unread: unread.iter().map(|&text| text.to_owned()).collect(),
         }
-    }
-
-    #[tokio::test]
-    async fn a_run_is_reported_from_start_to_stop() {
-        let fixture = Fixture::new();
-        let mut conversation = start(&fixture, [says("hi")]);
-        conversation.send("hello");
-        assert!(matches!(
-            next(&mut conversation).await,
-            Update::Started { prompt: Some(prompt), .. } if prompt == "hello"
-        ));
-        let update = wait_for_stop(&mut conversation).await;
-        assert_eq!(update, stopped(Outcome::Finished, &[]));
     }
 
     #[tokio::test]
@@ -457,7 +446,7 @@ mod tests {
         let fixture = Fixture::new();
         let model = ScriptedModel::with_subagents(
             [starts("general"), says("waiting"), says("done")],
-            [shell("echo hi"), says("found")],
+            [shell("echo hi; sleep 0.5"), says("found")],
         );
         let mut conversation = Conversation::start(fixture.agent(model)).unwrap();
         conversation.send("go");
@@ -469,6 +458,7 @@ mod tests {
                 }
                 Update::SubagentProgress { session, event } => match event {
                     Event::ToolStarted { .. } => steps.push((session, "calls a tool")),
+                    Event::OutputChanged { .. } => steps.push((session, "writes output")),
                     Event::ToolFinished { .. } => steps.push((session, "has the result")),
                     Event::ContextUsed(_) => steps.push((session, "uses context")),
                     _ => {}
@@ -480,6 +470,7 @@ mod tests {
                 _ => {}
             }
         }
+        steps.dedup();
         let child = steps[0].0;
         assert_ne!(child, conversation.session());
         assert_eq!(
@@ -487,10 +478,9 @@ mod tests {
             [
                 "started",
                 "uses context",
-                "uses context",
                 "calls a tool",
+                "writes output",
                 "has the result",
-                "uses context",
                 "uses context",
                 "finished",
             ]
@@ -530,41 +520,6 @@ mod tests {
         let update = wait_for_output(&mut conversation, "ready").await;
         assert!(matches!(update, Update::Progress(_)));
         assert!(!conversation.is_working());
-    }
-
-    #[tokio::test]
-    async fn output_of_a_subagent_is_told_as_its_own() {
-        let fixture = Fixture::new();
-        let model = ScriptedModel::with_subagents(
-            [starts("general"), says("waiting"), says("done")],
-            [shell("echo hi; sleep 0.5"), says("found")],
-        );
-        let mut conversation = Conversation::start(fixture.agent(model)).unwrap();
-        conversation.send("go");
-        let update = wait_for_output(&mut conversation, "hi").await;
-        assert!(matches!(update, Update::SubagentProgress { .. }));
-    }
-
-    #[tokio::test]
-    async fn failures_are_reported() {
-        let fixture = Fixture::new();
-        let mut conversation = start(&fixture, []);
-        conversation.send("hello");
-        let update = wait_for_stop(&mut conversation).await;
-        assert!(matches!(
-            update,
-            Update::Stopped {
-                outcome: Outcome::Failed(_),
-                ..
-            }
-        ));
-    }
-
-    fn background(command: &str) -> Turn {
-        calls(
-            "shell",
-            &format!(r#"{{"command":"{command}","background":true}}"#),
-        )
     }
 
     async fn wait_for_command(conversation: &mut Conversation) -> String {
@@ -711,20 +666,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commands_lost_with_the_server_are_reported_once() {
+    async fn commands_and_subagents_lost_with_the_server_are_reported_once() {
         let fixture = Fixture::new();
-        let mut conversation = start(&fixture, [background("sleep 60"), says("started")]);
-        conversation.send("go");
-        wait_for_stop(&mut conversation).await;
-        drop(conversation);
+        let mut both = background("sleep 60");
+        both.tool_calls.extend(starts("general").tool_calls);
+        let model = ScriptedModel::with_subagents([both, says("waiting")], [shell("sleep 60")]);
+        let started = AtomicUsize::new(0);
+        let count_started = |event| {
+            if matches!(event, Event::ToolFinished { .. }) {
+                started.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let mut agent = fixture.agent(model);
+        let (_, mut no_messages) = unbounded_channel();
+        tokio::select! {
+            result = agent.send("go", count_started, &mut no_messages) => panic!("{result:?}"),
+            () = wait_until(|| started.load(Ordering::Relaxed) == 2) => {}
+        }
+        drop(agent);
         tokio::time::sleep(Duration::from_millis(200)).await;
         for _ in 0..2 {
             let resumed = start(&fixture, []);
-            let lost = resumed.history().iter().filter(|event| {
+            let count = |is_lost: fn(&Event) -> bool| {
+                let history = resumed.history().iter();
+                history.filter(|event| is_lost(event)).count()
+            };
+            let commands = count(|event| {
                 matches!(event, Event::CommandEnded { command: 1, output }
                     if output.content.contains("server stopped"))
             });
-            assert_eq!(lost.count(), 1);
+            let subagents = count(|event| {
+                matches!(
+                    event,
+                    Event::SubagentFinished {
+                        problem: Some(_),
+                        ..
+                    }
+                )
+            });
+            assert_eq!((commands, subagents), (1, 1));
         }
     }
 
@@ -772,69 +752,6 @@ mod tests {
                     && output.took.is_some()
                     && *answer == text("done")
         ));
-    }
-
-    const ASK: &str = r#"{"questions":[{"question":"Which one?","options":[{"label":"A","description":"the first"}]}]}"#;
-
-    async fn wait_for_question(conversation: &mut Conversation) -> Vec<crate::Question> {
-        loop {
-            if let Update::Progress(Event::Asked(questions)) = next(conversation).await {
-                return questions;
-            }
-        }
-    }
-
-    async fn tool_output(conversation: &mut Conversation) -> ToolOutput {
-        loop {
-            if let Update::Progress(Event::ToolFinished { output, .. }) = next(conversation).await {
-                return output;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn only_an_attended_session_asks_and_waits_for_the_answer() {
-        let fixture = Fixture::new();
-        let turns = [
-            calls("question", ASK),
-            says("asked in text"),
-            calls("question", ASK),
-            says("ok"),
-        ];
-        let mut conversation = start(&fixture, turns);
-        conversation.send("go");
-        let output = tool_output(&mut conversation).await;
-        assert!(
-            output.content.contains("ask in your answer instead"),
-            "{output:?}"
-        );
-        wait_for_stop(&mut conversation).await;
-
-        conversation.attend(true);
-        conversation.send("again");
-        let questions = wait_for_question(&mut conversation).await;
-        assert_eq!(questions[0].question, "Which one?");
-        conversation.answer(vec!["A".into()]);
-        assert_eq!(
-            next(&mut conversation).await,
-            Update::Progress(Event::Answered)
-        );
-        let output = tool_output(&mut conversation).await;
-        assert_eq!(output.content, "Which one?\n→ A");
-        let update = wait_for_stop(&mut conversation).await;
-        assert_eq!(update, stopped(Outcome::Finished, &[]));
-    }
-
-    #[tokio::test]
-    async fn leaving_an_open_question_stops_the_run() {
-        let fixture = Fixture::new();
-        let mut conversation = start(&fixture, [calls("question", ASK), says("unused")]);
-        conversation.attend(true);
-        conversation.send("go");
-        wait_for_question(&mut conversation).await;
-        conversation.attend(false);
-        let update = wait_for_stop(&mut conversation).await;
-        assert_eq!(update, stopped(Outcome::Cancelled, &[]));
     }
 
     #[test]

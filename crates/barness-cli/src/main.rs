@@ -194,35 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn subcommands_choose_the_session() {
-        for (line, expected) in [
-            ("", None),
-            ("sessions", Some(Action::Sessions { all: false })),
-            ("sessions --all", Some(Action::Sessions { all: true })),
-            (
-                "start --plan /p go",
-                Some(Action::Start {
-                    folder: "/p".into(),
-                    plan: true,
-                    prompt: "go".into(),
-                }),
-            ),
-            (
-                "send 4 more",
-                Some(Action::Send {
-                    number: 4,
-                    prompt: "more".into(),
-                }),
-            ),
-            ("read 4", Some(Action::Read { number: 4 })),
-            ("orchestrate", Some(Action::Orchestrate { new: false })),
-            ("orchestrate --new", Some(Action::Orchestrate { new: true })),
-            ("stop 4", Some(Action::Stop { number: 4 })),
-            ("resume", Some(Action::Resume { number: None })),
-            ("resume 12", Some(Action::Resume { number: Some(12) })),
-        ] {
-            assert_eq!(parsed(line).unwrap(), expected, "{line}");
-        }
+    fn a_prompt_or_a_missing_word_is_not_a_command() {
         for line in [
             "fix it",
             "resume the work",
@@ -247,16 +219,6 @@ mod tests {
             start_folder(None).unwrap(),
             std::env::current_dir().unwrap()
         );
-    }
-
-    #[test]
-    fn help_starts_with_the_banner() {
-        let Err(help) = Arguments::try_parse_from(["barness", "--help"]) else {
-            panic!("--help did not show the help");
-        };
-        let help = help.render().to_string();
-        let rows: Vec<&str> = help.lines().take(BANNER.len()).collect();
-        assert_eq!(rows, BANNER.map(|(row, _)| row));
     }
 
     #[test]

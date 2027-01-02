@@ -123,19 +123,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_reports_the_exit_code() {
-        let (_root, tools) = fixture();
-        let output = call(
-            &tools,
-            "shell",
-            json!({ "command": "printf hi; exit 2", "background": false }),
-        )
-        .await;
-        assert_eq!(output.content, "hi\n[exit code 2]");
-        assert!(output.ending.is_error());
-    }
-
-    #[tokio::test]
     async fn saved_output_can_be_read_but_not_changed_or_left() {
         let (_root, tools) = fixture();
         let arguments = json!({ "command": "seq 1 100000", "background": false });

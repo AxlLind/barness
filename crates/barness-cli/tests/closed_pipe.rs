@@ -1,7 +1,16 @@
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[test]
 fn a_closed_pipe_ends_the_command_quietly() {
@@ -18,15 +27,15 @@ fn a_closed_pipe_ends_the_command_quietly() {
             .stdin(Stdio::null());
         command
     };
-    let mut server = barness("serve").spawn().unwrap();
+    let _server = Server(barness("serve").spawn().unwrap());
+    let started = Instant::now();
     while UnixStream::connect(home.path().join("barness.sock")).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(10));
         sleep(Duration::from_millis(5));
     }
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = barness("sessions").stdout(writer).output().unwrap();
-    server.kill().unwrap();
-    server.wait().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }

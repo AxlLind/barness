@@ -504,7 +504,7 @@ mod tests {
     use super::*;
     use crate::session::Outcome;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
     use std::thread;
 
     #[test]
@@ -543,42 +543,10 @@ mod tests {
     }
 
     #[test]
-    fn a_session_needing_input_is_described_as_not_from_the_user() {
-        let message = Message::SessionNeedsInput(NeedsInput {
-            session: 13,
-            project: "/home/me/app".into(),
-            outcome: Outcome::Failed("no model".into()),
-        });
-        let sent = wire_message(&message).unwrap();
-        assert_eq!(sent["role"], "user");
-        assert_eq!(
-            sent["content"],
-            "Session 13 in /home/me/app needs input: it failed: no model. This was not written \
-             by the user. Run barness read 13 to see its answer."
-        );
-    }
-
-    #[test]
-    fn subagent_reports_are_sent_as_labelled_user_messages() {
-        let report = Message::Report {
-            session: 7,
-            description: "look".into(),
-            content: "found it".into(),
-            problem: None,
-        };
-        let sent = wire_message(&report).unwrap();
-        assert_eq!(sent["role"], "user");
-        let content = sent["content"].as_str().unwrap();
-        assert!(content.contains("subagent 7") && content.ends_with("found it"));
-
-        let stored = serde_json::to_string(&report).unwrap();
-        assert_eq!(serde_json::from_str::<Message>(&stored).unwrap(), report);
-    }
-
-    #[test]
     fn unparseable_arguments_are_replaced_only_when_sent() {
         for (arguments, expected) in [(r#"{"command":"#, "{}"), (r#"{"a":1}"#, r#"{"a":1}"#)] {
             let turn = Turn {
+                context_tokens: Some(16),
                 tool_calls: vec![ToolCall {
                     id: "a".into(),
                     kind: "function".into(),
@@ -592,32 +560,57 @@ mod tests {
             let sent = wire_message(&turn.to_message()).unwrap();
             assert_eq!(sent["role"], "assistant");
             assert_eq!(sent["tool_calls"][0]["function"]["arguments"], expected);
+            assert!(sent.get("context_tokens").is_none());
         }
     }
 
     #[test]
-    fn mode_changes_are_explained_to_the_model() {
-        for (mode, expected) in [(Mode::Plan, "read-only"), (Mode::Build, "has ended")] {
-            let sent = wire_message(&Message::ModeChanged { mode }).unwrap();
+    fn news_is_sent_as_user_messages_that_say_what_happened() {
+        let report = Message::Report {
+            session: 7,
+            description: "look".into(),
+            content: "found it".into(),
+            problem: None,
+        };
+        let needs_input = Message::SessionNeedsInput(NeedsInput {
+            session: 13,
+            project: "/app".into(),
+            outcome: Outcome::Failed("no model".into()),
+        });
+        let plan = Message::ModeChanged { mode: Mode::Plan };
+        let build = Message::ModeChanged { mode: Mode::Build };
+        let ended = Message::CommandEnded {
+            command: 3,
+            content: "bye".into(),
+            ending: Ending::Succeeded,
+            took: None,
+        };
+        let skill = |name: &str, file: Option<&str>| Message::SkillChosen {
+            name: name.into(),
+            file: file.map(str::to_owned),
+        };
+        let found = skill("pdf", Some("/s/SKILL.md"));
+        let missing = skill("gone", None);
+        for (message, expected) in [
+            (report, ["subagent 7, not written by the user", "found it"]),
+            (needs_input, ["no model", "not written by the user"]),
+            (plan, ["read-only", ""]),
+            (build, ["has ended", ""]),
+            (
+                ended,
+                ["Background command 3 ended", "not written by the user"],
+            ),
+            (found, ["skill pdf", "Read /s/SKILL.md"]),
+            (missing, ["skill gone", "not found"]),
+        ] {
+            let sent = wire_message(&message).unwrap();
+            let content = sent["content"].as_str().unwrap();
             assert_eq!(sent["role"], "user");
-            assert!(sent["content"].as_str().unwrap().contains(expected));
+            assert!(
+                expected.iter().all(|part| content.contains(part)),
+                "{content}"
+            );
         }
-    }
-
-    #[test]
-    fn the_token_count_of_an_answer_is_stored_but_not_sent() {
-        let answer = Turn {
-            context_tokens: Some(16),
-            ..Turn::default()
-        }
-        .to_message();
-        assert_eq!(json!(answer)["context_tokens"], 16);
-        assert!(
-            wire_message(&answer)
-                .unwrap()
-                .get("context_tokens")
-                .is_none()
-        );
     }
 
     #[test]
@@ -681,38 +674,69 @@ mod tests {
         assert!(!unknown.is_transient() && unknown.to_string().contains("gone"));
     }
 
+    fn client_answered_with(status: u16, body: &'static str) -> ModelClient {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]).unwrap();
+            let length = body.len();
+            let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n");
+            stream.write_all((head + body).as_bytes()).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
+        let model = ModelConfig {
+            name: "a".into(),
+            base_url: format!("http://{address}"),
+            ..ModelConfig::default()
+        };
+        ModelClient::new(vec![model]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_answer_is_accepted() {
+        const HALF: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        const WHOLE: &str =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+        for (status, body, expected) in [
+            (200, [WHOLE, "data: [DONE]\n\n"], "hi"),
+            (200, [WHOLE, ""], "the stream ended before"),
+            (200, [HALF, "data: [DONE]\n\n"], "the stream ended before"),
+            (503, ["busy", ""], "model server returned 503: busy"),
+        ] {
+            let client = client_answered_with(status, body.concat().leak());
+            let request = Request {
+                model: "a".into(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+            };
+            let result = match client.respond(&request, |_| {}).await {
+                Ok(turn) => turn.text,
+                Err(error) => error.to_string(),
+            };
+            assert!(result.starts_with(expected), "{status} {body:?}: {result}");
+        }
+    }
+
     #[tokio::test]
     async fn a_server_that_does_not_list_its_models_has_no_known_window() {
         for (status, body, expected) in [
             (
                 200,
-                r#"{"data":[{"id":"a","max_model_len":9}]}"#,
+                r#"{"data":[{"id":"b","max_model_len":5},{"id":"a","max_model_len":9}]}"#,
                 Some(Some(9)),
             ),
+            (200, r#"{"data":[{"id":"a"}]}"#, Some(None)),
             (200, r#"["a"]"#, Some(None)),
             (200, "<html>", Some(None)),
             (404, "", Some(None)),
             (401, "", Some(None)),
             (503, "", None),
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = stream.read(&mut [0; 4096]).unwrap();
-                let length = body.len();
-                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n");
-                stream.write_all((head + body).as_bytes()).unwrap();
-            });
-            let model = ModelConfig {
-                name: "a".into(),
-                base_url: format!("http://{address}"),
-                ..ModelConfig::default()
-            };
-            let client = ModelClient::new(vec![model]).unwrap();
+            let client = client_answered_with(status, body);
             let window = client.context_window("a").await;
             assert_eq!(window.ok(), expected, "{status} {body}");
-            server.join().unwrap();
         }
     }
 
@@ -742,17 +766,6 @@ mod tests {
         assert!(ModelError::Truncated.is_transient());
         assert!(!rejected(400).is_transient());
         assert!(!rejected(404).is_transient());
-    }
-
-    #[test]
-    fn finds_the_context_window_of_the_selected_model() {
-        let models: ModelList = serde_json::from_str(
-            r#"{"data":[{"id":"a","max_model_len":1000},{"id":"b","max_model_len":200000},{"id":"c"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(models.window_of("b"), Some(200_000));
-        assert_eq!(models.window_of("c"), None);
-        assert_eq!(models.window_of("missing"), None);
     }
 
     #[test]

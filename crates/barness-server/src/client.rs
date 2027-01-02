@@ -211,6 +211,9 @@ impl Conversation {
 }
 
 async fn launch() -> io::Result<String> {
+    if cfg!(test) {
+        return Err(io::Error::other("tests start their own servers"));
+    }
     let output = tokio::process::Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--unit", UNIT, "--"])
         .arg(std::env::current_exe()?)

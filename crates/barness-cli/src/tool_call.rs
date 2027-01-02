@@ -429,14 +429,6 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_call_is_neither_finished_nor_failed() {
-        let mut call = shell("ls");
-        call.stop();
-        let shown = shown_after(&call, 1);
-        assert!(shown[0].starts_with("■ $ ls ") && shown[0].ends_with(" stopped"));
-    }
-
-    #[test]
     fn long_commands_wrap_under_their_first_word_and_beside_the_status() {
         let call = shell("cargo test --workspace --all-targets --quiet");
         assert_eq!(

@@ -1090,38 +1090,21 @@ mod tests {
 
     #[test]
     fn only_exact_commands_are_not_sent_to_the_model() {
-        assert_eq!(
-            SessionCommand::parse(" /sessions "),
-            Some(SessionCommand::List)
-        );
-        assert_eq!(
-            SessionCommand::parse("/resume 12"),
-            Some(SessionCommand::Resume(12))
-        );
-        assert_eq!(
-            SessionCommand::parse("/skill review the parser"),
-            Some(SessionCommand::UseSkill("review".into()))
-        );
-        assert_eq!(
-            SessionCommand::parse("/skill"),
-            Some(SessionCommand::ListSkills)
-        );
-        assert_eq!(
-            SessionCommand::parse("/stop"),
-            Some(SessionCommand::ListCommands)
-        );
-        assert_eq!(
-            SessionCommand::parse("/stop 3"),
-            Some(SessionCommand::Stop(3))
-        );
-        assert_eq!(
-            SessionCommand::parse("/model"),
-            Some(SessionCommand::ListModels)
-        );
-        assert_eq!(
-            SessionCommand::parse("/model large"),
-            Some(SessionCommand::UseModel("large".into()))
-        );
+        for (typed, expected) in [
+            (" /sessions ", SessionCommand::List),
+            ("/resume 12", SessionCommand::Resume(12)),
+            (
+                "/skill review the parser",
+                SessionCommand::UseSkill("review".into()),
+            ),
+            ("/skill", SessionCommand::ListSkills),
+            ("/stop", SessionCommand::ListCommands),
+            ("/stop 3", SessionCommand::Stop(3)),
+            ("/model", SessionCommand::ListModels),
+            ("/model large", SessionCommand::UseModel("large".into())),
+        ] {
+            assert_eq!(SessionCommand::parse(typed), Some(expected));
+        }
         for prompt in [
             "/etc/passwd",
             "/model the data first",

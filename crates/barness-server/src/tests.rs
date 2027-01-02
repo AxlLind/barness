@@ -1,5 +1,6 @@
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
@@ -90,8 +91,17 @@ impl Fixture {
         self.client_in("project")
     }
 
-    async fn restart_server(&mut self) {
+    async fn crash_and_restart_server(&mut self) {
+        let data = self.root.path().join(".local/share/barness");
+        let at_crash = self.root.path().join("at-crash");
+        let copy = Command::new("cp")
+            .arg("-r")
+            .args([&data, &at_crash])
+            .status();
+        assert!(copy.unwrap().success());
         self.server.take().unwrap().kill().await;
+        fs::remove_dir_all(&data).unwrap();
+        fs::rename(at_crash, data).unwrap();
         self.server = Some(start_server(&self.root).await);
     }
 }
@@ -133,6 +143,10 @@ fn prompt(text: &str, mode: Mode) -> Prompt {
         model: MODEL.into(),
         skill: None,
     }
+}
+
+async fn ask(conversation: &mut Conversation, text: &str) {
+    conversation.send(prompt(text, Mode::Build)).await.unwrap();
 }
 
 async fn next(conversation: &mut Conversation) -> Update {
@@ -255,7 +269,7 @@ async fn joining_during_an_answer_misses_and_repeats_nothing() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
     let mut first = client.start().await.unwrap();
-    first.send(prompt("count", Mode::Build)).await.unwrap();
+    ask(&mut first, "count").await;
     fixture.allowed_words.add_permits(2);
     read_text(&mut first, "one two ").await;
 
@@ -306,10 +320,7 @@ async fn leaving_right_after_sending_keeps_the_agent_working() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation
-        .send(prompt("count", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "count").await;
     drop(conversation);
     let listing = async {
         while client.sessions().await.unwrap().is_empty() {
@@ -323,8 +334,7 @@ async fn leaving_right_after_sending_keeps_the_agent_working() {
     wait_until_idle(&client).await;
     let listed = client.sessions().await.unwrap();
     assert_eq!(listed[0].summary.last_outcome, Some(Outcome::Finished));
-    let again = client.resume(session).await.unwrap();
-    assert!(again.joined.updates.is_empty());
+    let again = reopened(&client, session).await;
     assert_eq!(again.joined.last_outcome, Some(Outcome::Finished));
     assert_eq!(
         again.joined.history,
@@ -341,7 +351,7 @@ async fn any_client_can_stop_the_agent_and_everyone_hears_it() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
     let mut first = client.start().await.unwrap();
-    first.send(prompt("count", Mode::Build)).await.unwrap();
+    ask(&mut first, "count").await;
     fixture.allowed_words.add_permits(1);
     read_text(&mut first, "one ").await;
     let mut second = client.resume(first.joined.session).await.unwrap();
@@ -356,10 +366,7 @@ async fn a_stopped_answer_is_remembered() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation
-        .send(prompt("count", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "count").await;
     fixture.allowed_words.add_permits(2);
     read_text(&mut conversation, "one two ").await;
     conversation.cancel().await.unwrap();
@@ -375,7 +382,7 @@ async fn a_stopped_answer_is_remembered() {
         Event::Delta(Delta::Text(remembered.into())),
     ];
     assert_eq!(again.joined.history, expected);
-    again.send(prompt("continue", Mode::Build)).await.unwrap();
+    ask(&mut again, "continue").await;
     assert_eq!(read_to_stop(&mut again).await.1, Outcome::Finished);
 }
 
@@ -386,7 +393,7 @@ async fn a_client_that_stops_reading_is_dropped_without_hurting_others() {
     let client = fixture.client();
     let mut reading = client.start().await.unwrap();
     let mut stuck = client.resume(reading.joined.session).await.unwrap();
-    reading.send(prompt("count", Mode::Build)).await.unwrap();
+    ask(&mut reading, "count").await;
     for _ in 0..bursts {
         fixture.allowed_words.add_permits(burst);
         read_text(&mut reading, &"word ".repeat(burst)).await;
@@ -410,20 +417,17 @@ async fn a_restart_leaves_the_session_interrupted_until_it_is_continued() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation
-        .send(prompt("count", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "count").await;
     fixture.allowed_words.add_permits(1);
     read_text(&mut conversation, "one ").await;
-    fixture.restart_server().await;
+    fixture.crash_and_restart_server().await;
 
     let listed = client.sessions().await.unwrap();
     assert!(!listed[0].is_working && listed[0].summary.last_outcome.is_none());
     let mut again = client.resume(session).await.unwrap();
     assert_eq!(again.joined.last_outcome, None);
     fixture.allowed_words.add_permits(100);
-    again.send(prompt("continue", Mode::Build)).await.unwrap();
+    ask(&mut again, "continue").await;
     let (text, outcome) = read_to_stop(&mut again).await;
     assert_eq!((text, outcome), (WORDS.concat(), Outcome::Finished));
 }
@@ -434,16 +438,10 @@ async fn a_failure_and_unread_messages_are_kept_for_whoever_returns() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation
-        .send(prompt("count", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "count").await;
     fixture.allowed_words.add_permits(1);
     read_text(&mut conversation, "one ").await;
-    conversation
-        .send(prompt("faster", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "faster").await;
     drop(conversation);
     tokio::time::sleep(Duration::from_millis(100)).await;
     fixture.allowed_words.add_permits(1);
@@ -489,10 +487,7 @@ async fn an_older_server_is_replaced_only_when_no_agent_is_working() {
     let mut client = fixture.client();
     client.build += 1;
     let mut conversation = fixture.client().start().await.unwrap();
-    conversation
-        .send(prompt("count", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "count").await;
     fixture.allowed_words.add_permits(1);
     read_text(&mut conversation, "one ").await;
     assert!(
@@ -519,10 +514,7 @@ async fn a_background_command_keeps_its_session_and_the_server_running() {
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation
-        .send(prompt("start it", Mode::Build))
-        .await
-        .unwrap();
+    ask(&mut conversation, "start it").await;
     fixture.allowed_words.add_permits(1);
     while !matches!(
         next(&mut conversation).await,
@@ -606,7 +598,7 @@ async fn a_prompt_for_an_unknown_model_is_kept_and_another_model_can_continue() 
     let kept = Event::UserMessage("count".into());
     assert!(again.joined.history.contains(&kept));
     fixture.allowed_words.add_permits(WORDS.len());
-    again.send(prompt("again", Mode::Build)).await.unwrap();
+    ask(&mut again, "again").await;
     let (text, outcome) = read_to_stop(&mut again).await;
     assert_eq!((text, outcome), (WORDS.concat(), Outcome::Finished));
 }
@@ -645,7 +637,7 @@ async fn sessions_of_every_project_are_listed_and_joined_by_number() {
     read_to_stop(&mut conversation).await;
     drop(conversation);
     let mut other = fixture.client_in("other").start().await.unwrap();
-    other.send(prompt("second", Mode::Build)).await.unwrap();
+    ask(&mut other, "second").await;
     fixture.allowed_words.add_permits(WORDS.len());
     read_to_stop(&mut other).await;
 
@@ -694,8 +686,9 @@ async fn there_is_one_orchestrator_until_a_new_one_is_made() {
 async fn the_orchestrator_can_be_joined_again_after_the_server_restarts() {
     let mut fixture = Fixture::new().await;
     let client = fixture.client();
-    let orchestrator = client.orchestrate(false).await.unwrap().joined.session;
-    fixture.restart_server().await;
+    let conversation = client.orchestrate(false).await.unwrap();
+    let orchestrator = conversation.joined.session;
+    fixture.crash_and_restart_server().await;
     let joined = client.join(orchestrator).await.unwrap().joined;
     assert_eq!(joined.session, orchestrator);
     assert!(matches!(
@@ -715,7 +708,13 @@ fn needing_input(history: &[Event]) -> Vec<NeedsInput> {
 }
 
 async fn orchestrator_history(client: &Client) -> Vec<Event> {
-    client.orchestrate(false).await.unwrap().joined.history
+    let joined = client.orchestrate(false).await.unwrap().joined;
+    let updates = joined.updates.into_iter();
+    let live = updates.filter_map(|update| match update {
+        Update::Progress(event) => Some(event),
+        _ => None,
+    });
+    joined.history.into_iter().chain(live).collect()
 }
 
 #[tokio::test]
@@ -725,7 +724,7 @@ async fn the_orchestrator_hears_once_when_a_session_needs_input_and_nobody_watch
     drop(client.orchestrate(false).await.unwrap());
     let mut conversation = client.start().await.unwrap();
     let session = conversation.joined.session;
-    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    ask(&mut conversation, "go").await;
     fixture.allowed_words.add_permits(WORDS.len());
     read_to_stop(&mut conversation).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -757,7 +756,7 @@ async fn without_an_orchestrator_nobody_is_told() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
     let mut conversation = client.start().await.unwrap();
-    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    ask(&mut conversation, "go").await;
     fixture.allowed_words.add_permits(WORDS.len());
     read_to_stop(&mut conversation).await;
     drop(conversation);
@@ -786,7 +785,7 @@ async fn an_event_keeps_the_mode_of_the_orchestrator() {
     drop(orchestrator);
 
     let mut conversation = client.start().await.unwrap();
-    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    ask(&mut conversation, "go").await;
     fixture.allowed_words.add_permits(2 * WORDS.len());
     read_to_stop(&mut conversation).await;
     drop(conversation);
@@ -805,10 +804,11 @@ async fn an_earlier_orchestrator_is_not_reported() {
     let earlier = client.orchestrate(false).await.unwrap().joined.session;
     drop(client.orchestrate(true).await.unwrap());
     let mut conversation = client.join(earlier).await.unwrap();
-    conversation.send(prompt("go", Mode::Build)).await.unwrap();
+    ask(&mut conversation, "go").await;
     fixture.allowed_words.add_permits(WORDS.len());
     read_to_stop(&mut conversation).await;
     drop(conversation);
+    fixture.allowed_words.add_permits(WORDS.len());
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(needing_input(&orchestrator_history(&client).await).is_empty());
 }
@@ -832,7 +832,7 @@ async fn questions_are_asked_only_while_an_interface_attends() {
     let mut attending = client.start().await.unwrap();
     let session = attending.joined.session;
     attending.attend().await.unwrap();
-    attending.send(prompt("go", Mode::Build)).await.unwrap();
+    ask(&mut attending, "go").await;
     fixture.allowed_words.add_permits(1);
     wait_for_question(&mut attending).await;
     attending.answer(vec!["A".into()]).await.unwrap();
@@ -849,11 +849,27 @@ async fn questions_are_asked_only_while_an_interface_attends() {
     let (_, outcome) = read_to_stop(&mut watching).await;
     assert_eq!(outcome, Outcome::Cancelled);
 
-    watching.send(prompt("again", Mode::Build)).await.unwrap();
+    ask(&mut watching, "again").await;
     fixture.allowed_words.add_permits(1);
     let output = tool_output(&mut watching).await;
     assert!(
         output.content.contains("ask in your answer instead"),
         "{output:?}"
     );
+}
+
+#[tokio::test]
+async fn a_cancelled_session_does_not_wake_the_orchestrator() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    drop(client.orchestrate(false).await.unwrap());
+    let mut conversation = client.start().await.unwrap();
+    ask(&mut conversation, "go").await;
+    fixture.allowed_words.add_permits(1);
+    read_text(&mut conversation, "one ").await;
+    conversation.cancel().await.unwrap();
+    read_to_stop(&mut conversation).await;
+    drop(conversation);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(needing_input(&orchestrator_history(&client).await).is_empty());
 }

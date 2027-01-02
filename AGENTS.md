@@ -38,7 +38,9 @@ cargo test --workspace
 ```
 
 - Fix failures before moving on. Do not silence lints or weaken tests to get a pass.
-- New behavior comes with tests.
+- Add a test when breaking the behavior would lose data, escape the sandbox, stall or mislead the agent, or go unnoticed in use. Do not test libraries, constants, decoration, or exact wording.
+- Test each behavior once. Look for a test to extend or a table to add a row to before writing a new one.
+- Check once that a new test fails when its code is broken.
 - If a check fails or was skipped, say so.
 
 With the local model running:

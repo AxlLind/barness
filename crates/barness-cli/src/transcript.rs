@@ -574,6 +574,21 @@ mod tests {
         pieces.iter().map(|piece| piece.text.as_str()).collect()
     }
 
+    fn listed(id: i64, project: &str, last_outcome: Option<Outcome>) -> ListedSession {
+        ListedSession {
+            commands: 0,
+            is_waiting: false,
+            is_working: false,
+            summary: SessionSummary {
+                id,
+                project: project.into(),
+                last_outcome,
+                last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
+                first_prompt: "fix\nthis".into(),
+            },
+        }
+    }
+
     fn reasoning(text: &str) -> Event {
         Event::Delta(Delta::Reasoning(text.into()))
     }
@@ -635,12 +650,19 @@ mod tests {
     }
 
     #[test]
-    fn control_characters_are_removed() {
-        assert_eq!(printable("a\x1b[2J\x07\n\tå"), "a[2J\n\tå");
-    }
-
-    #[test]
-    fn only_the_marker_of_a_failed_background_command_is_red() {
+    fn news_is_marked_and_only_the_marker_of_a_failure_is_red() {
+        let subagent = |problem: Option<&str>| Event::SubagentFinished {
+            session: 3,
+            description: "look".into(),
+            problem: problem.map(String::from),
+        };
+        let needs_input = |outcome| {
+            Event::SessionNeedsInput(barness_server::NeedsInput {
+                session: 13,
+                project: "/p".into(),
+                outcome,
+            })
+        };
         let ended = Event::CommandEnded {
             command: 3,
             output: ToolOutput {
@@ -649,42 +671,45 @@ mod tests {
                 took: None,
             },
         };
-        let pieces = Transcript::new().render(&ended);
-        assert_eq!(
-            pieces[1..],
-            [
-                Piece::new(Tone::Error, "✗"),
-                Piece::new(Tone::Answer, " background command 3 ended: exit 1\n"),
-                Piece::new(Tone::Rule, "╰ "),
-                Piece::new(Tone::Output, "no\n"),
-            ]
-        );
-    }
-
-    #[test]
-    fn only_the_marker_of_a_failed_subagent_is_red() {
-        let ended = |problem: Option<&str>| {
-            let event = Event::SubagentFinished {
-                session: 3,
-                description: "look".into(),
-                problem: problem.map(String::from),
-            };
-            Transcript::new().render(&event).split_off(1)
-        };
-        assert_eq!(
-            ended(Some("it crashed")),
-            [
-                Piece::new(Tone::Error, "✗"),
-                Piece::new(Tone::Answer, " subagent 3 (look) failed: it crashed\n"),
-            ]
-        );
-        assert_eq!(
-            ended(None),
-            [
-                Piece::new(Tone::Added, "✓"),
-                Piece::new(Tone::Answer, " subagent 3 (look) finished\n"),
-            ]
-        );
+        let failed = Outcome::Failed("x".into());
+        for (event, tone, mark, text) in [
+            (
+                ended,
+                Tone::Error,
+                "✗",
+                " background command 3 ended: exit 1\n",
+            ),
+            (
+                subagent(Some("x")),
+                Tone::Error,
+                "✗",
+                " subagent 3 (look) failed: x\n",
+            ),
+            (
+                subagent(None),
+                Tone::Added,
+                "✓",
+                " subagent 3 (look) finished\n",
+            ),
+            (
+                needs_input(failed),
+                Tone::Error,
+                "✗",
+                " session 13 in /p needs input: it failed: x\n",
+            ),
+            (
+                needs_input(Outcome::Finished),
+                Tone::Call,
+                "●",
+                " session 13 in /p needs input: it finished\n",
+            ),
+        ] {
+            let pieces = Transcript::new().render(&event);
+            assert_eq!(
+                pieces[1..3],
+                [Piece::new(tone, mark), Piece::new(Tone::Answer, text)]
+            );
+        }
     }
 
     #[test]
@@ -695,41 +720,12 @@ mod tests {
             ("\x1b]8;;http://a.b\x1b\\link\x1b]8;;\x1b\\", "link"),
             ("\x1b(Bplain\x1b7\x1b[", "plain"),
             ("\x1b]never closed\nnext", "\nnext"),
-        ] {
-            assert_eq!(printable_output(output), expected);
-        }
-    }
-
-    #[test]
-    fn a_finished_command_shows_how_it_began_and_ended() {
-        let output = ToolOutput {
-            content: "1\n2\n3\n4\n\n5\n6\n[exit code 0]".into(),
-            ending: Ending::Exited(Exit::Code(0)),
-            took: None,
-        };
-        let shown = describe_output(&output);
-        let shown: Vec<&str> = shown.iter().map(|line| line.text.as_str()).collect();
-        assert_eq!(shown, ["1", "2", "… 2 more lines", "5", "6"]);
-    }
-
-    #[test]
-    fn output_shows_only_the_last_state_of_a_progress_bar() {
-        for (output, expected) in [
             ("\r10%\r20%\r100%\n[exit code 0]", "100%\n[exit code 0]"),
             ("get\r\n\r\n50%\r\x1b[K\n", "get\n\n50%\n"),
             ("  indented\t\n", "  indented\t\n"),
         ] {
             assert_eq!(printable_output(output), expected);
         }
-    }
-
-    #[test]
-    fn long_text_is_shortened_in_the_middle() {
-        let text: Vec<String> = (1..=100).map(|line| line.to_string()).collect();
-        let shown = shortened(&text.join("\n"));
-        assert!(shown.starts_with("1\n"));
-        assert!(shown.ends_with("\n100"));
-        assert!(shown.contains("88 more lines"));
     }
 
     #[test]
@@ -758,45 +754,8 @@ mod tests {
     }
 
     #[test]
-    fn a_session_needing_input_is_shown_as_its_own_line() {
-        let needs_input = |outcome| {
-            let event = Event::SessionNeedsInput(barness_server::NeedsInput {
-                session: 13,
-                project: "/p".into(),
-                outcome,
-            });
-            Transcript::new().render(&event)
-        };
-        assert_eq!(
-            joined(&needs_input(Outcome::Finished)),
-            "● session 13 in /p needs input: it finished\n"
-        );
-        assert_eq!(
-            needs_input(Outcome::Failed("x".into()))[1..],
-            [
-                Piece::new(Tone::Error, "✗"),
-                Piece::new(
-                    Tone::Answer,
-                    " session 13 in /p needs input: it failed: x\n"
-                ),
-            ]
-        );
-    }
-
-    #[test]
     fn sessions_of_every_project_show_their_folder() {
-        let session = |id, project: &str| ListedSession {
-            commands: 0,
-            is_waiting: false,
-            is_working: false,
-            summary: SessionSummary {
-                id,
-                project: project.into(),
-                last_outcome: Some(Outcome::Finished),
-                last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
-                first_prompt: "fix".into(),
-            },
-        };
+        let session = |id, project| listed(id, project, Some(Outcome::Finished));
         let sessions = [
             session(3, "/home/me/app"),
             session(2, "/srv/x"),
@@ -804,9 +763,9 @@ mod tests {
         ];
         assert_eq!(
             describe_all_sessions(&sessions, Path::new("/home/me")),
-            "    3  finished       2h ago  ~/app   fix\n    \
-             2  finished       2h ago  /srv/x  fix\n    \
-             1  finished       2h ago  ~       fix"
+            "    3  finished       2h ago  ~/app   fix this\n    \
+             2  finished       2h ago  /srv/x  fix this\n    \
+             1  finished       2h ago  ~       fix this"
         );
         assert_eq!(
             describe_all_sessions(&[], Path::new("/")),
@@ -836,17 +795,9 @@ mod tests {
 
     #[test]
     fn sessions_are_listed_on_one_line_each() {
-        let session = |id, last_outcome, is_working| ListedSession {
-            commands: 0,
-            is_waiting: false,
-            summary: SessionSummary {
-                id,
-                project: "/home/me/app".into(),
-                last_outcome,
-                last_used: SystemTime::now() - Duration::from_secs(2 * 3600 + 5),
-                first_prompt: "fix\nthis".into(),
-            },
+        let session = |id, outcome, is_working| ListedSession {
             is_working,
+            ..listed(id, "/home/me/app", outcome)
         };
         let sessions = [
             session(12, Some(Outcome::Finished), false),

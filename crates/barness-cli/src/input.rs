@@ -265,15 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_switches_the_mode_and_keeps_the_typed_text() {
-        let mut input = Input::new(Vec::new());
-        type_text(&mut input, "hi");
-        let action = press(&mut input, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(action, Some(Action::SwitchMode));
-        assert_eq!(input.typed(), "hi");
-    }
-
-    #[test]
     fn control_c_and_d_leave_only_when_the_input_is_empty() {
         let mut input = Input::new(Vec::new());
         for key in ['c', 'd'] {

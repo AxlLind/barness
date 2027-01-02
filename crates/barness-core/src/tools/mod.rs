@@ -233,19 +233,14 @@ pub fn failure(error: impl std::fmt::Display) -> ToolOutput {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::shell::{still_running, wait_in_foreground};
     use super::*;
-    use crate::config::SandboxConfig;
     use std::fs;
     use std::os::unix::fs::symlink;
 
     pub fn fixture() -> (tempfile::TempDir, Tools) {
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("home");
-        fs::create_dir_all(home.join("project")).unwrap();
-        fs::write(home.join("secret"), "secret").unwrap();
-        let sandbox = Sandbox::new(&home.join("project"), &home, SandboxConfig::default()).unwrap();
+        let (root, sandbox) = crate::sandbox::tests::fixture();
         (root, Tools::new(sandbox))
     }
 
@@ -334,13 +329,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_main_agent_can_start_subagents() {
-        let call = FunctionCall {
-            name: subagent::NAME.into(),
-            unvalidated_arguments: r#"{"type":"explore","description":"a","prompt":"b"}"#.into(),
-        };
-        let parsed = |is_subagent| Call::parse(&call, Access::Full, is_subagent);
-        assert!(matches!(parsed(false), Ok(Call::Subagent(_))));
-        assert!(matches!(parsed(true), Err(ToolError::UnknownTool(_))));
+    fn only_the_main_agent_can_start_subagents_or_ask() {
+        let agent = r#"{"type":"explore","description":"a","prompt":"b"}"#;
+        for (name, arguments) in [
+            (subagent::NAME, agent),
+            (question::NAME, r#"{"questions":[]}"#),
+        ] {
+            let call = FunctionCall {
+                name: name.into(),
+                unvalidated_arguments: arguments.into(),
+            };
+            assert!(Call::parse(&call, Access::Full, false).is_ok());
+            let refused = Call::parse(&call, Access::Full, true);
+            assert!(matches!(refused, Err(ToolError::UnknownTool(_))));
+        }
     }
 }

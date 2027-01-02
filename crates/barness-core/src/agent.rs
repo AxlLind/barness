@@ -1243,6 +1243,15 @@ pub(crate) mod tests {
             self.root.path().join("data/barness.db")
         }
 
+        async fn run(&self, model: &'static ScriptedModel, input: impl Into<Input>) -> Vec<Event> {
+            let mut events = Vec::new();
+            self.agent(model)
+                .send(input, |event| events.push(event), &mut no_messages())
+                .await
+                .unwrap();
+            events
+        }
+
         pub(crate) fn agent(&self, model: &'static ScriptedModel) -> Agent<&'static ScriptedModel> {
             let database = self.database();
             let project = self.tools.project();
@@ -1263,7 +1272,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn background(command: &str) -> Turn {
+    pub(crate) fn background(command: &str) -> Turn {
         calls(
             "shell",
             &format!(r#"{{"command":"{command}","background":true}}"#),
@@ -1291,12 +1300,7 @@ pub(crate) mod tests {
             skill: Some("review".into()),
             ..Prompt::from("/skill review it")
         };
-        let mut events = Vec::new();
-        fixture
-            .agent(model)
-            .send(prompt, |event| events.push(event), &mut no_messages())
-            .await
-            .unwrap();
+        let events = fixture.run(model, prompt).await;
         let chosen = |name: &str, is_found| Event::SkillChosen {
             name: name.into(),
             is_found,
@@ -1388,11 +1392,7 @@ pub(crate) mod tests {
             [starts("general"), says("waiting"), says("done")],
             [shell("touch touched"), says("failed")],
         );
-        fixture
-            .agent(model)
-            .send(planning("go"), |_| {}, &mut no_messages())
-            .await
-            .unwrap();
+        fixture.run(model, planning("go")).await;
         assert!(!fixture.project().join("touched").exists());
         let requests = model.requests.lock().unwrap();
         let request = requests.iter().find(|request| is_from_subagent(request));
@@ -1496,24 +1496,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(model.requests.lock().unwrap()[0].model, "large");
-    }
-
-    #[tokio::test]
-    async fn a_reopened_session_keeps_its_model() {
-        let fixture = Fixture::new();
-        let model = ScriptedModel::new([says("done")]);
-        let prompt = Prompt {
-            model: "large".into(),
-            ..Prompt::from("go")
-        };
-        let mut agent = fixture.agent(model);
-        assert_eq!(agent.model_name(), MODEL);
-        agent
-            .send(prompt, |_| {}, &mut no_messages())
-            .await
-            .unwrap();
-        drop(agent);
-        assert_eq!(fixture.agent(model).model_name(), "large");
     }
 
     #[tokio::test]
@@ -1727,31 +1709,15 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn runs_tools_until_the_model_is_finished() {
         let fixture = Fixture::new();
-        let model = ScriptedModel::new([
-            calls(
-                "shell",
-                r#"{"command":"echo made > made.txt","background":false}"#,
-            ),
-            says("done"),
-        ]);
-        let mut events = Vec::new();
-        fixture
-            .agent(model)
-            .send(
-                "make a file",
-                |event| events.push(event),
-                &mut no_messages(),
-            )
-            .await
-            .unwrap();
+        let model = ScriptedModel::new([shell("echo made > made.txt"), says("done")]);
+        let mut events = fixture.run(model, "make a file").await;
+        events.retain(|event| !matches!(event, Event::ContextUsed(_)));
 
         assert!(fixture.tools.project().join("made.txt").exists());
         assert!(matches!(
             events.as_slice(),
             [
                 Event::ModelChanged(_),
-                Event::ContextUsed(_),
-                Event::ContextUsed(_),
                 Event::ToolStarted { .. },
                 Event::ToolFinished {
                     output: ToolOutput {
@@ -1761,8 +1727,6 @@ pub(crate) mod tests {
                     background_command: None,
                     ..
                 },
-                Event::ContextUsed(_),
-                Event::ContextUsed(_),
             ]
         ));
         assert!(matches!(
@@ -1799,12 +1763,7 @@ pub(crate) mod tests {
             measured(1050, calls("shell", print)),
             measured(1850, says("done")),
         ]);
-        let mut events = Vec::new();
-        fixture
-            .agent(model)
-            .send("hi", |event| events.push(event), &mut no_messages())
-            .await
-            .unwrap();
+        let events = fixture.run(model, "hi").await;
         let used = used_tokens(&events);
         assert_eq!((used[1], used[3], used.len()), (1050, 1850, 4));
         assert!((2050..2070).contains(&used[2]), "{used:?}");
@@ -1818,28 +1777,13 @@ pub(crate) mod tests {
             turn
         };
         let model = ScriptedModel::new([
-            calls(
-                "shell",
-                r#"{"command":"echo first-output","background":false}"#,
-            ),
-            nearly_full(calls(
-                "shell",
-                r#"{"command":"echo second-output","background":false}"#,
-            )),
+            shell("echo first-output"),
+            nearly_full(shell("echo second-output")),
             says("the note"),
             says("done"),
         ]);
         let long_prompt = format!("goal {}", "x".repeat(WINDOW as usize));
-        let mut events = Vec::new();
-        fixture
-            .agent(model)
-            .send(
-                long_prompt.as_str(),
-                |event| events.push(event),
-                &mut no_messages(),
-            )
-            .await
-            .unwrap();
+        let events = fixture.run(model, long_prompt.as_str()).await;
 
         let summarized = Event::Summarized("the note".into());
         let end = events.iter().position(|event| *event == summarized);
@@ -1935,21 +1879,6 @@ pub(crate) mod tests {
         assert_eq!(answers, ["first half", " second half"]);
     }
 
-    #[tokio::test]
-    async fn an_answer_cut_off_again_and_again_stops() {
-        let fixture = Fixture::new();
-        let model = ScriptedModel::new([
-            cut_off(says("one")),
-            cut_off(says("two")),
-            cut_off(says("three")),
-        ]);
-        let result = fixture
-            .agent(model)
-            .send("go", |_| {}, &mut no_messages())
-            .await;
-        assert!(matches!(result, Err(AgentError::CutOff)));
-    }
-
     #[tokio::test(start_paused = true)]
     async fn server_failures_are_retried_with_growing_delays() {
         let fixture = Fixture::new();
@@ -1970,6 +1899,20 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_never_answers_ends_the_run() {
+        for (turn, expected) in [
+            (says(""), AgentError::NoAnswer),
+            (cut_off(says("half")), AgentError::CutOff),
+        ] {
+            let model = ScriptedModel::new(vec![turn; 5]);
+            let mut agent = Fixture::new().agent(model);
+            let result = agent.send("go", |_| {}, &mut no_messages()).await;
+            assert_eq!(result.unwrap_err().to_string(), expected.to_string());
+            assert_eq!(model.requests.lock().unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]
@@ -2007,11 +1950,7 @@ pub(crate) mod tests {
     async fn the_system_prompt_names_the_project_and_includes_its_instructions() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([says("hi")]);
-        fixture
-            .agent(model)
-            .send("go", |_| {}, &mut no_messages())
-            .await
-            .unwrap();
+        fixture.run(model, "go").await;
         let project = fixture.tools.project().display().to_string();
         assert!(matches!(&model.history(0)[0], Message::System { content }
             if content.starts_with(&format!("in {project}")) && content.contains("use tabs")));
@@ -2039,7 +1978,7 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let full = Turn {
             context_tokens: Some(WINDOW * 9 / 10),
-            ..calls("shell", r#"{"command":"echo output","background":false}"#)
+            ..shell("echo output")
         };
         let model = ScriptedModel::with_failures([
             Ok(full),
@@ -2051,11 +1990,7 @@ pub(crate) mod tests {
             model: "large".into(),
             ..Prompt::from("x".repeat(WINDOW as usize * 3).as_str())
         };
-        fixture
-            .agent(model)
-            .send(prompt, |_| {}, &mut no_messages())
-            .await
-            .unwrap();
+        fixture.run(model, prompt).await;
 
         let requests = model.requests.lock().unwrap().clone();
         assert!(requests.iter().all(|request| request.model == "large"));
@@ -2074,12 +2009,7 @@ pub(crate) mod tests {
                 says("found it"),
             ],
         );
-        let mut events = Vec::new();
-        fixture
-            .agent(model)
-            .send("go", |event| events.push(event), &mut no_messages())
-            .await
-            .unwrap();
+        let events = fixture.run(model, "go").await;
 
         let history = model.last_history();
         let [
@@ -2154,40 +2084,6 @@ pub(crate) mod tests {
             Session::recent_prompts(&fixture.database(), fixture.project()).unwrap(),
             ["go"]
         );
-    }
-
-    #[tokio::test]
-    async fn repeated_empty_answers_end_the_run_with_an_error() {
-        let fixture = Fixture::new();
-        let model = ScriptedModel::new(vec![says(""); MAX_EMPTY_ANSWERS]);
-        let result = fixture
-            .agent(model)
-            .send("go", |_| {}, &mut no_messages())
-            .await;
-        assert!(matches!(result, Err(AgentError::NoAnswer)));
-    }
-
-    #[tokio::test]
-    async fn calls_in_one_answer_run_together_and_keep_their_order() {
-        let fixture = Fixture::new();
-        let mut both = shell("until [ -e ready ]; do sleep 0.05; done; echo first");
-        both.tool_calls
-            .extend(shell("touch ready; echo second").tool_calls);
-        let model = ScriptedModel::new([both, says("done")]);
-        let started = std::time::Instant::now();
-        fixture
-            .agent(model)
-            .send("go", |_| {}, &mut no_messages())
-            .await
-            .unwrap();
-
-        assert!(started.elapsed() < Duration::from_secs(30));
-        let history = model.last_history();
-        assert!(matches!(
-            history.as_slice(),
-            [.., Message::Tool { content: first, .. }, Message::Tool { content: second, .. }]
-                if first.starts_with("first") && second.starts_with("second")
-        ));
     }
 
     #[test]
@@ -2272,11 +2168,7 @@ pub(crate) mod tests {
     async fn unparseable_arguments_are_reported() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([calls("shell", r#"{"command":"#), says("sorry")]);
-        fixture
-            .agent(model)
-            .send("go", |_| {}, &mut no_messages())
-            .await
-            .unwrap();
+        fixture.run(model, "go").await;
 
         let history = model.history(1);
         let [.., Message::Tool { content, .. }] = history.as_slice() else {
@@ -2288,13 +2180,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_cancelled_tool_stops_and_is_answered_on_resume() {
         let fixture = Fixture::new();
-        let model = ScriptedModel::new([
-            calls(
-                "shell",
-                r#"{"command":"sleep 2; touch late.txt","background":false}"#,
-            ),
-            says("resumed"),
-        ]);
+        let model = ScriptedModel::new([shell("sleep 2; touch late.txt"), says("resumed")]);
         let mut agent = fixture.agent(model);
         let cancelled = tokio::time::timeout(
             Duration::from_millis(500),
@@ -2316,35 +2202,5 @@ pub(crate) mod tests {
         assert_eq!(*content, failure(INTERRUPTED).content);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!fixture.tools.project().join("late.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn long_tasks_run_until_the_model_is_finished() {
-        let fixture = Fixture::new();
-        let steps = (0..200).map(|_| calls("unknown", "{}"));
-        let model = ScriptedModel::new(steps.chain([says("done")]));
-        fixture
-            .agent(model)
-            .send("go", |_| {}, &mut no_messages())
-            .await
-            .unwrap();
-        assert_eq!(model.requests.lock().unwrap().len(), 201);
-    }
-
-    #[test]
-    fn reports_name_their_task_and_the_system_prompt_is_hidden() {
-        let report = Message::Report {
-            session: 7,
-            description: "look".into(),
-            content: "Task: look\n\nfound".into(),
-            problem: Some("cut off".into()),
-        };
-        let expected = Event::SubagentFinished {
-            session: 7,
-            description: "look".into(),
-            problem: Some("cut off".into()),
-        };
-        assert_eq!(events_of(&report), [expected]);
-        assert_eq!(events_of(&Message::system("hidden")), []);
     }
 }

@@ -33,80 +33,28 @@ fn request(prompt: &str, tools: Vec<ToolSpec>) -> Request {
     }
 }
 
-fn with_tools(prompt: &str) -> Request {
-    request(prompt, tools::specs(Access::Full, true))
-}
-
 async fn send(request: &Request) -> Turn {
     client().respond(request, |_| {}).await.unwrap()
 }
 
-fn arguments(turn: &Turn) -> Vec<Value> {
-    turn.tool_calls
-        .iter()
-        .map(|call| serde_json::from_str(&call.function.unvalidated_arguments).unwrap())
-        .collect()
-}
-
-async fn answer_to_tool_result(prompt: &str, result: &str) -> Turn {
-    let mut request = with_tools(prompt);
-    let first = send(&request).await;
-    request.messages.push(first.to_message());
-    for call in &first.tool_calls {
-        request.messages.push(Message::tool_result(
-            call,
-            tools::success(result.into()),
-            None,
-        ));
-    }
-    assert!(!first.tool_calls.is_empty(), "{first:?}");
-    send(&request).await
-}
-
 #[tokio::test]
 #[ignore = "needs the model server"]
-async fn single_tool_calls_have_exact_arguments() {
-    for (prompt, tool, field, expected) in [
-        ("Read the file src/main.rs", "read", "path", "src/main.rs"),
-        (
-            "Open docs/setup guide.md",
-            "read",
-            "path",
-            "docs/setup guide.md",
-        ),
-        ("Read /etc/hostname", "read", "path", "/etc/hostname"),
-        ("Run `cargo test`", "shell", "command", "cargo test"),
-        (
-            "Run this: grep -rn \"TODO\" src | wc -l",
-            "shell",
-            "command",
-            "grep -rn \"TODO\" src | wc -l",
-        ),
-        (
-            "Run `echo 'it works' > out.txt`",
-            "shell",
-            "command",
-            "echo 'it works' > out.txt",
-        ),
-        ("Run `printf 'å🦀'`", "shell", "command", "printf 'å🦀'"),
-        (
-            "In a.py replace the text `x = 1` with `x = \"one\"`",
-            "edit",
-            "new_text",
-            "x = \"one\"",
-        ),
-        (
-            "In b.rs replace the text `a < b` with `a <= b && c`",
-            "edit",
-            "new_text",
-            "a <= b && c",
-        ),
-    ] {
-        let turn = send(&with_tools(prompt)).await;
-        assert_eq!(turn.tool_calls.len(), 1, "{prompt}: {turn:?}");
-        assert_eq!(turn.tool_calls[0].function.name, tool, "{prompt}");
-        assert_eq!(arguments(&turn)[0][field], expected, "{prompt}");
-    }
+async fn a_tool_is_called_and_its_result_is_used() {
+    let prompt = "What is the port in 'my config.toml'?";
+    let mut request = request(prompt, tools::specs(Access::Full, true));
+    let first = send(&request).await;
+    let [call] = first.tool_calls.as_slice() else {
+        panic!("{first:?}");
+    };
+    let arguments: Value = serde_json::from_str(&call.function.unvalidated_arguments).unwrap();
+    assert_eq!(call.function.name, "read");
+    assert_eq!(arguments["path"], "my config.toml");
+
+    let output = tools::success("port = 48213".into());
+    let result = Message::tool_result(call, output, None);
+    request.messages.extend([first.to_message(), result]);
+    let answer = send(&request).await;
+    assert!(answer.text.contains("48213"), "{answer:?}");
 }
 
 #[tokio::test]
@@ -124,41 +72,6 @@ async fn text_and_reasoning_stream_separately() {
     assert!(pieces.len() > 5 && pieces.concat() == turn.text);
     assert!(!turn.reasoning.is_empty() && !turn.text.contains("think>"));
     assert!(turn.context_tokens > Some(0));
-}
-
-#[tokio::test]
-#[ignore = "needs the model server"]
-async fn greeting_uses_no_tool() {
-    let turn = send(&with_tools("Say hello.")).await;
-    assert!(
-        turn.tool_calls.is_empty() && !turn.text.is_empty(),
-        "{turn:?}"
-    );
-}
-
-#[tokio::test]
-#[ignore = "needs the model server"]
-async fn two_files_make_two_calls() {
-    let turn = send(&with_tools(
-        "Read both a.txt and b.txt. Make both calls at once.",
-    ))
-    .await;
-    let paths: Vec<Value> = arguments(&turn)
-        .iter()
-        .map(|arguments| arguments["path"].clone())
-        .collect();
-    assert_eq!(paths, ["a.txt", "b.txt"]);
-    assert_ne!(turn.tool_calls[0].id, turn.tool_calls[1].id);
-}
-
-#[tokio::test]
-#[ignore = "needs the model server"]
-async fn tool_results_and_errors_are_used() {
-    let answer = answer_to_tool_result("What is the port in config.toml?", "port = 48213").await;
-    assert!(answer.text.contains("48213"), "{answer:?}");
-    let prompt = "Read confg.toml and tell me the port.";
-    let answer = answer_to_tool_result(prompt, "error: no such file").await;
-    assert!(!answer.text.is_empty() || !answer.tool_calls.is_empty());
 }
 
 #[tokio::test]

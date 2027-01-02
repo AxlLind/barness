@@ -512,6 +512,15 @@ mod tests {
 
     const PROJECT: &str = "/a";
 
+    fn answer(text: &str, context_tokens: Option<u32>) -> Message {
+        Message::Assistant {
+            content: text.into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            context_tokens,
+        }
+    }
+
     struct Fixture {
         _root: tempfile::TempDir,
         database: PathBuf,
@@ -544,12 +553,7 @@ mod tests {
         let mut session = fixture.create();
         let plan = Message::ModeChanged { mode: Mode::Plan };
         let build = Message::ModeChanged { mode: Mode::Build };
-        let answer = Message::Assistant {
-            content: "answer".into(),
-            reasoning: None,
-            tool_calls: Vec::new(),
-            context_tokens: None,
-        };
+        let answer = answer("answer", None);
         for message in [
             Message::system("rules"),
             plan.clone(),
@@ -624,42 +628,6 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_orchestrator_session_is_the_orchestrator() {
-        let fixture = Fixture::new();
-        assert_eq!(Session::orchestrator(&fixture.database).unwrap(), None);
-        let first = Session::create_orchestrator(&fixture.database, Path::new("/o")).unwrap();
-        fixture.create();
-        assert_eq!(
-            Session::orchestrator(&fixture.database).unwrap(),
-            Some(first)
-        );
-        let second = Session::create_orchestrator(&fixture.database, Path::new("/o")).unwrap();
-        assert_eq!(
-            Session::orchestrator(&fixture.database).unwrap(),
-            Some(second)
-        );
-        for session in [first, second] {
-            assert!(Session::is_orchestrator(&fixture.database, session).unwrap());
-        }
-        let normal = fixture.create().id();
-        assert!(!Session::is_orchestrator(&fixture.database, normal).unwrap());
-    }
-
-    #[test]
-    fn a_resumed_session_keeps_its_order() {
-        let fixture = Fixture::new();
-        fixture.create().append(Message::user("one")).unwrap();
-        for text in ["two", "three"] {
-            let mut session = fixture.resume().unwrap();
-            session.append(Message::user(text)).unwrap();
-        }
-        assert_eq!(
-            fixture.resume().unwrap().messages(),
-            ["one", "two", "three"].map(Message::user)
-        );
-    }
-
-    #[test]
     fn the_last_outcome_is_forgotten_when_a_new_run_starts() {
         let fixture = Fixture::new();
         let mut session = fixture.create();
@@ -707,6 +675,10 @@ mod tests {
             ["from me"]
         );
         let expected = parent.id();
+        assert!(matches!(
+            Session::resume(&fixture.database, Path::new(PROJECT), child.id()),
+            Err(SessionError::NotFound(_))
+        ));
         drop((parent, child));
         assert_eq!(fixture.resume().unwrap().id(), expected);
     }
@@ -740,12 +712,7 @@ mod tests {
     fn tokens_counted_before_a_summary_are_ignored() {
         let fixture = Fixture::new();
         let mut session = fixture.create();
-        let answer = |context_tokens| Message::Assistant {
-            content: "answer".into(),
-            reasoning: None,
-            tool_calls: Vec::new(),
-            context_tokens,
-        };
+        let answer = |tokens| answer("answer", tokens);
         let request = Message::user("request");
         session.append(Message::system("system")).unwrap();
         assert_eq!(session.counted_tokens(), None);
@@ -797,12 +764,7 @@ mod tests {
     fn a_summary_replaces_old_messages_in_the_context_but_not_in_the_log() {
         let fixture = Fixture::new();
         let mut session = fixture.create();
-        let answer = |text: &str| Message::Assistant {
-            content: text.into(),
-            reasoning: None,
-            tool_calls: Vec::new(),
-            context_tokens: None,
-        };
+        let answer = |text| answer(text, None);
         let log = [
             Message::system("system"),
             Message::user("first request"),

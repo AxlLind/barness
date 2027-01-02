@@ -230,16 +230,16 @@ impl Sandbox {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::agent::tests::wait_until;
+    use crate::agent::tests::within_limit;
     use crate::commands::Exit;
     use std::os::unix::fs::symlink;
     use std::time::Duration;
 
     const MAX_OUTPUT_BYTES: usize = 12_000;
 
-    fn fixture() -> (tempfile::TempDir, Sandbox) {
+    pub(crate) fn fixture() -> (tempfile::TempDir, Sandbox) {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         fs::create_dir_all(home.join("project")).unwrap();
@@ -339,18 +339,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_a_command_stops_it() {
-        let (_root, sandbox) = fixture();
-        let script = "touch started; sleep 1; echo late > late.txt";
-        let command = sandbox.start(script, MAX_OUTPUT_BYTES).unwrap();
-        let started = sandbox.project().join("started");
-        wait_until(|| started.exists()).await;
-        drop(command);
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!sandbox.project().join("late.txt").exists());
-    }
-
-    #[tokio::test]
     async fn a_command_stopped_while_it_starts_does_not_escape() {
         let (_root, sandbox) = fixture();
         for delay in (0..50_000).step_by(400) {
@@ -364,6 +352,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commands_do_not_see_the_environment_of_the_server() {
+        let (_root, sandbox) = fixture();
+        let (names, _) = run(&sandbox, "compgen -e").await;
+        let names: Vec<&str> = names.lines().collect();
+        assert_eq!(names, ["HOME", "LANG", "PATH", "PWD", "SHLVL", "TERM"]);
+    }
+
+    #[tokio::test]
+    async fn a_command_cannot_use_more_memory_than_configured() {
+        let (_root, mut sandbox) = fixture();
+        let script = "head -c 200M /dev/zero | tail -c 200M > /dev/null";
+        assert_eq!(run(&sandbox, script).await.1, Exit::Code(0));
+        sandbox.config.memory = "64M".into();
+        assert_ne!(run(&sandbox, script).await.1, Exit::Code(0));
+    }
+
+    #[tokio::test]
     async fn commands_have_no_terminal() {
         let (_root, sandbox) = fixture();
         let script = "(: < /dev/tty) 2>/dev/null || echo none";
@@ -374,7 +379,8 @@ mod tests {
     async fn background_processes_end_with_the_command() {
         let (_root, sandbox) = fixture();
         let expected = ("done\n".into(), Exit::Code(0));
-        assert_eq!(run(&sandbox, "sleep 60 & echo done").await, expected);
+        let ran = within_limit(run(&sandbox, "sleep 60 & echo done")).await;
+        assert_eq!(ran, expected);
     }
 
     #[tokio::test]

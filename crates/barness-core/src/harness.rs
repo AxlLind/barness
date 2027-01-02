@@ -156,14 +156,18 @@ impl Harness {
         prompt
     }
 
-    fn converse(&self, session: Session) -> Result<Conversation, HarnessError> {
-        let tools = self.tools.for_session(session.id());
-        let (tools, is_orchestrator) = match &self.server {
-            Some(server) if Session::orchestrator(&self.database)? == Some(session.id()) => {
+    fn tools_for(&self, session: i64) -> Result<(Tools, bool), HarnessError> {
+        let tools = self.tools.for_session(session);
+        Ok(match &self.server {
+            Some(server) if Session::orchestrator(&self.database)? == Some(session) => {
                 (tools.with_server(server.clone()), true)
             }
             _ => (tools, false),
-        };
+        })
+    }
+
+    fn converse(&self, session: Session) -> Result<Conversation, HarnessError> {
+        let (tools, is_orchestrator) = self.tools_for(session.id())?;
         let system_prompt = self.system_prompt(is_orchestrator);
         let agent = Agent::new(
             self.model.clone(),
@@ -183,6 +187,8 @@ mod tests {
     use super::*;
     use crate::agent::Event;
     use crate::model::Message;
+    use crate::tools::tests::call;
+    use serde_json::json;
     use std::fs;
 
     #[tokio::test]
@@ -211,6 +217,26 @@ mod tests {
         assert_ne!(started.session(), id);
         assert!(started.history().is_empty());
         assert!(inner.resume(id + 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_orchestrator_reaches_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("socket");
+        fs::write(&socket, "").unwrap();
+        let (harness, earlier) = Harness::orchestrator(home.path(), false).unwrap();
+        let (_, newest) = Harness::orchestrator(home.path(), true).unwrap();
+        let harness = harness.with_server(ServerAccess {
+            socket,
+            program: "/usr/bin/true".into(),
+        });
+        let normal = Session::create(&harness.database, harness.project()).unwrap();
+        for (session, expected) in [(newest, true), (earlier, false), (normal.id(), false)] {
+            let (tools, is_orchestrator) = harness.tools_for(session).unwrap();
+            let script = json!({ "command": "test -e /run/barness", "background": false });
+            let has_access = !call(&tools, "shell", script).await.ending.is_error();
+            assert_eq!((has_access, is_orchestrator), (expected, expected));
+        }
     }
 
     #[test]

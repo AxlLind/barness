@@ -31,26 +31,3 @@ pub fn working(elapsed: Duration) -> Vec<Span<'static>> {
         )
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn at_most_one_letter_is_scrambled_and_every_letter_gets_a_turn() {
-        let mut scrambled = [false; WORD.len()];
-        for step in 0..100 {
-            let shown: String = working(STEP * step)
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect();
-            assert_eq!(shown.len(), WORD.len());
-            let changed: Vec<usize> = (0..WORD.len())
-                .filter(|&index| shown.as_bytes()[index] != WORD.as_bytes()[index])
-                .collect();
-            assert!(changed.len() <= 1, "{shown}");
-            changed.iter().for_each(|&index| scrambled[index] = true);
-        }
-        assert_eq!(scrambled, [true; WORD.len()]);
-    }
-}

@@ -20,8 +20,7 @@ pub async fn start(client: &Client, text: String, mode: Mode) -> Result<String, 
 
 pub async fn send(client: &Client, session: i64, text: String) -> Result<String, Box<dyn Error>> {
     let conversation = client.join(session).await?;
-    let mode = conversation.joined.mode();
-    let prompt = prompt(text, mode, &conversation.joined);
+    let prompt = next_prompt(text, &conversation.joined);
     conversation.deliver(prompt).await?;
     Ok(format!("sent to session {session}"))
 }
@@ -90,6 +89,10 @@ async fn listed(client: &Client, session: i64) -> Result<ListedSession, Box<dyn 
     Ok(listed.ok_or(format!("there is no session {session}"))?)
 }
 
+fn next_prompt(text: String, joined: &Joined) -> Prompt {
+    prompt(text, joined.mode(), joined)
+}
+
 fn prompt(text: String, mode: Mode, joined: &Joined) -> Prompt {
     Prompt {
         text,
@@ -127,19 +130,27 @@ mod tests {
 
     use super::*;
 
+    fn joined(history: Vec<Event>, updates: Vec<Update>) -> Joined {
+        Joined {
+            session: 1,
+            model_at_opening: String::new(),
+            history,
+            last_outcome: None,
+            updates,
+        }
+    }
+
+    #[test]
+    fn the_next_prompt_keeps_a_planning_session_planning() {
+        let session = joined(vec![Event::ModeChanged(Mode::Plan)], Vec::new());
+        assert_eq!(next_prompt("go".into(), &session).mode, Mode::Plan);
+    }
+
     #[test]
     fn the_answer_comes_from_after_the_last_prompt() {
         let text = |text: &str| Event::Delta(Delta::Text(text.into()));
         let prompt = |text: &str| Event::UserMessage(text.into());
-        let answer = |history: Vec<Event>, updates: Vec<Update>| {
-            answer_in(&Joined {
-                session: 1,
-                model_at_opening: String::new(),
-                history,
-                last_outcome: None,
-                updates,
-            })
-        };
+        let answer = |history, updates| answer_in(&joined(history, updates));
         assert_eq!(answer(vec![prompt("a"), text("one")], Vec::new()), "one");
         let progress = vec![Update::Progress(prompt("b"))];
         assert_eq!(answer(vec![prompt("a"), text("one")], progress), "");
@@ -157,14 +168,7 @@ mod tests {
     }
 
     fn reading(updates: Vec<Update>, is_working: bool) -> String {
-        let joined = Joined {
-            session: 1,
-            model_at_opening: String::new(),
-            history: Vec::new(),
-            last_outcome: None,
-            updates,
-        };
-        describe_reading(&joined, is_working)
+        describe_reading(&joined(Vec::new(), updates), is_working)
     }
 
     #[test]
