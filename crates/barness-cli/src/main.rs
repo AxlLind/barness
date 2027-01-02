@@ -1,3 +1,4 @@
+mod app;
 mod completion;
 mod control;
 mod form;
@@ -12,6 +13,7 @@ mod start;
 mod status;
 mod subagents;
 mod table;
+mod terminal;
 mod theme;
 mod tool_call;
 mod transcript;

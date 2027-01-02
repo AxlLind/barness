@@ -30,6 +30,11 @@ impl Form {
         self.questions.get(self.answers.len())
     }
 
+    pub fn question(&self) -> &str {
+        self.current()
+            .map_or("", |question| question.question.as_str())
+    }
+
     pub fn highlight_previous(&mut self) {
         self.highlighted = self.highlighted.saturating_sub(1);
     }
