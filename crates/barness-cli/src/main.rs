@@ -1,4 +1,5 @@
 mod app;
+mod command;
 mod completion;
 mod control;
 mod form;
@@ -87,10 +88,6 @@ fn colored_banner() -> String {
             format!("{style}{row}{style:#}")
         })
         .join("\n")
-}
-
-fn is_exit_command(line: &str) -> bool {
-    matches!(line.trim(), "quit" | "exit")
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -222,12 +219,5 @@ mod tests {
             start_folder(None).unwrap(),
             std::env::current_dir().unwrap()
         );
-    }
-
-    #[test]
-    fn only_a_bare_quit_or_exit_leaves() {
-        assert!(is_exit_command("quit"));
-        assert!(is_exit_command(" exit "));
-        assert!(!is_exit_command("exit code 1 means what?"));
     }
 }

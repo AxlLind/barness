@@ -8,7 +8,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::clipboard::CopyToClipboard;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event,
+    Event, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
@@ -54,11 +54,13 @@ impl Terminal {
     }
 
     pub fn waiting_event(&self) -> io::Result<Option<Event>> {
-        if event::poll(Duration::ZERO)? {
-            event::read().map(Some)
-        } else {
-            Ok(None)
+        while event::poll(Duration::ZERO)? {
+            let event = event::read()?;
+            if !is_unused(&event) {
+                return Ok(Some(event));
+            }
         }
+        Ok(None)
     }
 }
 
@@ -71,6 +73,11 @@ impl Drop for Terminal {
             eprintln!("{crash}");
         }
     }
+}
+
+fn is_unused(event: &Event) -> bool {
+    matches!(event, Event::Mouse(mouse)
+        if !matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown))
 }
 
 fn handle_crashes() -> Receiver<String> {
