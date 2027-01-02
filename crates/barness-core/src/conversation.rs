@@ -39,6 +39,7 @@ pub enum Update {
 #[derive(Debug)]
 pub struct Conversation {
     session: i64,
+    model_at_opening: String,
     history: Vec<Event>,
     last_outcome: Option<Outcome>,
     unhandled: Arc<()>,
@@ -50,6 +51,7 @@ impl Conversation {
     pub(crate) fn start<M: Model>(mut agent: Agent<M>) -> Result<Self, SessionError> {
         agent.recover()?;
         let session = agent.session().id();
+        let model_at_opening = agent.model_name().to_owned();
         let history = agent.session().messages();
         let history = history.iter().flat_map(events_of).collect();
         let last_outcome = agent.session().last_outcome()?;
@@ -60,6 +62,7 @@ impl Conversation {
         }));
         Ok(Self {
             session,
+            model_at_opening,
             history,
             last_outcome,
             unhandled: Arc::new(()),
@@ -70,6 +73,10 @@ impl Conversation {
 
     pub fn session(&self) -> i64 {
         self.session
+    }
+
+    pub fn model_at_opening(&self) -> &str {
+        &self.model_at_opening
     }
 
     pub fn history(&self) -> &[Event] {
@@ -756,7 +763,7 @@ mod tests {
         let text = |text: &str| Event::Delta(Delta::Text(text.into()));
         assert!(matches!(
             again.history(),
-            [prompt, nothing, Event::ToolStarted { .. }, Event::ToolFinished { output, .. }, answer]
+            [Event::ModelChanged(_), prompt, nothing, Event::ToolStarted { .. }, Event::ToolFinished { output, .. }, answer]
                 if *prompt == Event::UserMessage("go".into())
                     && *nothing == text("")
                     && output.content.starts_with("hi")

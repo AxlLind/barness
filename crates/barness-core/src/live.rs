@@ -7,17 +7,22 @@ use crate::sandbox::Access;
 use crate::tools;
 use serde_json::Value;
 
-fn client() -> ModelClient {
+fn model() -> ModelConfig {
     let home = std::env::var("HOME").unwrap();
+    Config::load(Path::new(&home)).unwrap().model
+}
+
+fn client() -> ModelClient {
     ModelClient::new(ModelConfig {
         temperature: Some(0.0),
-        ..Config::load(Path::new(&home)).unwrap().model
+        ..model()
     })
     .unwrap()
 }
 
 fn request(prompt: &str, tools: Vec<ToolSpec>) -> Request {
     Request {
+        model: model().name,
         messages: vec![
             Message::system("You are a coding agent. Use the tools when they are needed."),
             Message::user(prompt),

@@ -34,6 +34,7 @@ pub struct Harness {
     skills: SkillFinder,
     database: PathBuf,
     model: ModelClient,
+    model_name: String,
     tools: Tools,
     system_prompt: String,
     user_instructions: Option<String>,
@@ -73,6 +74,7 @@ impl Harness {
             },
             start,
             database: home.join(DATABASE),
+            model_name: model.name.clone(),
             model: ModelClient::new(model)?,
             tools: Tools::new(Sandbox::new(&project, home, sandbox)?),
             system_prompt,
@@ -109,6 +111,10 @@ impl Harness {
 
     pub fn project(&self) -> &Path {
         self.tools.project()
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model_name
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionSummary>, HarnessError> {
@@ -156,6 +162,7 @@ impl Harness {
         let system_prompt = self.system_prompt(is_orchestrator);
         let agent = Agent::new(
             self.model.clone(),
+            self.model_name.clone(),
             tools,
             session,
             self.skills.clone(),

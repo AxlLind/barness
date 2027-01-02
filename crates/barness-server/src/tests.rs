@@ -16,6 +16,7 @@ use crate::{
     ServerError, ToolOutput, Update, serve,
 };
 
+const MODEL: &str = "test-model";
 const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
 const BROKEN_WORD: &str = "\"";
 const BACKGROUND_COMMAND: &str = r#"{"tool_calls":[{"index":0,"id":"call","function":{"name":"shell","arguments":"{\"command\":\"sleep 60\",\"background\":true}"}}]}"#;
@@ -64,7 +65,7 @@ impl Fixture {
         }
         fs::write(
             root.path().join(".config/barness/config.toml"),
-            format!("[model]\nbase_url = \"http://{address}\"\n"),
+            format!("[model]\nbase_url = \"http://{address}\"\nname = \"{MODEL}\"\n"),
         )
         .unwrap();
         let server = Some(start_server(&root).await);
@@ -124,6 +125,7 @@ fn prompt(text: &str, mode: Mode) -> Prompt {
     Prompt {
         text: text.into(),
         mode,
+        model: MODEL.into(),
         skill: None,
     }
 }
@@ -257,6 +259,7 @@ async fn joining_during_an_answer_misses_and_repeats_nothing() {
         second.joined.updates.as_slice(),
         [
             Update::Started { prompt: Some(prompt), .. },
+            Update::Progress(Event::ModelChanged(_)),
             Update::Progress(Event::ContextUsed(_)),
             Update::Progress(Event::Delta(Delta::Text(text))),
         ]
@@ -321,6 +324,7 @@ async fn leaving_right_after_sending_keeps_the_agent_working() {
     assert_eq!(
         again.joined.history,
         [
+            Event::ModelChanged(MODEL.into()),
             Event::UserMessage("count".into()),
             Event::Delta(Delta::Text(WORDS.concat())),
         ]
@@ -361,6 +365,7 @@ async fn a_stopped_answer_is_remembered() {
     let mut again = reopened(&client, session).await;
     let remembered = "one two\n\n[interrupted before this answer was finished]";
     let expected = [
+        Event::ModelChanged(MODEL.into()),
         Event::UserMessage("count".into()),
         Event::Delta(Delta::Text(remembered.into())),
     ];
@@ -553,6 +558,25 @@ async fn the_mode_of_a_session_is_known_to_whoever_joins() {
     drop((conversation, during));
     let later = reopened(&client, session).await;
     assert_eq!(later.joined.mode(), Mode::Plan);
+}
+
+#[tokio::test]
+async fn the_model_of_a_session_is_known_to_whoever_joins() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    assert_eq!(client.project().await.unwrap().model, MODEL);
+    let mut conversation = client.start().await.unwrap();
+    assert_eq!(conversation.joined.model(), MODEL);
+    let chosen = Prompt {
+        model: "other".into(),
+        ..prompt("count", Mode::Build)
+    };
+    conversation.send(chosen).await.unwrap();
+    fixture.allowed_words.add_permits(WORDS.len());
+    read_to_stop(&mut conversation).await;
+    let session = conversation.joined.session;
+    let joined = client.join(session).await.unwrap().joined;
+    assert_eq!(joined.model(), "other");
 }
 
 #[tokio::test]

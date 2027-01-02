@@ -161,6 +161,7 @@ impl OpenSessions {
 fn joined(conversation: &Conversation) -> Joined {
     Joined {
         session: conversation.session(),
+        model_at_opening: conversation.model_at_opening().into(),
         history: conversation.history().to_vec(),
         last_outcome: conversation.last_outcome().cloned(),
         updates: Vec::new(),

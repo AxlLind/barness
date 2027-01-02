@@ -151,7 +151,7 @@ impl Transcript {
             Event::Summarized(summary) => {
                 vec![Piece::new(Tone::Output, printable(summary) + "\n")]
             }
-            Event::Asked(_) | Event::Answered => Vec::new(),
+            Event::Asked(_) | Event::Answered | Event::ModelChanged(_) => Vec::new(),
         }
     }
 

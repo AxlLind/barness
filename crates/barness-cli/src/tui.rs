@@ -51,6 +51,7 @@ const NOTICE_TIME: Duration = Duration::from_secs(3);
 const ELAPSED_STEP: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(20);
 const MIN_HEADER_SCREEN_HEIGHT: u16 = 12;
+const MIN_TITLE_GAP: usize = 8;
 const MIN_BAR_WIDTH: u16 = 80;
 const IDLE_STATUS: &str = "enter to send · ctrl-c to leave";
 const IDLE_HINT: &str = "/ commands · @ files · shift-tab plan/build";
@@ -76,7 +77,12 @@ pub async fn converse(
     let project = client.project().await?;
     let place = Place::new(project.folder.clone(), home);
     let mut completer = Completer::new(client, project.folder);
-    let mut screen = Screen::open(Input::new(project.recent_prompts), place, orchestrator)?;
+    let mut screen = Screen::open(
+        Input::new(project.recent_prompts),
+        project.model,
+        place,
+        orchestrator,
+    )?;
     if let Some(opened) = &mut conversation {
         let _ = opened.attend().await;
     }
@@ -210,6 +216,7 @@ pub async fn converse(
                         let prompt = Prompt {
                             text: text.clone(),
                             mode: screen.mode,
+                            model: screen.model.clone(),
                             skill,
                         };
                         let is_sent = match &mut conversation {
@@ -430,10 +437,16 @@ struct Screen {
     subagents: Subagents,
     commands: Vec<BackgroundCommand>,
     mode: Mode,
+    model: String,
 }
 
 impl Screen {
-    fn open(input: Input, place: Place, orchestrator: Option<i64>) -> io::Result<Self> {
+    fn open(
+        input: Input,
+        model: String,
+        place: Place,
+        orchestrator: Option<i64>,
+    ) -> io::Result<Self> {
         let background_crashes = handle_crashes();
         enable_raw_mode()?;
         execute!(
@@ -461,6 +474,7 @@ impl Screen {
             subagents: Subagents::default(),
             commands: Vec::new(),
             mode: Mode::default(),
+            model,
         })
     }
 
@@ -504,6 +518,7 @@ impl Screen {
 
     fn announce(&mut self, conversation: &Conversation) {
         self.session = Some(conversation.joined.session);
+        self.model = conversation.joined.model().into();
         if conversation.is_server_outdated() {
             self.print_note(OUTDATED_SERVER);
         }
@@ -796,6 +811,7 @@ impl Screen {
             usage,
             subagents,
             mode,
+            model,
             form,
             start,
             notice,
@@ -804,9 +820,10 @@ impl Screen {
             orchestrator,
             ..
         } = self;
+        let choice = Choice { mode: *mode, model };
         if let Some(start) = start {
             let notice = notice.map(|(_, text)| text);
-            terminal.draw(|frame| draw_start(frame, start, place, page, input, *mode, notice))?;
+            terminal.draw(|frame| draw_start(frame, start, place, page, input, choice, notice))?;
             return Ok(());
         }
         let page = subagents.watched_page().unwrap_or(page);
@@ -815,7 +832,7 @@ impl Screen {
             header: session.map(|session| (session, place)),
             input,
             form: form.as_ref(),
-            mode: *mode,
+            choice,
             status,
             usage: *usage,
         };
@@ -835,11 +852,17 @@ impl Drop for Screen {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Choice<'a> {
+    mode: Mode,
+    model: &'a str,
+}
+
 struct View<'a> {
     header: Option<(i64, Option<&'a Place>)>,
     input: &'a Input,
     form: Option<&'a Form>,
-    mode: Mode,
+    choice: Choice<'a>,
     status: Line<'static>,
     usage: Option<ContextUsage>,
 }
@@ -849,7 +872,7 @@ fn draw(frame: &mut Frame, page: &mut Page, view: View) {
         header,
         input,
         form,
-        mode,
+        choice,
         status,
         usage,
     } = view;
@@ -886,9 +909,9 @@ fn draw(frame: &mut Frame, page: &mut Page, view: View) {
         draw_suggestions(frame, input, page_area);
     }
     if let Some(form) = form {
-        draw_form(frame, form, theme::mode(mode), page_area);
+        draw_form(frame, form, theme::mode(choice.mode), page_area);
     }
-    draw_input(frame, input, mode, input_area);
+    draw_input(frame, input, choice, input_area);
     frame.render_widget(status.dim(), status_area);
     frame.render_widget(usage.dim(), usage_area);
 }
@@ -897,9 +920,16 @@ fn input_height(input: &Input) -> u16 {
     (input.area.lines().len() as u16).clamp(1, MAX_INPUT_HEIGHT) + 2
 }
 
-fn draw_input(frame: &mut Frame, input: &Input, mode: Mode, input_area: Rect) {
+fn draw_input(frame: &mut Frame, input: &Input, choice: Choice, input_area: Rect) {
+    let Choice { mode, model } = choice;
     let color = theme::mode(mode);
-    let border = Block::bordered()
+    let model = Line::from(vec![
+        format!(" {} ", printable(model)).dim(),
+        "─".fg(theme::LINE),
+    ]);
+    let has_room =
+        mode.name().len() + model.width() + MIN_TITLE_GAP <= usize::from(input_area.width);
+    let mut border = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme::LINE)
         .padding(Padding::horizontal(1))
@@ -908,6 +938,9 @@ fn draw_input(frame: &mut Frame, input: &Input, mode: Mode, input_area: Rect) {
             mode.name().fg(color).bold(),
             " ".into(),
         ]));
+    if has_room {
+        border = border.title(model.right_aligned());
+    }
     let [marker, text] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)])
         .areas(border.inner(input_area));
     frame.render_widget(border, input_area);
@@ -921,7 +954,7 @@ fn draw_start(
     place: &Place,
     page: &mut Page,
     input: &Input,
-    mode: Mode,
+    choice: Choice,
     notice: Option<&'static str>,
 ) {
     let [screen, keys_row, _] = Layout::vertical([
@@ -963,7 +996,7 @@ fn draw_start(
     };
 
     frame.render_widget(Paragraph::new(heading), heading_area);
-    draw_input(frame, input, mode, input_area);
+    draw_input(frame, input, choice, input_area);
     frame.render_widget(Paragraph::new(list), list_area);
     page.draw(frame, page_area);
     if !input.suggestions.is_empty() {
@@ -1081,7 +1114,10 @@ mod tests {
                     header: Some((7, None)),
                     input,
                     form,
-                    mode,
+                    choice: Choice {
+                        mode,
+                        model: "qwen",
+                    },
                     status: "working a long time".into(),
                     usage: Some(ContextUsage {
                         tokens: 9_000,
@@ -1106,7 +1142,7 @@ mod tests {
         let rows = screen(&mut page, &Input::new(Vec::new()), Mode::Plan);
         assert!(rows[..3].concat().contains("w60"), "{rows:?}");
         assert_eq!(rows[3].trim(), "");
-        assert_eq!(rows[4], format!("╭─ plan {}╮", "─".repeat(21)));
+        assert_eq!(rows[4], format!("╭─ plan {} qwen ─╮", "─".repeat(14)));
         assert!(rows[5].starts_with("│ ❯ ") && rows[5].ends_with(" │"));
         assert_eq!(rows[6], format!("╰{}╯", "─".repeat(28)));
         assert_eq!(rows[7], "  working a long  3% of 300k  ");
@@ -1157,14 +1193,19 @@ mod tests {
         let start = Start::default();
         let place = Place::new("/home/me/project".into(), "/home/me".as_ref());
         let mut input = Input::new(Vec::new());
+        let choice = Choice {
+            mode: Mode::Plan,
+            model: "a-model-with-a-name-too-long-for-this",
+        };
         let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
         let mut shown = |input: &Input| {
             terminal
-                .draw(|frame| draw_start(frame, &start, &place, &mut page, input, Mode::Plan, None))
+                .draw(|frame| draw_start(frame, &start, &place, &mut page, input, choice, None))
                 .unwrap();
             terminal.backend().to_string()
         };
         let before = shown(&input);
+        assert!(!before.contains("a-model"));
         for text in ["█▄▄ ▄▀█", "~/project", "─ plan ─", "a note", "/ commands"] {
             assert!(before.contains(text), "{text} in {before}");
         }

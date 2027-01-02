@@ -51,6 +51,9 @@ pub enum Message {
     ModeChanged {
         mode: Mode,
     },
+    ModelChanged {
+        model: String,
+    },
     SkillChosen {
         name: String,
         file: Option<String>,
@@ -109,6 +112,7 @@ pub struct ToolSpec {
 
 #[derive(Debug, Clone)]
 pub struct Request {
+    pub model: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
 }
@@ -175,7 +179,10 @@ pub trait Model: Clone + Send + Sync + 'static {
         on_delta: impl FnMut(Delta) + Send,
     ) -> impl Future<Output = Result<Turn, ModelError>> + Send;
 
-    fn context_window(&self) -> impl Future<Output = Result<Option<u32>, ModelError>> + Send;
+    fn context_window(
+        &self,
+        model: &str,
+    ) -> impl Future<Output = Result<Option<u32>, ModelError>> + Send;
 }
 
 #[derive(Debug, Clone)]
@@ -200,8 +207,8 @@ impl ModelClient {
 
     fn body(&self, request: &Request) -> Value {
         let mut body = json!({
-            "model": self.config.name,
-            "messages": request.messages.iter().map(wire_message).collect::<Vec<_>>(),
+            "model": request.model,
+            "messages": request.messages.iter().filter_map(wire_message).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
@@ -229,8 +236,9 @@ impl ModelClient {
     }
 }
 
-fn wire_message(message: &Message) -> Value {
-    match message {
+fn wire_message(message: &Message) -> Option<Value> {
+    let wire = match message {
+        Message::ModelChanged { .. } => return None,
         Message::Report {
             session, content, ..
         } => json!(Message::user(format!(
@@ -271,7 +279,8 @@ fn wire_message(message: &Message) -> Value {
             context_tokens: None,
         }),
         message => json!(message),
-    }
+    };
+    Some(wire)
 }
 
 fn with_parseable_arguments(call: &ToolCall) -> ToolCall {
@@ -284,7 +293,7 @@ fn with_parseable_arguments(call: &ToolCall) -> ToolCall {
 }
 
 impl Model for ModelClient {
-    async fn context_window(&self) -> Result<Option<u32>, ModelError> {
+    async fn context_window(&self, model: &str) -> Result<Option<u32>, ModelError> {
         let models: ModelList = self
             .http
             .get(self.url("models"))
@@ -294,7 +303,7 @@ impl Model for ModelClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(models.window_of(&self.config.name))
+        Ok(models.window_of(model))
     }
 
     async fn respond(
@@ -502,7 +511,7 @@ mod tests {
             project: "/home/me/app".into(),
             outcome: Outcome::Failed("no model".into()),
         });
-        let sent = wire_message(&message);
+        let sent = wire_message(&message).unwrap();
         assert_eq!(sent["role"], "user");
         assert_eq!(
             sent["content"],
@@ -519,7 +528,7 @@ mod tests {
             content: "found it".into(),
             problem: None,
         };
-        let sent = wire_message(&report);
+        let sent = wire_message(&report).unwrap();
         assert_eq!(sent["role"], "user");
         let content = sent["content"].as_str().unwrap();
         assert!(content.contains("subagent 7") && content.ends_with("found it"));
@@ -542,7 +551,7 @@ mod tests {
                 }],
                 ..Turn::default()
             };
-            let sent = wire_message(&turn.to_message());
+            let sent = wire_message(&turn.to_message()).unwrap();
             assert_eq!(sent["role"], "assistant");
             assert_eq!(sent["tool_calls"][0]["function"]["arguments"], expected);
         }
@@ -551,7 +560,7 @@ mod tests {
     #[test]
     fn mode_changes_are_explained_to_the_model() {
         for (mode, expected) in [(Mode::Plan, "read-only"), (Mode::Build, "has ended")] {
-            let sent = wire_message(&Message::ModeChanged { mode });
+            let sent = wire_message(&Message::ModeChanged { mode }).unwrap();
             assert_eq!(sent["role"], "user");
             assert!(sent["content"].as_str().unwrap().contains(expected));
         }
@@ -565,13 +574,19 @@ mod tests {
         }
         .to_message();
         assert_eq!(json!(answer)["context_tokens"], 16);
-        assert!(wire_message(&answer).get("context_tokens").is_none());
+        assert!(
+            wire_message(&answer)
+                .unwrap()
+                .get("context_tokens")
+                .is_none()
+        );
     }
 
     #[test]
     fn the_temperature_is_left_to_the_server_unless_set() {
         let mut client = ModelClient::new(ModelConfig::default()).unwrap();
         let request = Request {
+            model: "a".into(),
             messages: Vec::new(),
             tools: Vec::new(),
         };
@@ -581,6 +596,18 @@ mod tests {
         client.config.temperature = Some(0.5);
         let body = client.body(&request);
         assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn a_request_names_its_model_without_telling_it_about_changes() {
+        let client = ModelClient::new(ModelConfig::default()).unwrap();
+        let body = client.body(&Request {
+            model: "a".into(),
+            messages: vec![Message::ModelChanged { model: "a".into() }],
+            tools: Vec::new(),
+        });
+        assert_eq!(body["model"], "a");
+        assert_eq!(body["messages"], json!([]));
     }
 
     #[test]

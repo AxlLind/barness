@@ -57,6 +57,7 @@ pub enum Event {
     ContextUsed(ContextUsage),
     UserMessage(String),
     ModeChanged(Mode),
+    ModelChanged(String),
     SkillChosen {
         name: String,
         is_found: bool,
@@ -156,6 +157,7 @@ enum Step {
 
 pub struct Agent<M> {
     model: M,
+    model_name: String,
     tools: Tools,
     session: Session,
     skills: SkillFinder,
@@ -172,6 +174,7 @@ pub struct Agent<M> {
 impl<M: Model> Agent<M> {
     pub fn new(
         model: M,
+        model_name: String,
         tools: Tools,
         session: Session,
         skills: SkillFinder,
@@ -180,6 +183,7 @@ impl<M: Model> Agent<M> {
     ) -> Self {
         Self {
             model,
+            model_name,
             tools,
             session,
             skills,
@@ -202,6 +206,10 @@ impl<M: Model> Agent<M> {
         self.asker.clone()
     }
 
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -215,8 +223,14 @@ impl<M: Model> Agent<M> {
         self.session.start_run()?;
         self.prepare_history()?;
         match input.into() {
-            Input::Incoming(Incoming::Prompt(Prompt { text, mode, skill })) => {
+            Input::Incoming(Incoming::Prompt(Prompt {
+                text,
+                mode,
+                model,
+                skill,
+            })) => {
                 self.enter(mode, &mut on_event)?;
+                self.use_model(model, &mut on_event)?;
                 self.choose(skill, &mut on_event)?;
                 self.session.append(Message::user(text))?;
             }
@@ -229,7 +243,7 @@ impl<M: Model> Agent<M> {
         if self.context_window.is_none() {
             let mut backoff = Backoff::default();
             self.context_window = loop {
-                match self.model.context_window().await {
+                match self.model.context_window(&self.model_name).await {
                     Ok(window) => break window,
                     Err(error) => backoff.wait(error, &mut on_event).await?,
                 }
@@ -285,6 +299,7 @@ impl<M: Model> Agent<M> {
                 messages.push(Message::user(CONTINUE_CUT_OFF));
             }
             let request = Request {
+                model: self.model_name.clone(),
                 messages,
                 tools: self.tool_specs(),
             };
@@ -573,6 +588,7 @@ impl<M: Model> Agent<M> {
         let prompt = Prompt {
             text: prompt,
             mode: Mode::Build,
+            model: self.model_name.clone(),
             skill: None,
         };
         let stop = self.send(prompt, on_event, &mut no_messages).await;
@@ -611,6 +627,7 @@ impl<M: Model> Agent<M> {
         };
         let mut child = Self::new(
             self.model.clone(),
+            self.model_name.clone(),
             tools,
             session,
             self.skills.clone(),
@@ -643,6 +660,19 @@ impl<M: Model> Agent<M> {
         if mode != self.session.mode() {
             self.record(Message::ModeChanged { mode }, on_event)?;
         }
+        Ok(())
+    }
+
+    fn use_model(
+        &mut self,
+        model: String,
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), SessionError> {
+        if self.session.model() != Some(&model) || self.model_name != model {
+            let model = model.clone();
+            self.record(Message::ModelChanged { model }, on_event)?;
+        }
+        self.model_name = model;
         Ok(())
     }
 
@@ -679,6 +709,7 @@ impl<M: Model> Agent<M> {
             return Ok(());
         };
         self.enter(last.mode, on_event)?;
+        self.use_model(last.model.clone(), on_event)?;
         for prompt in &prompts {
             self.choose(prompt.skill.clone(), on_event)?;
         }
@@ -738,7 +769,7 @@ impl<M: Model> Agent<M> {
         let Some(first_kept) = [bytes(KEPT_WINDOW_PERCENT), 0]
             .into_iter()
             .map(|budget| compaction::first_kept(messages, start, budget))
-            .find(|&first_kept| first_kept > start)
+            .find(|&first_kept| compaction::has_content(&messages[start..first_kept]))
         else {
             return Ok(false);
         };
@@ -749,6 +780,7 @@ impl<M: Model> Agent<M> {
         let mut failure = AgentError::NoSummary;
         for percent in SUMMARY_INPUT_WINDOW_PERCENTS {
             let request = Request {
+                model: self.model_name.clone(),
                 messages: compaction::summary_request(&replaced, bytes(percent)),
                 tools: Vec::new(),
             };
@@ -773,7 +805,8 @@ impl<M: Model> Agent<M> {
 
     pub fn find_context_window(&self) -> impl Future<Output = Option<u32>> + use<M> {
         let model = self.model.clone();
-        async move { model.context_window().await.ok().flatten() }
+        let name = self.model_name.clone();
+        async move { model.context_window(&name).await.ok().flatten() }
     }
 
     pub fn opened(&mut self, context_window: Option<u32>) -> Event {
@@ -830,6 +863,7 @@ pub(crate) fn events_of(message: &Message) -> Vec<Event> {
         Message::System { .. } => Vec::new(),
         Message::User { content } => vec![Event::UserMessage(content.clone())],
         Message::ModeChanged { mode } => vec![Event::ModeChanged(*mode)],
+        Message::ModelChanged { model } => vec![Event::ModelChanged(model.clone())],
         Message::SkillChosen { name, file } => vec![Event::SkillChosen {
             name: name.clone(),
             is_found: file.is_some(),
@@ -984,6 +1018,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::sync::Mutex;
 
+    pub(crate) const MODEL: &str = "scripted";
     pub(crate) const WINDOW: u32 = 200_000;
 
     pub(crate) struct ScriptedModel {
@@ -1049,7 +1084,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| Err(rejected()))
         }
 
-        async fn context_window(&self) -> Result<Option<u32>, ModelError> {
+        async fn context_window(&self, _model: &str) -> Result<Option<u32>, ModelError> {
             Ok(Some(WINDOW))
         }
     }
@@ -1173,6 +1208,7 @@ pub(crate) mod tests {
             let instructions = Some("use tabs".into());
             Agent::new(
                 model,
+                MODEL.into(),
                 self.tools.clone(),
                 session,
                 self.skills(),
@@ -1193,6 +1229,7 @@ pub(crate) mod tests {
         Prompt {
             text: text.into(),
             mode: Mode::Plan,
+            model: MODEL.into(),
             skill: None,
         }
     }
@@ -1223,6 +1260,7 @@ pub(crate) mod tests {
         let history = model.last_history();
         let [
             Message::System { content: system },
+            Message::ModelChanged { .. },
             Message::SkillChosen { name, file: shown },
             Message::User { content },
         ] = history.as_slice()
@@ -1293,7 +1331,7 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             requests[0].messages.as_slice(),
-            [_, Message::ModeChanged { mode: Mode::Plan }, Message::User { content }]
+            [_, Message::ModeChanged { mode: Mode::Plan }, Message::ModelChanged { .. }, Message::User { content }]
                 if content == "look"
         ));
     }
@@ -1353,6 +1391,86 @@ pub(crate) mod tests {
         }
         assert!(!history.iter().any(|message| matches!(message,
             Message::User { content } if content.contains("needs input"))));
+    }
+
+    #[tokio::test]
+    async fn the_agent_and_its_subagents_use_the_model_of_the_latest_prompt() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::with_subagents(
+            [
+                says("first"),
+                says("same"),
+                starts("explore"),
+                says("waiting"),
+                says("done"),
+            ],
+            [says("found it")],
+        );
+        let mut agent = fixture.agent(model);
+        let mut used = Vec::new();
+        for (text, name) in [("a", "small"), ("b", "small"), ("c", "large")] {
+            let prompt = Prompt {
+                model: name.into(),
+                ..Prompt::from(text)
+            };
+            let on_event = |event| {
+                if let Event::ModelChanged(model) = event {
+                    used.push(model);
+                }
+            };
+            agent
+                .send(prompt, on_event, &mut no_messages())
+                .await
+                .unwrap();
+        }
+        assert_eq!(used, ["small", "large"]);
+        let requests = model.requests.lock().unwrap();
+        assert!(requests.iter().any(is_from_subagent));
+        for (index, request) in requests.iter().enumerate() {
+            let expected = if index < 2 { "small" } else { "large" };
+            assert_eq!(request.model, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_of_several_waiting_prompts_decides_the_model() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([says("done")]);
+        let (sender, mut inbox) = unbounded_channel();
+        for name in ["small", "large"] {
+            let waiting = Prompt {
+                model: name.into(),
+                ..Prompt::from(name)
+            };
+            sender.send(Incoming::Prompt(waiting)).unwrap();
+        }
+        fixture
+            .agent(model)
+            .send("go", |_| {}, &mut inbox)
+            .await
+            .unwrap();
+        assert_eq!(model.requests.lock().unwrap()[0].model, "large");
+    }
+
+    #[tokio::test]
+    async fn going_back_to_the_earlier_model_of_a_reopened_session_is_told() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([says("one"), says("two")]);
+        let mut told = 0;
+        for _ in 0..2 {
+            let prompt = Prompt {
+                model: "large".into(),
+                ..Prompt::from("go")
+            };
+            let mut reopened = fixture.agent(model);
+            assert_eq!(reopened.model_name(), MODEL);
+            let on_event = |event| told += u32::from(matches!(event, Event::ModelChanged(_)));
+            reopened
+                .send(prompt, on_event, &mut no_messages())
+                .await
+                .unwrap();
+        }
+        assert_eq!(told, 2);
     }
 
     #[tokio::test]
@@ -1529,6 +1647,7 @@ pub(crate) mod tests {
         assert!(matches!(
             events.as_slice(),
             [
+                Event::ModelChanged(_),
                 Event::ContextUsed(_),
                 Event::ContextUsed(_),
                 Event::ToolStarted { .. },
@@ -1548,6 +1667,7 @@ pub(crate) mod tests {
             model.history(1).as_slice(),
             [
                 Message::System { .. },
+                Message::ModelChanged { .. },
                 Message::User { .. },
                 Message::Assistant { .. },
                 Message::Tool { .. }
@@ -1793,6 +1913,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_first_prompt_that_fills_the_window_leaves_nothing_to_summarize() {
+        for mode in [Mode::Build, Mode::Plan] {
+            let model = ScriptedModel::new([says("done")]);
+            let prompt = Prompt {
+                mode,
+                ..Prompt::from("x".repeat(WINDOW as usize * 3).as_str())
+            };
+            Fixture::new()
+                .agent(model)
+                .send(prompt, |_| {}, &mut no_messages())
+                .await
+                .unwrap();
+            assert_eq!(model.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn a_rejected_summary_request_is_retried_with_less_input() {
         let fixture = Fixture::new();
         let full = Turn {
@@ -1805,13 +1942,18 @@ pub(crate) mod tests {
             Ok(says("the note")),
             Ok(says("done")),
         ]);
-        let long_prompt = "x".repeat(WINDOW as usize * 3);
+        let prompt = Prompt {
+            model: "large".into(),
+            ..Prompt::from("x".repeat(WINDOW as usize * 3).as_str())
+        };
         fixture
             .agent(model)
-            .send(long_prompt.as_str(), |_| {}, &mut no_messages())
+            .send(prompt, |_| {}, &mut no_messages())
             .await
             .unwrap();
 
+        let requests = model.requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|request| request.model == "large"));
         let size = |request| format!("{:?}", model.history(request)).len();
         assert!(size(2) < size(1));
     }
@@ -1862,7 +2004,7 @@ pub(crate) mod tests {
                 .collect();
             if is_from_subagent(request) {
                 assert_eq!(tools, ["read", "shell", "stop_command"]);
-                assert!(matches!(&request.messages[1], Message::User { content }
+                assert!(matches!(&request.messages[2], Message::User { content }
                     if content == "find it"));
             } else {
                 assert_eq!(
@@ -1898,6 +2040,7 @@ pub(crate) mod tests {
             agent.session.messages(),
             [
                 Message::System { .. },
+                Message::ModelChanged { .. },
                 Message::User { .. },
                 Message::Assistant { .. }
             ]

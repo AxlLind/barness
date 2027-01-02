@@ -41,6 +41,7 @@ impl Mode {
 pub struct Prompt {
     pub text: String,
     pub mode: Mode,
+    pub model: String,
     pub skill: Option<String>,
 }
 
@@ -83,6 +84,7 @@ impl From<&str> for Prompt {
         Self {
             text: text.into(),
             mode: Mode::Build,
+            model: crate::agent::tests::MODEL.into(),
             skill: None,
         }
     }

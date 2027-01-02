@@ -13,14 +13,16 @@ pub async fn all_sessions(client: &Client, home: &Path) -> Result<String, Box<dy
 pub async fn start(client: &Client, text: String, mode: Mode) -> Result<String, Box<dyn Error>> {
     let conversation = client.start().await?;
     let session = conversation.joined.session;
-    conversation.deliver(prompt(text, mode)).await?;
+    let prompt = prompt(text, mode, &conversation.joined);
+    conversation.deliver(prompt).await?;
     Ok(format!("started session {session}"))
 }
 
 pub async fn send(client: &Client, session: i64, text: String) -> Result<String, Box<dyn Error>> {
     let conversation = client.join(session).await?;
     let mode = conversation.joined.mode();
-    conversation.deliver(prompt(text, mode)).await?;
+    let prompt = prompt(text, mode, &conversation.joined);
+    conversation.deliver(prompt).await?;
     Ok(format!("sent to session {session}"))
 }
 
@@ -88,10 +90,11 @@ async fn listed(client: &Client, session: i64) -> Result<ListedSession, Box<dyn 
     Ok(listed.ok_or(format!("there is no session {session}"))?)
 }
 
-fn prompt(text: String, mode: Mode) -> Prompt {
+fn prompt(text: String, mode: Mode, joined: &Joined) -> Prompt {
     Prompt {
         text,
         mode,
+        model: joined.model().into(),
         skill: None,
     }
 }
@@ -131,6 +134,7 @@ mod tests {
         let answer = |history: Vec<Event>, updates: Vec<Update>| {
             answer_in(&Joined {
                 session: 1,
+                model_at_opening: String::new(),
                 history,
                 last_outcome: None,
                 updates,
@@ -155,6 +159,7 @@ mod tests {
     fn reading(updates: Vec<Update>, is_working: bool) -> String {
         let joined = Joined {
             session: 1,
+            model_at_opening: String::new(),
             history: Vec::new(),
             last_outcome: None,
             updates,

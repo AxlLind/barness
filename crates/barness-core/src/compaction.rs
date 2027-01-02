@@ -11,6 +11,7 @@ pub(crate) fn size(message: &Message) -> usize {
         | Message::Report { content, .. }
         | Message::CommandEnded { content, .. } => content.len(),
         Message::ModeChanged { mode } => mode.note().len(),
+        Message::ModelChanged { .. } => 0,
         Message::SessionNeedsInput(needs_input) => needs_input.note().len(),
         Message::SkillChosen { name, file } => name.len() + file.as_ref().map_or(0, String::len),
         Message::Assistant {
@@ -60,6 +61,10 @@ pub(crate) fn summary_request(messages: &[Message], max_bytes: usize) -> Vec<Mes
     ]
 }
 
+pub(crate) fn has_content(messages: &[Message]) -> bool {
+    !transcript(messages, MIN_SHOWN_BYTES).is_empty()
+}
+
 fn transcript(messages: &[Message], limit: usize) -> String {
     let mut transcript = String::new();
     let mut add = |speaker: &str, text: &str, limit: usize| {
@@ -69,7 +74,8 @@ fn transcript(messages: &[Message], limit: usize) -> String {
     };
     for message in messages {
         match message {
-            Message::System { .. } | Message::ModeChanged { .. } => {}
+            Message::System { .. } | Message::ModeChanged { .. } | Message::ModelChanged { .. } => {
+            }
             Message::User { content } => add("user", content, usize::MAX),
             Message::SkillChosen { name, file } => {
                 let file = file.as_deref().unwrap_or("not found");

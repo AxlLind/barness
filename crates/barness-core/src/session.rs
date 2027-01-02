@@ -344,6 +344,16 @@ impl Session {
         last_mode(&self.messages)
     }
 
+    pub fn model(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::ModelChanged { model } => Some(model.as_str()),
+                _ => None,
+            })
+    }
+
     pub fn id(&self) -> i64 {
         self.id
     }

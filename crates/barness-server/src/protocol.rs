@@ -54,6 +54,7 @@ pub struct ListedSession {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Project {
     pub folder: PathBuf,
+    pub model: String,
     pub recent_prompts: Vec<String>,
     pub found: FoundSkills,
 }
@@ -61,20 +62,34 @@ pub struct Project {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Joined {
     pub session: i64,
+    pub model_at_opening: String,
     pub history: Vec<Event>,
     pub last_outcome: Option<Outcome>,
     pub updates: Vec<Update>,
 }
 
 impl Joined {
-    pub fn mode(&self) -> Mode {
-        let updates = self.updates.iter().filter_map(|update| match update {
+    fn live_events(&self) -> impl DoubleEndedIterator<Item = &Event> {
+        self.updates.iter().filter_map(|update| match update {
             Update::Progress(event) => Some(event),
             _ => None,
-        });
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        self.live_events()
+            .filter_map(|event| match event {
+                Event::ModelChanged(model) => Some(model),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or(&self.model_at_opening)
+    }
+
+    pub fn mode(&self) -> Mode {
         self.history
             .iter()
-            .chain(updates)
+            .chain(self.live_events())
             .filter_map(|event| match event {
                 Event::ModeChanged(mode) => Some(*mode),
                 _ => None,
@@ -184,6 +199,7 @@ mod tests {
     fn joined() -> Joined {
         Joined {
             session: 1,
+            model_at_opening: String::new(),
             history: Vec::new(),
             last_outcome: None,
             updates: Vec::new(),
