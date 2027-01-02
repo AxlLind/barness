@@ -17,6 +17,7 @@ mod tool_call;
 mod transcript;
 mod tui;
 mod usage;
+mod view;
 mod wrap;
 
 use std::error::Error;
