@@ -39,8 +39,8 @@ use crate::subagents::Subagents;
 use crate::theme;
 use crate::tool_call::describe_elapsed;
 use crate::transcript::{
-    Piece, Tone, Transcript, describe_background_commands, describe_sessions, describe_skills,
-    printable,
+    Piece, Tone, Transcript, describe_background_commands, describe_models, describe_sessions,
+    describe_skills, printable,
 };
 use crate::usage;
 
@@ -60,6 +60,7 @@ const MAX_START_WIDTH: u16 = 72;
 const MIN_BANNER_SCREEN_HEIGHT: u16 = 20;
 const WORKING_HINT: &str = "steer the agent…";
 const MODE_HINT: &str = "the new mode applies from your next message";
+const MODEL_HINT: &str = "the new model applies from your next message";
 const STOP_HINT: &str = "press esc again to stop the agent";
 const FORM_STATUS: &str = " · ↑↓ choose · enter to answer · esc to stop";
 const NO_COMMANDS: &str = "no background commands are running";
@@ -79,7 +80,7 @@ pub async fn converse(
     let mut completer = Completer::new(client, project.folder);
     let mut screen = Screen::open(
         Input::new(project.recent_prompts),
-        project.model,
+        project.default_model,
         place,
         orchestrator,
     )?;
@@ -113,9 +114,9 @@ pub async fn converse(
                                 false => client.resume(current).await?,
                             };
                             conversation = Some(attended(reopened).await);
-                            let mode = screen.mode;
+                            let chosen = (screen.mode, screen.model.clone());
                             screen.introduce(conversation.as_ref());
-                            screen.mode = mode;
+                            (screen.mode, screen.model) = chosen;
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -230,6 +231,12 @@ pub async fn converse(
                     Some(SessionCommand::Copy) => screen.copy_answer()?,
                     Some(SessionCommand::List) => screen.list_sessions(client).await,
                     Some(SessionCommand::ListSkills) => screen.list_skills(client).await,
+                    Some(SessionCommand::ListModels) => screen.list_models(client).await,
+                    Some(SessionCommand::UseModel(name)) => {
+                        if !screen.switch_model(client, name).await {
+                            screen.input.put_back(&text);
+                        }
+                    }
                     Some(SessionCommand::ListCommands) => match screen.commands.as_slice() {
                         [] => screen.notify(NO_COMMANDS),
                         commands => screen.print_note(&describe_background_commands(commands)),
@@ -324,6 +331,8 @@ enum SessionCommand {
     Resume(i64),
     ListSkills,
     UseSkill(String),
+    ListModels,
+    UseModel(String),
 }
 
 impl SessionCommand {
@@ -334,6 +343,8 @@ impl SessionCommand {
             ["/new"] => Some(Self::New),
             ["/skill"] => Some(Self::ListSkills),
             ["/skill", name, ..] => Some(Self::UseSkill((*name).into())),
+            ["/model"] => Some(Self::ListModels),
+            ["/model", name] => Some(Self::UseModel((*name).into())),
             ["/stop"] => Some(Self::ListCommands),
             ["/stop", number] => Some(Self::Stop(number.parse().ok()?)),
             ["/resume", number] => Some(Self::Resume(number.parse().ok()?)),
@@ -499,6 +510,7 @@ impl Screen {
         };
         self.announce(conversation);
         let joined = &conversation.joined;
+        self.model = joined.model().into();
         for event in &joined.history {
             self.last_answer.follow(event);
         }
@@ -518,7 +530,6 @@ impl Screen {
 
     fn announce(&mut self, conversation: &Conversation) {
         self.session = Some(conversation.joined.session);
-        self.model = conversation.joined.model().into();
         if conversation.is_server_outdated() {
             self.print_note(OUTDATED_SERVER);
         }
@@ -628,6 +639,28 @@ impl Screen {
                 return true;
             }
             Ok(_) => self.print_error(&format!("there is no skill {name}; /skill lists them")),
+            Err(error) => self.print_error(&error.to_string()),
+        }
+        false
+    }
+
+    async fn list_models(&mut self, client: &Client) {
+        match client.project().await {
+            Ok(project) => self.print_note(&describe_models(&project.models, &self.model)),
+            Err(error) => self.print_error(&error.to_string()),
+        }
+    }
+
+    async fn switch_model(&mut self, client: &Client, name: String) -> bool {
+        match client.project().await {
+            Ok(project) if project.models.contains(&name) => {
+                self.model = name;
+                if self.run.is_some() {
+                    self.notify(MODEL_HINT);
+                }
+                return true;
+            }
+            Ok(_) => self.print_error(&format!("there is no model {name}; /model lists them")),
             Err(error) => self.print_error(&error.to_string()),
         }
         false
@@ -1081,8 +1114,17 @@ mod tests {
             SessionCommand::parse("/stop 3"),
             Some(SessionCommand::Stop(3))
         );
+        assert_eq!(
+            SessionCommand::parse("/model"),
+            Some(SessionCommand::ListModels)
+        );
+        assert_eq!(
+            SessionCommand::parse("/model large"),
+            Some(SessionCommand::UseModel("large".into()))
+        );
         for prompt in [
             "/etc/passwd",
+            "/model the data first",
             "/new idea: use threads",
             "/resume it",
             "/stop it",

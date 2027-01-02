@@ -9,14 +9,16 @@ use serde_json::Value;
 
 fn model() -> ModelConfig {
     let home = std::env::var("HOME").unwrap();
-    Config::load(Path::new(&home)).unwrap().model
+    let config = Config::load(Path::new(&home)).unwrap();
+    let is_default = |model: &ModelConfig| model.name == config.default_model;
+    config.models.into_iter().find(is_default).unwrap()
 }
 
 fn client() -> ModelClient {
-    ModelClient::new(ModelConfig {
+    ModelClient::new(vec![ModelConfig {
         temperature: Some(0.0),
         ..model()
-    })
+    }])
     .unwrap()
 }
 

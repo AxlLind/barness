@@ -54,7 +54,8 @@ pub struct ListedSession {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Project {
     pub folder: PathBuf,
-    pub model: String,
+    pub models: Vec<String>,
+    pub default_model: String,
     pub recent_prompts: Vec<String>,
     pub found: FoundSkills,
 }

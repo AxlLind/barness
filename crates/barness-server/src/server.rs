@@ -122,7 +122,8 @@ impl Server {
                     Action::DescribeProject => {
                         let project = harness.recent_prompts().map(|recent_prompts| Project {
                             folder: harness.project().into(),
-                            model: harness.model().into(),
+                            models: harness.models(),
+                            default_model: harness.default_model().into(),
                             recent_prompts,
                             found: harness.skills(),
                         });

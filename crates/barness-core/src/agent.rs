@@ -155,6 +155,12 @@ enum Step {
     Asked(Vec<Question>, oneshot::Receiver<Vec<String>>),
 }
 
+#[derive(Debug, Clone)]
+pub struct Window {
+    model: String,
+    tokens: Option<u32>,
+}
+
 pub struct Agent<M> {
     model: M,
     model_name: String,
@@ -168,13 +174,13 @@ pub struct Agent<M> {
     commands: Commands,
     events: Option<UnboundedSender<(Option<i64>, Event)>>,
     asker: Asker,
-    context_window: Option<u32>,
+    window: Option<Window>,
 }
 
 impl<M: Model> Agent<M> {
     pub fn new(
         model: M,
-        model_name: String,
+        default_model: String,
         tools: Tools,
         session: Session,
         skills: SkillFinder,
@@ -183,7 +189,7 @@ impl<M: Model> Agent<M> {
     ) -> Self {
         Self {
             model,
-            model_name,
+            model_name: session.model().map_or(default_model, str::to_owned),
             tools,
             session,
             skills,
@@ -194,7 +200,7 @@ impl<M: Model> Agent<M> {
             commands: Commands::default(),
             events: None,
             asker: Asker::default(),
-            context_window: None,
+            window: None,
         }
     }
 
@@ -240,16 +246,6 @@ impl<M: Model> Agent<M> {
             Input::CommandEnded(ended) => self.receive_command(ended, &mut on_event)?,
         }
 
-        if self.context_window.is_none() {
-            let mut backoff = Backoff::default();
-            self.context_window = loop {
-                match self.model.context_window(&self.model_name).await {
-                    Ok(window) => break window,
-                    Err(error) => backoff.wait(error, &mut on_event).await?,
-                }
-            };
-        }
-
         let mut is_finished = false;
         let mut empty_answers = 0;
         let mut cut_off_answers = 0;
@@ -286,6 +282,7 @@ impl<M: Model> Agent<M> {
                 is_finished = false;
                 continue;
             }
+            self.measure_window(&mut on_event).await?;
             let used = self.estimated_tokens();
             on_event(self.context_used(used));
             if self.summarize_if_full(used, &mut on_event).await? {
@@ -405,6 +402,29 @@ impl<M: Model> Agent<M> {
                 self.record(result, &mut on_event)?;
             }
         }
+    }
+
+    async fn measure_window(
+        &mut self,
+        on_event: &mut (impl FnMut(Event) + Send),
+    ) -> Result<(), ModelError> {
+        if let Some(window) = &self.window
+            && window.model == self.model_name
+        {
+            return Ok(());
+        }
+        let mut backoff = Backoff::default();
+        let tokens = loop {
+            match self.model.context_window(&self.model_name).await {
+                Ok(tokens) => break tokens,
+                Err(error) => backoff.wait(error, on_event).await?,
+            }
+        };
+        self.window = Some(Window {
+            model: self.model_name.clone(),
+            tokens,
+        });
+        Ok(())
     }
 
     async fn respond_to(
@@ -636,7 +656,7 @@ impl<M: Model> Agent<M> {
         );
         child.is_subagent = true;
         child.events = self.events.clone();
-        child.context_window = self.context_window;
+        child.window = self.window.clone();
         on_event(Event::SubagentStarted {
             session: id,
             description: description.clone(),
@@ -668,7 +688,7 @@ impl<M: Model> Agent<M> {
         model: String,
         on_event: &mut impl FnMut(Event),
     ) -> Result<(), SessionError> {
-        if self.session.model() != Some(&model) || self.model_name != model {
+        if self.session.model() != Some(&model) {
             let model = model.clone();
             self.record(Message::ModelChanged { model }, on_event)?;
         }
@@ -757,7 +777,7 @@ impl<M: Model> Agent<M> {
         used_tokens: u32,
         on_event: &mut (impl FnMut(Event) + Send),
     ) -> Result<bool, AgentError> {
-        let Some(window) = self.context_window.map(|tokens| tokens as usize) else {
+        let Some(window) = self.window_tokens().map(|tokens| tokens as usize) else {
             return Ok(false);
         };
         if used_tokens as usize * 100 < window * SUMMARIZE_AT_WINDOW_PERCENT {
@@ -803,21 +823,32 @@ impl<M: Model> Agent<M> {
         Err(failure)
     }
 
-    pub fn find_context_window(&self) -> impl Future<Output = Option<u32>> + use<M> {
-        let model = self.model.clone();
-        let name = self.model_name.clone();
-        async move { model.context_window(&name).await.ok().flatten() }
+    pub fn find_window(&self) -> impl Future<Output = Option<Window>> + use<M> {
+        let client = self.model.clone();
+        let model = self.model_name.clone();
+        async move {
+            let tokens = client.context_window(&model).await.ok()?;
+            Some(Window { model, tokens })
+        }
     }
 
-    pub fn opened(&mut self, context_window: Option<u32>) -> Event {
-        self.context_window = self.context_window.or(context_window);
+    pub fn opened(&mut self, window: Option<Window>) -> Event {
+        if let Some(window) = window
+            && window.model == self.model_name
+        {
+            self.window = Some(window);
+        }
         self.context_used(self.estimated_tokens())
+    }
+
+    fn window_tokens(&self) -> Option<u32> {
+        self.window.as_ref()?.tokens
     }
 
     fn context_used(&self, tokens: u32) -> Event {
         Event::ContextUsed(ContextUsage {
             tokens,
-            window: self.context_window,
+            window: self.window_tokens(),
         })
     }
 
@@ -833,7 +864,7 @@ impl<M: Model> Agent<M> {
     }
 
     fn max_output_bytes(&self, calls: usize) -> usize {
-        let window = self.context_window.unwrap_or(ASSUMED_WINDOW) as usize;
+        let window = self.window_tokens().unwrap_or(ASSUMED_WINDOW) as usize;
         let percent = MAX_OUTPUT_WINDOW_PERCENT.min(MAX_OUTPUTS_WINDOW_PERCENT / calls.max(1));
         (window * MIN_BYTES_PER_TOKEN * percent / 100).max(MIN_OUTPUT_BYTES)
     }
@@ -1020,11 +1051,14 @@ pub(crate) mod tests {
 
     pub(crate) const MODEL: &str = "scripted";
     pub(crate) const WINDOW: u32 = 200_000;
+    const SMALL_MODEL: &str = "small";
+    const SMALL_WINDOW: u32 = 20_000;
 
     pub(crate) struct ScriptedModel {
         turns: Mutex<VecDeque<Result<Turn, ModelError>>>,
         subagent_turns: Mutex<VecDeque<Turn>>,
         requests: Mutex<Vec<Request>>,
+        measured: Mutex<Vec<String>>,
     }
 
     impl ScriptedModel {
@@ -1039,6 +1073,7 @@ pub(crate) mod tests {
                 turns: Mutex::new(turns.into_iter().collect()),
                 subagent_turns: Mutex::default(),
                 requests: Mutex::default(),
+                measured: Mutex::default(),
             }))
         }
 
@@ -1084,8 +1119,12 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| Err(rejected()))
         }
 
-        async fn context_window(&self, _model: &str) -> Result<Option<u32>, ModelError> {
-            Ok(Some(WINDOW))
+        async fn context_window(&self, model: &str) -> Result<Option<u32>, ModelError> {
+            self.measured.lock().unwrap().push(model.into());
+            Ok(Some(match model {
+                SMALL_MODEL => SMALL_WINDOW,
+                _ => WINDOW,
+            }))
         }
     }
 
@@ -1424,6 +1463,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         assert_eq!(used, ["small", "large"]);
+        assert_eq!(*model.measured.lock().unwrap(), ["small", "large"]);
         let requests = model.requests.lock().unwrap();
         assert!(requests.iter().any(is_from_subagent));
         for (index, request) in requests.iter().enumerate() {
@@ -1453,24 +1493,80 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn going_back_to_the_earlier_model_of_a_reopened_session_is_told() {
+    async fn a_reopened_session_keeps_its_model() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([says("done")]);
+        let prompt = Prompt {
+            model: "large".into(),
+            ..Prompt::from("go")
+        };
+        let mut agent = fixture.agent(model);
+        assert_eq!(agent.model_name(), MODEL);
+        agent
+            .send(prompt, |_| {}, &mut no_messages())
+            .await
+            .unwrap();
+        drop(agent);
+        assert_eq!(fixture.agent(model).model_name(), "large");
+    }
+
+    #[tokio::test]
+    async fn a_window_found_at_opening_counts_only_for_its_own_model() {
         let fixture = Fixture::new();
         let model = ScriptedModel::new([says("one"), says("two")]);
-        let mut told = 0;
-        for _ in 0..2 {
-            let prompt = Prompt {
-                model: "large".into(),
-                ..Prompt::from("go")
-            };
-            let mut reopened = fixture.agent(model);
-            assert_eq!(reopened.model_name(), MODEL);
-            let on_event = |event| told += u32::from(matches!(event, Event::ModelChanged(_)));
-            reopened
-                .send(prompt, on_event, &mut no_messages())
-                .await
-                .unwrap();
-        }
-        assert_eq!(told, 2);
+        let mut agent = fixture.agent(model);
+        let window = agent.find_window().await;
+        agent.opened(window.clone());
+        agent.send("go", |_| {}, &mut no_messages()).await.unwrap();
+        assert_eq!(*model.measured.lock().unwrap(), [MODEL]);
+
+        let switch = Prompt {
+            model: SMALL_MODEL.into(),
+            ..Prompt::from("go")
+        };
+        agent
+            .send(switch, |_| {}, &mut no_messages())
+            .await
+            .unwrap();
+        agent.opened(window);
+        assert_eq!(agent.window_tokens(), Some(SMALL_WINDOW));
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_smaller_model_during_work_summarizes_what_does_not_fit() {
+        let fixture = Fixture::new();
+        let model = ScriptedModel::new([shell("echo hi"), says("the note"), says("done")]);
+        let long_prompt = "x".repeat(SMALL_WINDOW as usize * 4);
+        let (sender, mut inbox) = unbounded_channel();
+        let mut events = Vec::new();
+        let on_event = |event| {
+            if matches!(event, Event::ToolStarted { .. }) {
+                let switch = Prompt {
+                    model: SMALL_MODEL.into(),
+                    ..Prompt::from("continue")
+                };
+                sender.send(Incoming::Prompt(switch)).unwrap();
+            }
+            events.push(event);
+        };
+        fixture
+            .agent(model)
+            .send(long_prompt.as_str(), on_event, &mut inbox)
+            .await
+            .unwrap();
+        let windows: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ContextUsed(usage) => usage.window,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(windows[0], WINDOW);
+        assert_eq!(windows.last(), Some(&SMALL_WINDOW));
+        assert!(events.contains(&Event::Summarized("the note".into())));
+        let requests = model.requests.lock().unwrap();
+        let used: Vec<&str> = requests.iter().map(|request| &*request.model).collect();
+        assert_eq!(used, [MODEL, SMALL_MODEL, SMALL_MODEL]);
     }
 
     #[tokio::test]
@@ -1893,7 +1989,10 @@ pub(crate) mod tests {
             (32_768, 1, 9_830),
             (200_000, 50, 1_000),
         ] {
-            agent.context_window = Some(window);
+            agent.window = Some(Window {
+                model: MODEL.into(),
+                tokens: Some(window),
+            });
             assert_eq!(agent.max_output_bytes(calls), expected);
         }
     }

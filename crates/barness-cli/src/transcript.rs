@@ -288,6 +288,15 @@ pub fn describe_skills(found: &FoundSkills) -> String {
     described + "/skill <name> uses one"
 }
 
+pub fn describe_models(models: &[String], current: &str) -> String {
+    let mut described = String::new();
+    for model in models {
+        let marker = if model == current { "●" } else { " " };
+        described.push_str(&format!("{marker} {}\n", printable(model)));
+    }
+    described + "/model <name> switches to one"
+}
+
 pub fn describe_background_commands(commands: &[BackgroundCommand]) -> String {
     let mut described = String::new();
     for command in commands {
@@ -710,6 +719,15 @@ mod tests {
         assert_eq!(
             describe_skills(&found),
             "review: reviews code\n  /p/.agents/skills/review/SKILL.md\n/skill <name> uses one"
+        );
+    }
+
+    #[test]
+    fn the_current_model_is_marked_in_the_list() {
+        let models = ["small", "large"].map(str::to_owned);
+        assert_eq!(
+            describe_models(&models, "large"),
+            "  small\n● large\n/model <name> switches to one"
         );
     }
 

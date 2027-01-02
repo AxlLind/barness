@@ -1,14 +1,16 @@
 use std::time::Duration;
 
+use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::config::ModelConfig;
+use crate::config::{ApiKey, ModelConfig};
 use crate::mode::{Mode, NeedsInput};
 use crate::sse::SseDecoder;
 use crate::tools::{Ending, ToolOutput};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -155,6 +157,8 @@ pub enum ModelError {
     Parse(#[from] serde_json::Error),
     #[error("the stream ended before the response was complete")]
     Truncated,
+    #[error("config.toml had no model named {0} when this session was opened")]
+    Unknown(String),
 }
 
 impl ModelError {
@@ -167,7 +171,7 @@ impl ModelError {
             },
             Self::Status { status, .. } => is_temporary(*status),
             Self::Stream(_) | Self::Truncated => true,
-            Self::Parse(_) => false,
+            Self::Parse(_) | Self::Unknown(_) => false,
         }
     }
 }
@@ -188,31 +192,53 @@ pub trait Model: Clone + Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub struct ModelClient {
     http: reqwest::Client,
-    config: ModelConfig,
+    models: Vec<ModelConfig>,
 }
 
 impl ModelClient {
-    pub fn new(config: ModelConfig) -> Result<Self, ModelError> {
+    pub fn new(models: Vec<ModelConfig>) -> Result<Self, ModelError> {
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(SILENCE_TIMEOUT)
             .tcp_keepalive(KEEPALIVE_INTERVAL)
             .build()?;
-        Ok(Self { http, config })
+        Ok(Self { http, models })
     }
 
-    fn url(&self, endpoint: &str) -> String {
-        format!("{}/{endpoint}", self.config.base_url.trim_end_matches('/'))
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|model| model.name.as_str())
+    }
+
+    fn find(&self, name: &str) -> Result<&ModelConfig, ModelError> {
+        self.models
+            .iter()
+            .find(|model| model.name == name)
+            .ok_or_else(|| ModelError::Unknown(name.into()))
+    }
+
+    fn request(&self, method: Method, model: &ModelConfig, endpoint: &str) -> RequestBuilder {
+        let url = format!("{}/{endpoint}", model.base_url.trim_end_matches('/'));
+        let request = self.http.request(method, url);
+        match &model.api_key {
+            Some(ApiKey(key)) => request.bearer_auth(key),
+            None => request,
+        }
+    }
+}
+
+impl ModelConfig {
+    fn id(&self) -> &str {
+        self.id.as_ref().unwrap_or(&self.name)
     }
 
     fn body(&self, request: &Request) -> Value {
         let mut body = json!({
-            "model": request.model,
+            "model": self.id(),
             "messages": request.messages.iter().filter_map(wire_message).collect::<Vec<_>>(),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
-        if let Some(temperature) = self.config.temperature {
+        if let Some(temperature) = self.temperature {
             body["temperature"] = temperature.into();
         }
         if !request.tools.is_empty() {
@@ -294,16 +320,20 @@ fn with_parseable_arguments(call: &ToolCall) -> ToolCall {
 
 impl Model for ModelClient {
     async fn context_window(&self, model: &str) -> Result<Option<u32>, ModelError> {
-        let models: ModelList = self
-            .http
-            .get(self.url("models"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        Ok(models.window_of(model))
+        let model = self.find(model)?;
+        let listed = async {
+            let request = self.request(Method::GET, model, "models");
+            let response = request.timeout(LOOKUP_TIMEOUT).send().await?;
+            response.error_for_status()?.json::<ModelList>().await
+        };
+        match listed.await {
+            Ok(models) => Ok(models.window_of(model.id())),
+            Err(error) if error.is_decode() => Ok(None),
+            Err(error) => match ModelError::from(error) {
+                error if error.is_transient() => Err(error),
+                _ => Ok(None),
+            },
+        }
     }
 
     async fn respond(
@@ -311,10 +341,10 @@ impl Model for ModelClient {
         request: &Request,
         mut on_delta: impl FnMut(Delta) + Send,
     ) -> Result<Turn, ModelError> {
+        let model = self.find(&request.model)?;
         let mut response = self
-            .http
-            .post(self.url("chat/completions"))
-            .json(&self.body(request))
+            .request(Method::POST, model, "chat/completions")
+            .json(&model.body(request))
             .send()
             .await?;
         if !response.status().is_success() {
@@ -468,6 +498,9 @@ impl Turn {
 mod tests {
     use super::*;
     use crate::session::Outcome;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     #[test]
     fn assembles_reasoning_text_and_split_tool_calls() {
@@ -584,30 +617,98 @@ mod tests {
 
     #[test]
     fn the_temperature_is_left_to_the_server_unless_set() {
-        let mut client = ModelClient::new(ModelConfig::default()).unwrap();
+        let mut model = ModelConfig::default();
         let request = Request {
             model: "a".into(),
             messages: Vec::new(),
             tools: Vec::new(),
         };
-        let body = client.body(&request);
+        let body = model.body(&request);
         assert!(body.get("temperature").is_none());
 
-        client.config.temperature = Some(0.5);
-        let body = client.body(&request);
+        model.temperature = Some(0.5);
+        let body = model.body(&request);
         assert_eq!(body["temperature"], 0.5);
     }
 
     #[test]
-    fn a_request_names_its_model_without_telling_it_about_changes() {
-        let client = ModelClient::new(ModelConfig::default()).unwrap();
-        let body = client.body(&Request {
+    fn a_request_has_the_id_of_its_model_and_no_word_about_changes() {
+        let mut model = ModelConfig {
+            name: "a".into(),
+            ..ModelConfig::default()
+        };
+        let request = Request {
             model: "a".into(),
             messages: vec![Message::ModelChanged { model: "a".into() }],
             tools: Vec::new(),
-        });
+        };
+        let body = model.body(&request);
         assert_eq!(body["model"], "a");
         assert_eq!(body["messages"], json!([]));
+        model.id = Some("org/a".into());
+        assert_eq!(model.body(&request)["model"], "org/a");
+    }
+
+    #[test]
+    fn each_model_is_reached_at_its_own_server_with_its_own_key() {
+        let local = ModelConfig::default();
+        let hosted = ModelConfig {
+            name: "hosted".into(),
+            base_url: "https://example.com/v1/".into(),
+            api_key: Some(ApiKey("secret".into())),
+            ..ModelConfig::default()
+        };
+        let client = ModelClient::new(vec![local, hosted]).unwrap();
+        let request = |name| {
+            let model = client.find(name).unwrap();
+            client
+                .request(Method::GET, model, "models")
+                .build()
+                .unwrap()
+        };
+        let hosted = request("hosted");
+        assert_eq!(hosted.url().as_str(), "https://example.com/v1/models");
+        assert_eq!(hosted.headers()["authorization"], "Bearer secret");
+        let local = request(&ModelConfig::default().name);
+        assert_eq!(local.url().as_str(), "http://127.0.0.1:8000/v1/models");
+        assert!(local.headers().get("authorization").is_none());
+        let unknown = client.find("gone").unwrap_err();
+        assert!(!unknown.is_transient() && unknown.to_string().contains("gone"));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_list_its_models_has_no_known_window() {
+        for (status, body, expected) in [
+            (
+                200,
+                r#"{"data":[{"id":"a","max_model_len":9}]}"#,
+                Some(Some(9)),
+            ),
+            (200, r#"["a"]"#, Some(None)),
+            (200, "<html>", Some(None)),
+            (404, "", Some(None)),
+            (401, "", Some(None)),
+            (503, "", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
+                let length = body.len();
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n\r\n");
+                stream.write_all((head + body).as_bytes()).unwrap();
+            });
+            let model = ModelConfig {
+                name: "a".into(),
+                base_url: format!("http://{address}"),
+                ..ModelConfig::default()
+            };
+            let client = ModelClient::new(vec![model]).unwrap();
+            let window = client.context_window("a").await;
+            assert_eq!(window.ok(), expected, "{status} {body}");
+            server.join().unwrap();
+        }
     }
 
     #[test]

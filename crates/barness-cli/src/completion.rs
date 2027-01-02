@@ -7,8 +7,9 @@ use crate::transcript::{describe_background_command, describe_state, printable, 
 
 const MAX_FILES: usize = 50_000;
 const MAX_SUGGESTIONS: usize = 50;
-pub const COMMANDS: [(&str, &str); 6] = [
+pub const COMMANDS: [(&str, &str); 7] = [
     ("/copy", "copy the last answer"),
+    ("/model", "switch to another model, or list them"),
     ("/new", "start a new session"),
     ("/resume", "open an earlier session"),
     ("/sessions", "list the sessions of this project"),
@@ -28,6 +29,7 @@ enum Query<'a> {
     Session(&'a str),
     BackgroundCommand(&'a str),
     Skill(&'a str),
+    Model(&'a str),
     File(&'a str),
 }
 
@@ -43,6 +45,9 @@ impl<'a> Query<'a> {
             && !name.contains(char::is_whitespace)
         {
             return Some(Self::Skill(name));
+        }
+        if let Some(name) = typed.strip_prefix("/model ") {
+            return Some(Self::Model(name.trim_start()));
         }
         let word = last_word(typed);
         if word.starts_with('/') && word.len() == typed.len() {
@@ -62,6 +67,7 @@ pub struct Completer<'a> {
     files: Option<Vec<String>>,
     sessions: Option<Vec<ListedSession>>,
     skills: Option<Vec<Skill>>,
+    models: Option<Vec<String>>,
 }
 
 impl<'a> Completer<'a> {
@@ -72,6 +78,7 @@ impl<'a> Completer<'a> {
             files: None,
             sessions: None,
             skills: None,
+            models: None,
         }
     }
 
@@ -90,6 +97,9 @@ impl<'a> Completer<'a> {
         if !matches!(query, Some(Query::Skill(_))) {
             self.skills = None;
         }
+        if !matches!(query, Some(Query::Model(_))) {
+            self.models = None;
+        }
         match query {
             None => Vec::new(),
             Some(Query::Command(typed)) => matching_commands(typed),
@@ -106,6 +116,13 @@ impl<'a> Completer<'a> {
                     self.skills = project.map(|project| project.found.skills);
                 }
                 matching_skills(self.skills.as_deref().unwrap_or_default(), typed)
+            }
+            Some(Query::Model(typed)) => {
+                if self.models.is_none() {
+                    let project = self.client.project().await.ok();
+                    self.models = project.map(|project| project.models);
+                }
+                matching_models(self.models.as_deref().unwrap_or_default(), typed)
             }
             Some(Query::File(typed)) => {
                 let files = self.files.get_or_insert_with(|| list_files(&self.project));
@@ -151,6 +168,19 @@ fn matching_skills(skills: &[Skill], typed: &str) -> Vec<Suggestion> {
         .map(|skill| Suggestion {
             text: printable(&skill.name),
             note: printable(&prompt_preview(&skill.description)),
+        })
+        .collect()
+}
+
+fn matching_models(models: &[String], typed: &str) -> Vec<Suggestion> {
+    let typed = typed.to_lowercase();
+    models
+        .iter()
+        .filter(|model| model.to_lowercase().contains(&typed))
+        .take(MAX_SUGGESTIONS)
+        .map(|model| Suggestion {
+            text: printable(model),
+            note: String::new(),
         })
         .collect()
 }
@@ -242,6 +272,8 @@ mod tests {
             ("/stop", Some(Query::Command("/stop"))),
             ("/skill re", Some(Query::Skill("re"))),
             ("/skill review @src", Some(Query::File("src"))),
+            ("/model", Some(Query::Command("/model"))),
+            ("/model la", Some(Query::Model("la"))),
             ("look in /etc", None),
             ("check @src/pa", Some(Query::File("src/pa"))),
             ("@", Some(Query::File(""))),
@@ -276,6 +308,16 @@ mod tests {
             matching_sessions(&sessions, "12")[0].note,
             "working      explain this"
         );
+    }
+
+    #[test]
+    fn models_match_by_any_part_of_their_name() {
+        let models = ["local-small", "Hosted-Large"].map(str::to_owned);
+        assert_eq!(
+            texts(&matching_models(&models, "")),
+            ["local-small", "Hosted-Large"]
+        );
+        assert_eq!(texts(&matching_models(&models, "large")), ["Hosted-Large"]);
     }
 
     #[test]

@@ -135,7 +135,7 @@ async fn serve<M: Model>(
     let stopper = agent.command_stopper();
     let asker = agent.asker();
     let mut is_opening = !agent.session().messages().is_empty();
-    let mut window = pin!(agent.find_context_window());
+    let mut window = pin!(agent.find_window());
     loop {
         let mut handled = Vec::new();
         let input = tokio::select! {

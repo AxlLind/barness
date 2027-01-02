@@ -17,6 +17,7 @@ use crate::{
 };
 
 const MODEL: &str = "test-model";
+const OTHER_MODEL: &str = "other-model";
 const WORDS: [&str; 4] = ["one ", "two ", "three ", "four"];
 const BROKEN_WORD: &str = "\"";
 const BACKGROUND_COMMAND: &str = r#"{"tool_calls":[{"index":0,"id":"call","function":{"name":"shell","arguments":"{\"command\":\"sleep 60\",\"background\":true}"}}]}"#;
@@ -65,7 +66,11 @@ impl Fixture {
         }
         fs::write(
             root.path().join(".config/barness/config.toml"),
-            format!("[model]\nbase_url = \"http://{address}\"\nname = \"{MODEL}\"\n"),
+            format!(
+                "default_model = \"{MODEL}\"\n\
+                 [[models]]\nname = \"{MODEL}\"\nbase_url = \"http://{address}\"\n\
+                 [[models]]\nname = \"{OTHER_MODEL}\"\nbase_url = \"http://{address}\"\n"
+            ),
         )
         .unwrap();
         let server = Some(start_server(&root).await);
@@ -564,11 +569,13 @@ async fn the_mode_of_a_session_is_known_to_whoever_joins() {
 async fn the_model_of_a_session_is_known_to_whoever_joins() {
     let fixture = Fixture::new().await;
     let client = fixture.client();
-    assert_eq!(client.project().await.unwrap().model, MODEL);
+    let project = client.project().await.unwrap();
+    assert_eq!(project.default_model, MODEL);
+    assert_eq!(project.models, [MODEL, OTHER_MODEL]);
     let mut conversation = client.start().await.unwrap();
     assert_eq!(conversation.joined.model(), MODEL);
     let chosen = Prompt {
-        model: "other".into(),
+        model: OTHER_MODEL.into(),
         ..prompt("count", Mode::Build)
     };
     conversation.send(chosen).await.unwrap();
@@ -576,7 +583,32 @@ async fn the_model_of_a_session_is_known_to_whoever_joins() {
     read_to_stop(&mut conversation).await;
     let session = conversation.joined.session;
     let joined = client.join(session).await.unwrap().joined;
-    assert_eq!(joined.model(), "other");
+    assert_eq!(joined.model(), OTHER_MODEL);
+}
+
+#[tokio::test]
+async fn a_prompt_for_an_unknown_model_is_kept_and_another_model_can_continue() {
+    let fixture = Fixture::new().await;
+    let client = fixture.client();
+    let mut conversation = client.start().await.unwrap();
+    let session = conversation.joined.session;
+    let unknown = Prompt {
+        model: "gone".into(),
+        ..prompt("count", Mode::Build)
+    };
+    conversation.send(unknown).await.unwrap();
+    let (_, outcome) = read_to_stop(&mut conversation).await;
+    assert!(matches!(outcome, Outcome::Failed(problem) if problem.contains("gone")));
+    drop(conversation);
+
+    let mut again = reopened(&client, session).await;
+    assert_eq!(again.joined.model(), "gone");
+    let kept = Event::UserMessage("count".into());
+    assert!(again.joined.history.contains(&kept));
+    fixture.allowed_words.add_permits(WORDS.len());
+    again.send(prompt("again", Mode::Build)).await.unwrap();
+    let (text, outcome) = read_to_stop(&mut again).await;
+    assert_eq!((text, outcome), (WORDS.concat(), Outcome::Finished));
 }
 
 #[tokio::test]
